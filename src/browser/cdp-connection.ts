@@ -8,16 +8,18 @@ type Pending = {
   reject: (error: Error) => void
   timer: ReturnType<typeof setTimeout>
 }
-type EventListener = { method: string; sessionId: string; onEvent: (params: unknown) => void }
+type EventListener = { method: string; sessionId: string | undefined; onEvent: (params: unknown) => void }
 
 export class CdpConnection {
   private nextId = 1
   private readonly pending = new Map<number, Pending>()
   private readonly listeners = new Set<EventListener>()
+  closed = false
 
   private constructor(private readonly socket: WebSocket) {
     socket.addEventListener('message', (event) => this.onMessage(String(event.data)))
     socket.addEventListener('close', () => {
+      this.closed = true
       for (const p of this.pending.values()) {
         clearTimeout(p.timer)
         p.reject(new Error('browser connection closed'))
@@ -54,24 +56,32 @@ export class CdpConnection {
     sessionId: string,
     predicate: (params: unknown) => boolean,
     timeoutMs: number,
-  ): Promise<boolean> {
+  ): Promise<unknown> {
+    // Resolves with the matching event's params, or undefined once the timeout passes.
     return new Promise((resolve) => {
       const listener: EventListener = {
         method,
         sessionId,
         onEvent: (params) => {
           if (!predicate(params)) return
-          finish(true)
+          finish(params ?? {})
         },
       }
-      const timer = setTimeout(() => finish(false), timeoutMs)
-      const finish = (value: boolean): void => {
+      const timer = setTimeout(() => finish(undefined), timeoutMs)
+      const finish = (value: unknown): void => {
         clearTimeout(timer)
         this.listeners.delete(listener)
         resolve(value)
       }
       this.listeners.add(listener)
     })
+  }
+
+  // A standing subscription; `sessionId` undefined matches browser-level events. Returns the unsubscribe.
+  subscribe(method: string, sessionId: string | undefined, onEvent: (params: unknown) => void): () => void {
+    const listener: EventListener = { method, sessionId, onEvent }
+    this.listeners.add(listener)
+    return () => void this.listeners.delete(listener)
   }
 
   close(): void {
