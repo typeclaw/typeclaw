@@ -9403,3 +9403,94 @@ reconcileLeftoverConfigWindowsSync(${JSON.stringify(agentDir)})`,
     })
   })
 })
+
+describe('wrapBuiltinToolDefinition agent package manifest', () => {
+  const owner: SessionOrigin = { kind: 'tui', sessionId: 'manifest-owner' }
+  const member: SessionOrigin = { kind: 'subagent', subagent: 'x', parentSessionId: 'p', spawnedByRole: 'member' }
+
+  function fakeFileTool(name: 'write' | 'edit', calls: string[]) {
+    return {
+      name,
+      label: name,
+      description: '',
+      parameters: Type.Object({ path: Type.String(), content: Type.String() }),
+      async execute(_id: string, params: { path: string; content: string }) {
+        calls.push(params.path)
+        return { content: [{ type: 'text' as const, text: 'changed' }], details: {} }
+      },
+    }
+  }
+
+  test.skipIf(lacksInodeAnchoring).each(['write', 'edit'] as const)(
+    '%s changes the agent package (manifest, lockfile, node_modules) only for a root-writable role',
+    async (name) => {
+      const agentDir = await mkdtemp(path.join(tmpdir(), 'typeclaw-manifest-write-'))
+      try {
+        await writeFile(path.join(agentDir, 'package.json'), '{}')
+        await symlink(path.join(agentDir, 'package.json'), path.join(agentDir, 'manifest-link.json'))
+        const calls: string[] = []
+        const hooks = createHookBus()
+        const guards = await registerGuardPlugin(hooks, agentDir)
+        const wrap = (origin: SessionOrigin) =>
+          wrapBuiltinToolDefinition(fakeFileTool(name, calls), {
+            agentDir,
+            sessionId: `manifest-${name}`,
+            hooks,
+            guards,
+            getOrigin: () => origin,
+            permissions: createPermissionService(),
+          })
+        // Every call acknowledges the outside-workspace guard, so only the core role check can refuse.
+        const call = (origin: SessionOrigin, target: string) =>
+          wrap(origin).execute(
+            'c',
+            { path: target, content: '{}', acknowledgeGuards: { guard: { nonWorkspaceWrite: true } } } as never,
+            undefined,
+            undefined,
+            {} as never,
+          )
+
+        // owner: allowed
+        await call(owner, 'package.json')
+        expect(calls).toHaveLength(1)
+
+        // member: denied, by lexical path and through a symlink to the manifest
+        await expect(call(member, 'package.json')).rejects.toThrow(
+          /can only be changed by a role that can write the agent root/,
+        )
+        await expect(call(member, 'manifest-link.json')).rejects.toThrow(
+          /can only be changed by a role that can write the agent root/,
+        )
+        expect(calls).toHaveLength(1)
+
+        // member: installed runtime code and the lockfile are covered too, through a symlink and as file: URIs
+        await mkdir(path.join(agentDir, 'node_modules', 'agent-messenger'), { recursive: true })
+        await symlink(path.join(agentDir, 'node_modules'), path.join(agentDir, 'deps-link'))
+        for (const target of [
+          'node_modules/agent-messenger/index.js',
+          'deps-link/agent-messenger/index.js',
+          'bun.lock',
+          pathToFileURL(path.join(agentDir, 'package.json')).href,
+          pathToFileURL(path.join(agentDir, 'bun.lock')).href,
+          pathToFileURL(path.join(agentDir, 'node_modules', 'agent-messenger', 'index.js')).href,
+          pathToFileURL(path.join(agentDir, 'deps-link', 'agent-messenger', 'index.js')).href,
+        ]) {
+          await expect(call(member, target)).rejects.toThrow(
+            /can only be changed by a role that can write the agent root/,
+          )
+        }
+        expect(calls).toHaveLength(1)
+
+        // owner: may change installed code
+        await call(owner, 'node_modules/agent-messenger/index.js')
+        expect(calls).toHaveLength(2)
+
+        // member: other files are unaffected by this check
+        await call(member, 'workspace-note.json')
+        expect(calls).toHaveLength(3)
+      } finally {
+        await rm(agentDir, { recursive: true, force: true })
+      }
+    },
+  )
+})

@@ -1,6 +1,18 @@
 import { expect, test } from 'bun:test'
 import { closeSync, existsSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from 'node:fs'
-import { chmod, link, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import {
+  chmod,
+  link,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
@@ -1206,6 +1218,56 @@ test('runtime startup restores a leftover recovery with no recorded held-back by
       'typeclaw.json was restored to the last checked version because the agent stopped in the middle of a command',
     )
     expect(await readFile(config, 'utf8')).toBe('{"alias":["atlas"]}\n')
+  } finally {
+    await rm(agentDir, { recursive: true, force: true })
+  }
+})
+
+test.skipIf(process.platform !== 'linux').each([
+  ['write', 'new.js'],
+  ['write', 'index.js'],
+  ['edit', 'index.js'],
+] as const)('%s denies a pinned destination that resolves into a denied tree (%s)', async (tool, file) => {
+  const agentDir = await mkdtemp(path.join(tmpdir(), 'typeclaw-pinned-deny-'))
+  try {
+    // given: a path that looks like workspace, but one directory on the way is a symlink into installed code
+    const installed = path.join(agentDir, 'node_modules', 'agent-messenger')
+    await mkdir(installed, { recursive: true })
+    await writeFile(path.join(installed, 'index.js'), 'original')
+    await mkdir(path.join(agentDir, 'workspace'), { recursive: true })
+    await symlink(path.join(agentDir, 'node_modules'), path.join(agentDir, 'workspace', 'swapped'))
+    await writeFile(path.join(agentDir, 'workspace', 'note.md'), 'note')
+    const deniedRoot = path.join(await realpath(agentDir), 'node_modules')
+    const denyOutputPath = (realPath: string) =>
+      realPath === deniedRoot || realPath.startsWith(`${deniedRoot}${path.sep}`) ? 'installed code' : undefined
+    const args = (target: string) =>
+      tool === 'write'
+        ? { path: target, content: 'injected' }
+        : { path: target, oldText: 'original', newText: 'injected' }
+
+    // when / then: the pinned destination is refused, and nothing changed
+    await expect(
+      enforceAndPinToolFiles({
+        tool,
+        args: args(`workspace/swapped/agent-messenger/${file}`),
+        agentDir,
+        denyOutputPath,
+      }),
+    ).rejects.toThrow(/blocked: installed code/)
+    expect(existsSync(path.join(installed, 'new.js'))).toBe(false)
+    expect(await readFile(path.join(installed, 'index.js'), 'utf8')).toBe('original')
+
+    // and: an ordinary destination still pins
+    const pinned = await enforceAndPinToolFiles({
+      tool,
+      args:
+        tool === 'write'
+          ? { path: 'workspace/note.md', content: 'x' }
+          : { path: 'workspace/note.md', oldText: 'note', newText: 'x' },
+      agentDir,
+      denyOutputPath,
+    })
+    await pinned.cleanup()
   } finally {
     await rm(agentDir, { recursive: true, force: true })
   }
