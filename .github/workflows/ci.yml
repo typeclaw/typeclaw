@@ -120,6 +120,48 @@ jobs:
         # the slower GitHub Actions runners.
         run: bun test --parallel --timeout 30000
 
+  sandbox-install:
+    # The agent-package install regression needs the real bwrap profile, which
+    # the main job does not provision. This job installs bubblewrap, lets it
+    # create user namespaces (Ubuntu 24.04 restricts them by default), and puts
+    # bun on the sandbox's fixed PATH, then runs only that suite with
+    # TYPECLAW_REQUIRE_REAL_BWRAP=1 so a skip fails the job.
+    name: sandbox install (real bwrap)
+    runs-on: ubuntu-latest
+    env:
+      FIREWORKS_API_KEY: dummy
+      TYPECLAW_REQUIRE_REAL_BWRAP: '1'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.0
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          for attempt in 1 2 3; do
+            if bun install --frozen-lockfile; then
+              exit 0
+            fi
+            if [ "$attempt" = 3 ]; then
+              exit 1
+            fi
+            sleep $((attempt * 20))
+          done
+
+      - name: Provision bwrap sandbox
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo install -m 0755 "$(command -v bun)" /usr/local/bin/bun
+
+      - name: Test agent package installs under bwrap
+        run: bun test --parallel src/sandbox/agent-package-install.test.ts
+
   flake-guard:
     # Contention guard. A single `bun test --parallel` run almost never
     # reproduces our flaky tests — they only surface when the worker pool is
