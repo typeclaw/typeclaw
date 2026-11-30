@@ -1,4 +1,5 @@
 import type { TunnelConfig } from '@/tunnels'
+import type { TunnelState } from '@/tunnels/types'
 
 const PROMPT_TUNNEL_NAME = 'typevault'
 
@@ -25,6 +26,35 @@ export function typevaultPromptTunnel(config: PromptTunnelConfig): TunnelConfig 
   let name = PROMPT_TUNNEL_NAME
   for (let suffix = 2; taken.has(name); suffix++) name = `${PROMPT_TUNNEL_NAME}-${suffix}`
   return { name, provider: 'cloudflare-quick', for: { kind: 'manual' }, upstreamPort: config.typevault.promptPort }
+}
+
+export type PromptTunnelStatus =
+  | { status: 'ready'; url: string }
+  | { status: 'tunnel-missing' }
+  | { status: 'tunnel-starting' }
+  | { status: 'tunnel-down'; name: string; detail: string }
+
+export function promptTunnelStatus(
+  config: PromptTunnelConfig,
+  stateOf: (tunnelName: string) => TunnelState | null,
+): PromptTunnelStatus {
+  const tunnel = typevaultPromptTunnel(config)
+  if (tunnel === undefined) return { status: 'tunnel-missing' }
+  const state = stateOf(tunnel.name)
+  if (state === null) return { status: 'tunnel-starting' }
+  // A tunnel that failed or is waiting to retry (a Cloudflare rate limit can
+  // last minutes) will not work in a moment; say why instead of inviting the
+  // agent to poll. A failed named tunnel still carries its configured hostname,
+  // so failure wins over a URL. A live quick tunnel stays usable while its
+  // upstream is unreachable: the page server binds on the first request.
+  if (state.status === 'permanently-failed') return down(tunnel.name, state.detail)
+  if (state.url !== null) return { status: 'ready', url: state.url }
+  if (state.status === 'unhealthy') return down(tunnel.name, state.detail)
+  return { status: 'tunnel-starting' }
+}
+
+function down(name: string, detail: string): PromptTunnelStatus {
+  return { status: 'tunnel-down', name, detail }
 }
 
 export function runtimeTunnels(config: PromptTunnelConfig): TunnelConfig[] {

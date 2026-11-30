@@ -580,6 +580,7 @@ exit 1
         const snap = provider.snapshot()
         expect(snap.status).not.toBe('healthy')
         expect(snap.detail).toContain('restarting')
+        expect(snap.url).toBeNull()
         await provider.stop()
       } finally {
         releaseProbe()

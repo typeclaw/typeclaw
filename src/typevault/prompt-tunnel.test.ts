@@ -1,8 +1,9 @@
 import { describe, expect, test } from 'bun:test'
 
 import type { TunnelConfig } from '@/tunnels'
+import type { TunnelState } from '@/tunnels/types'
 
-import { runtimeTunnels, typevaultPromptTunnel } from './prompt-tunnel'
+import { promptTunnelStatus, runtimeTunnels, typevaultPromptTunnel } from './prompt-tunnel'
 
 const PROMPT_PORT = 9100
 
@@ -87,5 +88,72 @@ describe('typevault prompt tunnel', () => {
 
     expect(tunnels.map((entry) => entry.name)).toEqual(['typevault', 'typevault-2', 'typevault-3'])
     expect(tunnels.slice(0, 2)).toEqual([app, docs])
+  })
+})
+
+describe('typevault prompt tunnel status', () => {
+  const config = { typevault: { enabled: true, promptPort: PROMPT_PORT }, tunnels: [] }
+  const state = (overrides: Partial<TunnelState>): TunnelState => ({
+    name: 'typevault',
+    provider: 'cloudflare-quick',
+    for: { kind: 'manual' },
+    url: null,
+    status: 'starting',
+    lastUrlAt: null,
+    detail: '',
+    ...overrides,
+  })
+
+  test('is ready once the tunnel has a URL', () => {
+    const url = 'https://quick.trycloudflare.com'
+
+    expect(promptTunnelStatus(config, () => state({ status: 'healthy', url }))).toEqual({ status: 'ready', url })
+  })
+
+  test('is starting while cloudflared has not reported yet', () => {
+    expect(promptTunnelStatus(config, () => state({ status: 'starting' }))).toEqual({ status: 'tunnel-starting' })
+    expect(promptTunnelStatus(config, () => null)).toEqual({ status: 'tunnel-starting' })
+  })
+
+  test('is down with the tunnel detail once it failed or waits to retry', () => {
+    for (const status of ['unhealthy', 'permanently-failed'] as const) {
+      expect(promptTunnelStatus(config, () => state({ status, detail: 'cloudflared exited 1' }))).toEqual({
+        status: 'tunnel-down',
+        name: 'typevault',
+        detail: 'cloudflared exited 1',
+      })
+    }
+  })
+
+  test('is down for a permanently failed named tunnel even though its hostname is set', () => {
+    const failed = state({
+      provider: 'cloudflare-named',
+      url: 'https://vault.example.com',
+      status: 'permanently-failed',
+      detail: 'env var CLOUDFLARE_TUNNEL_TOKEN is unset or empty; set it in .env and restart',
+    })
+
+    expect(promptTunnelStatus(config, () => failed)).toEqual({
+      status: 'tunnel-down',
+      name: 'typevault',
+      detail: 'env var CLOUDFLARE_TUNNEL_TOKEN is unset or empty; set it in .env and restart',
+    })
+  })
+
+  test('stays ready while a live quick tunnel waits for the vault page server to bind', () => {
+    const url = 'https://quick.trycloudflare.com'
+    const waiting = state({
+      url,
+      status: 'unhealthy',
+      detail: 'quick tunnel URL emitted but upstream 127.0.0.1:8976 is not reachable (requests will 502)',
+    })
+
+    expect(promptTunnelStatus(config, () => waiting)).toEqual({ status: 'ready', url })
+  })
+
+  test('is missing when the vault is disabled', () => {
+    const disabled = { typevault: { enabled: false, promptPort: PROMPT_PORT }, tunnels: [] }
+
+    expect(promptTunnelStatus(disabled, () => null)).toEqual({ status: 'tunnel-missing' })
   })
 })

@@ -60,7 +60,7 @@ For a passkey, focus the site's passkey button with your browser driver without 
 
 When a secret you need is not in the vault, call `vault_request` with the entry name, a preset (`api_key`, `password`, ...) and a reason. Send the user the returned link **and** match code, and tell them to check the code on the page before submitting. Never ask them to paste a secret into chat. The value is stored in your role's tier when they submit; check with `typevault ls`.
 
-If `vault_request` says the page has no public URL yet, its tunnel is still starting; try again in a moment.
+If `vault_request` says the page has no public URL yet, its tunnel is still starting; try again in a moment. If it says the tunnel is down, do not wait for it: tell the user you cannot open a secret link right now and why.
 
 ## Store secrets
 
