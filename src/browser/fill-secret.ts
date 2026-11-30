@@ -2,12 +2,14 @@
 // over CDP, so the model can enter a secret it never sees. The value only ever
 // travels runtime -> Chrome; every outcome reports where it went, never what.
 
-import { CdpConnection } from './cdp-connection'
+import { type CdpConnection, type RuntimeTabs, runtimeTabs, tabSession } from './cdp-connection'
 
 const DEFAULT_NAVIGATION_TIMEOUT_MS = 15_000
 // How long a real Enter gets to start a navigation before the form is
 // submitted directly instead.
 const ENTER_GRACE_MS = 2_000
+// Every remote handle a fill takes goes in this group, released when it ends: the tab sessions outlive the fill.
+export const FILL_OBJECT_GROUP = 'typeclaw-fill-secret'
 
 export type FillSecretOptions = {
   cdpUrl: string
@@ -24,11 +26,16 @@ export type FillSecretOutcome =
   | { status: 'refused'; reason: string }
 
 export async function fillSecretIntoFocusedField(options: FillSecretOptions): Promise<FillSecretOutcome> {
-  const cdp = await CdpConnection.open(options.cdpUrl)
+  // The runtime's own tab sessions, never detached: a detach would clear a tab's virtual authenticators, a driver's
+  // or a passkey ceremony's. What the fill turns on, it turns back off instead.
+  const tabs = await runtimeTabs(options.cdpUrl)
+  const { cdp } = tabs
+  const emulating: string[] = []
+  let pageEvents: string | undefined
   try {
-    const target = await pickTarget(cdp, options.url)
+    const target = await pickTarget(tabs, options.url, emulating)
     if ('reason' in target) return { status: 'refused', reason: target.reason }
-    const sessionId = target.sessionId ?? (await attachWithFocus(cdp, target.targetId))
+    const sessionId = target.sessionId ?? (await attachWithFocus(tabs, target.targetId, emulating))
     const focused = target.focus ?? (await inspectFocus(cdp, sessionId))
     if (focused.kind === 'none') {
       return {
@@ -42,6 +49,7 @@ export async function fillSecretIntoFocusedField(options: FillSecretOptions): Pr
       await cdp.send('Input.insertText', { text: options.value }, sessionId)
       if (!options.submit) return { status: 'filled', url: target.url, field: focused.field }
 
+      pageEvents = sessionId
       await cdp.send('Page.enable', {}, sessionId)
       const timeoutMs = options.navigationTimeoutMs ?? DEFAULT_NAVIGATION_TIMEOUT_MS
       const { frameTree } = (await cdp.send('Page.getFrameTree', {}, sessionId)) as {
@@ -89,7 +97,11 @@ export async function fillSecretIntoFocusedField(options: FillSecretOptions): Pr
     const cleared = focused.objectId !== undefined && (await clearField(cdp, sessionId, focused.objectId))
     return { status: 'not-navigated', url: target.url, field: focused.field, cleared }
   } finally {
-    cdp.close()
+    if (pageEvents !== undefined) await cdp.send('Page.disable', {}, pageEvents).catch(() => undefined)
+    for (const sessionId of emulating) {
+      await cdp.send('Runtime.releaseObjectGroup', { objectGroup: FILL_OBJECT_GROUP }, sessionId).catch(() => undefined)
+      await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: false }, sessionId).catch(() => undefined)
+    }
   }
 }
 
@@ -97,7 +109,12 @@ type TargetInfo = { targetId: string; type: string; url: string }
 
 type PickedTarget = { targetId: string; url: string; sessionId?: string; focus?: FocusInfo & { kind: 'editable' } }
 
-async function pickTarget(cdp: CdpConnection, url: string | undefined): Promise<PickedTarget | { reason: string }> {
+async function pickTarget(
+  tabs: RuntimeTabs,
+  url: string | undefined,
+  emulating: string[],
+): Promise<PickedTarget | { reason: string }> {
+  const { cdp } = tabs
   const { targetInfos } = (await cdp.send('Target.getTargets')) as { targetInfos: TargetInfo[] }
   const pages = targetInfos.filter((t) => t.type === 'page' && !/^(devtools|chrome|chrome-extension):/.test(t.url))
   const prefixed = url === undefined ? pages : pages.filter((t) => t.url === url || t.url.startsWith(url))
@@ -114,7 +131,7 @@ async function pickTarget(cdp: CdpConnection, url: string | undefined): Promise<
   // one tab whose focus sits in an editable field is the one just clicked.
   const focused: PickedTarget[] = []
   for (const t of matches) {
-    const sessionId = await attachWithFocus(cdp, t.targetId)
+    const sessionId = await attachWithFocus(tabs, t.targetId, emulating)
     const focus = await inspectFocus(cdp, sessionId)
     if (focus.kind === 'editable') focused.push({ targetId: t.targetId, url: t.url, sessionId, focus })
   }
@@ -124,13 +141,12 @@ async function pickTarget(cdp: CdpConnection, url: string | undefined): Promise<
   }
 }
 
-async function attachWithFocus(cdp: CdpConnection, targetId: string): Promise<string> {
-  const { sessionId } = (await cdp.send('Target.attachToTarget', { targetId, flatten: true })) as {
-    sessionId: string
-  }
+async function attachWithFocus(tabs: RuntimeTabs, targetId: string, emulating: string[]): Promise<string> {
+  const sessionId = await tabSession(tabs, targetId)
   // Background tabs (omowright opens them) report no focus; emulate it so
   // keyboard input reaches the focused element without stealing the window.
-  await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }, sessionId)
+  await tabs.cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }, sessionId)
+  emulating.push(sessionId)
   return sessionId
 }
 
@@ -176,7 +192,11 @@ async function inspectFocus(cdp: CdpConnection, sessionId: string): Promise<Focu
     return { kind: 'none', ...(info?.field ? { field: info.field } : {}) }
   // Hold a handle to the exact element so a later clear can't hit whatever
   // happens to be focused after the page changes.
-  const handle = (await cdp.send('Runtime.evaluate', { expression: `(${FOCUS_EXPRESSION}).el` }, sessionId)) as {
+  const handle = (await cdp.send(
+    'Runtime.evaluate',
+    { expression: `(${FOCUS_EXPRESSION}).el`, objectGroup: FILL_OBJECT_GROUP },
+    sessionId,
+  )) as {
     result: { objectId?: string }
   }
   return {

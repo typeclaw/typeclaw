@@ -112,3 +112,38 @@ export class CdpConnection {
     }
   }
 }
+
+// The runtime's own connection to a browser and its sessions on that browser's tabs, shared by the secret filler and
+// the passkey tool and kept for as long as Chrome keeps them. Chrome clears a tab's whole virtual-authenticator
+// environment, a driver's authenticators included, whenever any DevTools session on the tab detaches, so the runtime
+// never detaches: not on a refusal, not after a fill, and not after a ceremony.
+export type RuntimeTabs = { cdp: CdpConnection; sessions: Map<string, Promise<string>> }
+
+const runtimeBrowsers = new Map<string, Promise<RuntimeTabs>>()
+
+export async function runtimeTabs(cdpUrl: string): Promise<RuntimeTabs> {
+  const known = await runtimeBrowsers.get(cdpUrl)?.catch(() => undefined)
+  if (known !== undefined && !known.cdp.closed) return known
+  const opening = CdpConnection.open(cdpUrl).then((cdp) => {
+    const tabs: RuntimeTabs = { cdp, sessions: new Map() }
+    cdp.subscribe('Target.detachedFromTarget', undefined, (params) => {
+      const { targetId } = params as { targetId?: string }
+      if (targetId !== undefined) tabs.sessions.delete(targetId)
+    })
+    return tabs
+  })
+  runtimeBrowsers.set(cdpUrl, opening)
+  opening.catch(() => runtimeBrowsers.delete(cdpUrl))
+  return opening
+}
+
+export function tabSession(tabs: RuntimeTabs, targetId: string): Promise<string> {
+  const known = tabs.sessions.get(targetId)
+  if (known !== undefined) return known
+  const attaching = tabs.cdp
+    .send('Target.attachToTarget', { targetId, flatten: true })
+    .then((result) => (result as { sessionId: string }).sessionId)
+  tabs.sessions.set(targetId, attaching)
+  attaching.catch(() => tabs.sessions.delete(targetId))
+  return attaching
+}

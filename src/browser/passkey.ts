@@ -12,7 +12,7 @@
 
 import type { Passkey } from 'typevault'
 
-import { CdpConnection } from './cdp-connection'
+import { type CdpConnection, runtimeTabs, tabSession } from './cdp-connection'
 
 // A platform authenticator that verifies the user, so sites asking for a
 // discoverable, user-verified passkey (the common case) accept it.
@@ -42,7 +42,7 @@ export type PasskeyOutcome =
   | { status: 'refused'; reason: string }
 
 export async function answerPasskeyPrompt(options: PasskeyOptions): Promise<PasskeyOutcome> {
-  const tabs = await tabsOf(options.cdpUrl)
+  const tabs = await runtimeTabs(options.cdpUrl)
   const { cdp } = tabs
   const target = await pickPage(cdp, options.url)
   if ('reason' in target) return { status: 'refused', reason: target.reason }
@@ -53,7 +53,7 @@ export async function answerPasskeyPrompt(options: PasskeyOptions): Promise<Pass
       reason: `${target.url} is not a page of ${loaded.rp_id}, the site this passkey is for`,
     }
   }
-  const sessionId = await sessionOf(tabs, target.targetId)
+  const sessionId = await tabSession(tabs, target.targetId)
   // Background tabs report no focus; emulate it so the key press reaches the focused button.
   await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }, sessionId)
   try {
@@ -145,41 +145,6 @@ async function ceremony(
     url,
     credential: fromCdpCredential(credential, loaded),
   }
-}
-
-// The runtime's own connection to a browser and its sessions on that browser's tabs, kept for as long as Chrome
-// keeps them. Chrome clears a tab's whole virtual-authenticator environment, a driver's authenticators included,
-// whenever any DevTools session on the tab detaches, so this connection never detaches: not on a refusal, and not
-// after a ceremony.
-type Tabs = { cdp: CdpConnection; sessions: Map<string, Promise<string>> }
-
-const browsers = new Map<string, Promise<Tabs>>()
-
-async function tabsOf(cdpUrl: string): Promise<Tabs> {
-  const known = await browsers.get(cdpUrl)?.catch(() => undefined)
-  if (known !== undefined && !known.cdp.closed) return known
-  const opening = CdpConnection.open(cdpUrl).then((cdp) => {
-    const tabs: Tabs = { cdp, sessions: new Map() }
-    cdp.subscribe('Target.detachedFromTarget', undefined, (params) => {
-      const { targetId } = params as { targetId?: string }
-      if (targetId !== undefined) tabs.sessions.delete(targetId)
-    })
-    return tabs
-  })
-  browsers.set(cdpUrl, opening)
-  opening.catch(() => browsers.delete(cdpUrl))
-  return opening
-}
-
-function sessionOf(tabs: Tabs, targetId: string): Promise<string> {
-  const known = tabs.sessions.get(targetId)
-  if (known !== undefined) return known
-  const attaching = tabs.cdp
-    .send('Target.attachToTarget', { targetId, flatten: true })
-    .then((result) => (result as { sessionId: string }).sessionId)
-  tabs.sessions.set(targetId, attaching)
-  attaching.catch(() => tabs.sessions.delete(targetId))
-  return attaching
 }
 
 // WebAuthn's own rule: a page may use credentials for its registrable domain or any parent of it.
