@@ -1723,6 +1723,52 @@ describe('wrapSystemTool', () => {
     await rm(agentDir, { recursive: true, force: true })
   })
 
+  test('first-party watch probe.command is shell text, not a file operand; probe.cwd and other provenances stay scanned', async () => {
+    const agentDir = await mkdtemp(path.join(tmpdir(), 'typeclaw-watch-probe-'))
+    await mkdir(path.join(agentDir, 'workspace'), { recursive: true })
+    await writeFile(path.join(agentDir, 'workspace', 'check.sh'), 'exit 0')
+    const createArgs = (probe: Record<string, unknown>): Record<string, unknown> => ({
+      action: 'create',
+      description: 'wait for reply',
+      mode: 'diff',
+      probe,
+    })
+    const command = 'bash ./workspace/check.sh | tail -n 1'
+
+    const args = createArgs({ command })
+    const pinned = await enforceAndPinToolFiles({
+      tool: 'watch',
+      args,
+      agentDir,
+      genericInputs: true,
+      toolProvenance: 'first-party',
+    })
+    await pinned.cleanup()
+    expect(args.probe).toEqual({ command })
+
+    for (const toolProvenance of ['plugin', undefined] as const) {
+      await expect(
+        enforceAndPinToolFiles({
+          tool: 'watch',
+          args: createArgs({ command }),
+          agentDir,
+          genericInputs: true,
+          ...(toolProvenance === undefined ? {} : { toolProvenance }),
+        }),
+      ).rejects.toThrow(/ambiguous local file operand at key "probe.command"/)
+    }
+    await expect(
+      enforceAndPinToolFiles({
+        tool: 'watch',
+        args: createArgs({ command, cwd: 'workspace' }),
+        agentDir,
+        genericInputs: true,
+        toolProvenance: 'first-party',
+      }),
+    ).rejects.toThrow(/ambiguous local file operand at key "probe.cwd"/)
+    await rm(agentDir, { recursive: true, force: true })
+  })
+
   test('grant_role permission "channel.respond" is not scanned as a dotted filename-like operand', async () => {
     const agentDir = await mkdtemp(path.join(tmpdir(), 'typeclaw-grant-perm-'))
 
