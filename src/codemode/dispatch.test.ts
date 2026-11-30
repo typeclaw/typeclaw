@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -7,6 +7,8 @@ import { z } from 'zod'
 
 import { buildBuiltinPiToolOverrides, wrapPluginTool } from '@/agent/plugin-tools'
 import { createBudgetState, wrapToolDefinitionWithBudget } from '@/agent/tool-result-budget'
+import { resolveCapOptionsFromConfig } from '@/bundled-plugins/tool-result-cap'
+import { capToolResult } from '@/bundled-plugins/tool-result-cap/cap-result'
 import { createPermissionService } from '@/permissions/permissions'
 import { createHookBus } from '@/plugin'
 
@@ -66,12 +68,113 @@ describe.skipIf(process.platform === 'win32')('codemode wrapped tool routing', (
       directError = error instanceof Error ? error.message : String(error)
     }
     expect(directError).not.toBe('')
-    const result = await kernel.run('try { await tool.read({path:".env"}) } catch (error) { print(error.message) }', {
-      dispatch: createCodemodeDispatch({ tools: wrapped, getActiveNames: () => ['read'], context }),
-    })
+    const result = await kernel.run(
+      'const denied = await tool.read({path:".env"}); print(denied.isError, text(denied))',
+      {
+        dispatch: createCodemodeDispatch({ tools: wrapped, getActiveNames: () => ['read'], context }),
+      },
+    )
     expect(result.isError).toBe(false)
-    expect(result.text.trim()).toBe(directError)
+    expect(result.text).toContain(`]\ntrue ${directError}\n`)
     expect(result.text).not.toContain('canary')
+  })
+
+  test('one failing call in Promise.all keeps its siblings and the cell succeeds', async () => {
+    const dispatch = createCodemodeDispatch({
+      tools: tools(),
+      getActiveNames: () => ['read'],
+      context: testContext(dir),
+    })
+    const result = await kernel.run(
+      [
+        'const [missing, found] = await Promise.all([tool.read({path:"workspace/missing.txt"}), tool.read({path:"workspace/one.txt"})])',
+        'print(missing.isError, found.isError ?? false, text(found))',
+      ].join('\n'),
+      { dispatch },
+    )
+    expect(result.isError).toBe(false)
+    expect(result.text).toContain('true false selected line')
+    expect(result.text).toContain('[codemode: 1 tool call(s) returned isError; first: read: ')
+  })
+
+  test('the failure notice survives the default tool-result cap', async () => {
+    const dispatch = createCodemodeDispatch({
+      tools: tools(),
+      getActiveNames: () => ['read'],
+      context: testContext(dir),
+    })
+    const result = await kernel.run('print("x".repeat(33 * 1024)); await tool.read({path:".env"})', { dispatch })
+    const capped = { content: [{ type: 'text' as const, text: result.text }] }
+    const options = resolveCapOptionsFromConfig(undefined)
+    if (options === null) throw new Error('tool-result cap is disabled by default')
+    expect(capToolResult('codemode', capped, options).textsTruncated).toBe(1)
+    expect(capped.content[0]?.text).toStartWith('[codemode: 1 tool call(s) returned isError; first: read: ')
+  })
+
+  test('a zero-match grep is an ordinary result, not a failure', async () => {
+    const dispatch = createCodemodeDispatch({
+      tools: tools(),
+      getActiveNames: () => ['grep'],
+      context: testContext(dir),
+    })
+    const result = await kernel.run(
+      'const none = await tool.grep({pattern:"absent-token",path:"workspace/one.txt"}); print(none.isError === true, text(none))',
+      { dispatch },
+    )
+    expect(result).toMatchObject({ isError: false, toolCalls: 1, failedToolCalls: 0 })
+    expect(result.text).toStartWith('false No matches found')
+  })
+
+  test('the result counts only successful calls so an all-failed cell is distinguishable', async () => {
+    const logger = { info() {}, warn() {}, error() {} }
+    const failedFetch = wrapPluginTool(
+      {
+        description: 'fixture',
+        parameters: z.object({}),
+        execute: async () => ({ content: [{ type: 'text', text: 'fetch failed' }], details: { error: true } }),
+      },
+      {
+        pluginName: 'test',
+        toolName: 'plugin_fetch',
+        agentDir: dir,
+        sessionId: crypto.randomUUID(),
+        logger,
+        hooks: createHookBus(),
+      },
+    )
+    const dispatch = createCodemodeDispatch({
+      tools: [...tools(), failedFetch],
+      getActiveNames: () => ['read', 'write', 'plugin_fetch'],
+      context: testContext(dir),
+    })
+    const denied = 'tool.write({path:".env",content:"HIDDEN=changed"})'
+    const failed = await kernel.run(`await ${denied}`, { dispatch })
+    const rejected = await kernel.run(`await ${denied}; try { await tool.write({}) } catch {}`, { dispatch })
+    const reported = await kernel.run(`await Promise.all([${denied}, tool.plugin_fetch({})])`, { dispatch })
+    const mixed = await kernel.run(`await Promise.all([${denied}, tool.read({path:"workspace/one.txt"})])`, {
+      dispatch,
+    })
+    const none = await kernel.run('print(1)', { dispatch })
+    expect(failed).toMatchObject({ isError: false, toolCalls: 1, failedToolCalls: 1, succeededToolCalls: 0 })
+    expect(rejected).toMatchObject({ isError: false, toolCalls: 2, failedToolCalls: 1, succeededToolCalls: 0 })
+    expect(reported).toMatchObject({ isError: false, toolCalls: 2, failedToolCalls: 1, succeededToolCalls: 0 })
+    expect(mixed).toMatchObject({ isError: false, toolCalls: 2, failedToolCalls: 1, succeededToolCalls: 1 })
+    expect(none).toMatchObject({ isError: false, toolCalls: 0, succeededToolCalls: 0 })
+    expect(await readFile(join(dir, '.env'), 'utf8')).toBe('HIDDEN=canary')
+  })
+
+  test('a cell whose own code throws is still an error', async () => {
+    const dispatch = createCodemodeDispatch({
+      tools: tools(),
+      getActiveNames: () => ['read'],
+      context: testContext(dir),
+    })
+    const result = await kernel.run(
+      'const missing = await tool.read({path:"workspace/missing.txt"}); if (missing.isError) throw new Error("cell gave up")',
+      { dispatch },
+    )
+    expect(result.isError).toBe(true)
+    expect(result.text).toContain('cell gave up')
   })
 
   test('the final budget wrapper is shared with direct tool calls', async () => {
@@ -162,13 +265,14 @@ describe.skipIf(process.platform === 'win32')('codemode wrapped tool routing', (
       getActiveNames: () => ['grep'],
       context: testContext(dir),
     })
-    const broken = await kernel.run('await tool.grep({pattern:"Text\\(|Label(",path:"workspace/one.txt"})', {
-      dispatch,
-    })
+    const broken = await kernel.run(
+      'print(text(await tool.grep({pattern:"Text\\(|Label(",path:"workspace/one.txt"})))',
+      { dispatch },
+    )
     const valid = await kernel.run('print(text(await tool.grep({pattern:"selected",path:"workspace/one.txt"})))', {
       dispatch,
     })
-    expect(broken.isError).toBe(true)
+    expect(broken.isError).toBe(false)
     expect(broken.text).toContain('regex parse error')
     expect(broken.text).toContain('literal: true')
     expect(valid.isError).toBe(false)

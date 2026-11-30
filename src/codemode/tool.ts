@@ -57,7 +57,9 @@ export function registerCodemodeTool(options: {
         'Use await tool.read/grep/find/ls/bash/write/edit/web_search/web_fetch with their normal arguments, ' +
         "parallel(thunks) (up to 8 workers), print/display(value), and text(result, maxChars = 2000) to extract a result's text. " +
         'Tool calls return the normal content/details object; print selected text, not whole results. ' +
-        'A failed tool call rejects; wrap risky calls in try/catch so one failure does not discard a batch. ' +
+        'A failed tool call (a nonzero bash exit such as git grep with no match, a missing path, a denial) resolves with isError: true and the error text; check result.isError before using a result. ' +
+        'A tool.grep with zero matches is not a failure: it returns "No matches found". ' +
+        'Only refused or unavailable tools, invalid arguments, and cancellation reject. ' +
         'tool.grep patterns are ripgrep regex: escape ( ) [ ] and . as \\\\(, lookaround is unsupported, and literal:true matches plain text. ' +
         'Only active tools are callable; recursion, orchestration, posting, role changes and MCP dispatch are refused. ' +
         '30s default, 60s hard maximum; timeout kills the kernel. Output is capped at 64 KiB / 1000 lines. ' +

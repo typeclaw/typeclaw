@@ -52,10 +52,14 @@ export function createCodemodeDispatch(options: {
     try {
       return await tool.execute(request.callId, args, signal, undefined, options.context)
     } catch (error) {
-      if (request.name === 'grep' && error instanceof Error && error.message.includes('regex parse error')) {
-        throw new Error(error.message + GREP_REGEX_HINT, { cause: error })
-      }
-      throw error
+      // Cancellation ends the cell; it is not a result the code can act on.
+      if (signal.aborted) throw error
+      // An ordinary tool failure (no grep match, nonzero exit, missing path,
+      // guard denial) resolves like a direct call's error result. Rejecting
+      // would make one failure in Promise.all discard its siblings' results.
+      const message = error instanceof Error ? error.message : String(error)
+      const hint = request.name === 'grep' && message.includes('regex parse error') ? GREP_REGEX_HINT : ''
+      return { content: [{ type: 'text', text: message + hint }], details: undefined, isError: true }
     }
   }
 }
