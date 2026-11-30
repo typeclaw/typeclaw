@@ -187,6 +187,8 @@ export function createCloudflareQuickProvider(options: CloudflareQuickProviderOp
       // the pipe open long after cloudflared is gone.
       const exitGeneration = ++launchGeneration
       clearRecheckTimer()
+      // A quick tunnel's URL dies with its process; the next launch gets a new one.
+      state.url = null
       state.status = 'unhealthy'
       state.detail = `cloudflared exited ${code}`
       await Promise.race([stderrDone, sleep(stderrDrainMs)])
