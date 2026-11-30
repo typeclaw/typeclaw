@@ -201,6 +201,40 @@ describe('runBunInstall', () => {
     }
   })
 
+  test('runs beforeInstall only once the install is accepted, right before Bun starts', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'tc-bun-install-hook-'))
+    try {
+      // given
+      await writeFile(join(cwd, 'package.json'), '{}\n')
+      const order: string[] = []
+      const spawn = (() => {
+        order.push('spawn')
+        const empty = () => new ReadableStream<Uint8Array>({ start: (controller) => controller.close() })
+        return { exited: Promise.resolve(0), stdout: empty(), stderr: empty(), kill() {} }
+      }) as unknown as typeof Bun.spawn
+      const beforeInstall = async () => {
+        order.push('beforeInstall')
+      }
+
+      // when: one install is refused by its checks, then one is accepted
+      const refused = await runBunInstall(cwd, {
+        spawn,
+        beforeInstall,
+        env: { PATH: '/usr/bin', HTTPS_PROXY: 'http://user:pass@proxy.example:8080' },
+      })
+      const orderAfterRefusal = [...order]
+      const accepted = await runBunInstall(cwd, { spawn, beforeInstall, env: { PATH: '/usr/bin' } })
+
+      // then
+      expect(refused.ok).toBe(false)
+      expect(orderAfterRefusal).toEqual([])
+      expect(accepted).toEqual({ ok: true })
+      expect(order).toEqual(['beforeInstall', 'spawn'])
+    } finally {
+      await rm(cwd, { recursive: true, force: true })
+    }
+  })
+
   test('refuses a credentialed proxy or registry URL but passes credential-free ones', async () => {
     const cwd = await mkdtemp(join(tmpdir(), 'tc-bun-install-proxy-'))
     try {
