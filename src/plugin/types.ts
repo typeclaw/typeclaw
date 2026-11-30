@@ -256,6 +256,10 @@ export type ToolAfterEvent = {
   sessionId: string
   callId: string
   result: ToolResult
+  // Builtin `bash` only: the complete bounded output before pi cut it down to
+  // the displayed tail window. Never stored; for hooks that must scan what the
+  // window cut off (secret redaction).
+  completeOutput?: string
 }
 
 export type HookContext = {

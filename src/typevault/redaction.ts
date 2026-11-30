@@ -36,3 +36,23 @@ export async function vaultSecretValues(agentDir: string): Promise<readonly stri
   if (entriesStamp(agentDir) === stamp) cache.set(agentDir, { stamp, values: snapshot })
   return snapshot
 }
+
+// The forms TypeVault's redactor matches for one value (`typevault/redact`
+// createRedactor): raw, standard and URL-safe Base64 with and without padding,
+// JSON-escaped, and URI-encoded. Values shorter than four code points, empty
+// ones included, are skipped there too.
+export function vaultValueForms(value: string): string[] {
+  if (Array.from(value).length < 4) return []
+  const standard = Buffer.from(value, 'utf8').toString('base64')
+  const url = Buffer.from(value, 'utf8').toString('base64url')
+  const forms = new Set([
+    value,
+    standard,
+    standard.replace(/=+$/, ''),
+    url,
+    url.padEnd(Math.ceil(url.length / 4) * 4, '='),
+    JSON.stringify(value).slice(1, -1),
+    encodeURIComponent(value),
+  ])
+  return [...forms]
+}

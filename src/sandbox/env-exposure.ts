@@ -1,5 +1,8 @@
 import { DEFAULT_SANDBOX_ENV } from './policy'
 
+// Operator-authored, boot-only switch for tool-result secret redaction.
+export const REDACT_SECRETS_ENV = 'TYPECLAW_REDACT_SECRETS'
+
 // DEFAULT_SANDBOX_ENV names are sandbox-OWNED: build.ts renders them via
 // --setenv, but an inherited name skips that --setenv (inherit keeps the parent
 // value), so letting `.env` PATH/HOME/BUN_* through would REPLACE the sandbox's
@@ -23,6 +26,7 @@ const RUNTIME_OWNED_ENV_NAMES = new Set<string>([
   'TYPECLAW_HOSTD_BROKER_TOKEN',
   'TYPECLAW_MODEL_HTTP_ALLOW_INTERNAL_HOSTS',
   'TYPECLAW_MODEL_HTTP_ALLOW_INTERNAL_CIDRS',
+  REDACT_SECRETS_ENV,
 ])
 
 // Process-hijack vectors: an inherited value here changes how the shell, loader,

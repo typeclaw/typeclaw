@@ -847,6 +847,49 @@ describe('wrapPluginTool', () => {
     },
   )
 
+  test.skipIf(lacksInodeAnchoring)(
+    'a plugin tool error carries the tool.after rewrite when output cleanup also fails',
+    async () => {
+      const agentDir = await mkdtemp(path.join(tmpdir(), 'typeclaw-plugin-error-cleanup-'))
+      const output = path.join(agentDir, 'out.txt')
+      await writeFile(output, 'old')
+      const tool = defineTool({
+        description: '',
+        parameters: z.object({ path: z.string() }),
+        fileOperands: { output: ['path'] },
+        async execute() {
+          // Replacing the authorized output makes the pinned-file cleanup fail.
+          await rm(output)
+          await writeFile(output, 'new')
+          throw new Error('upload with key=raw-secret failed')
+        },
+      })
+      const hooks = createHookBus()
+      hooks.registerAll('p1', agentDir, noopLogger, {
+        'tool.after': (event) => {
+          for (const part of event.result.content) {
+            if (part.type === 'text') part.text = part.text.replace('raw-secret', '[masked]')
+          }
+        },
+      })
+      const wrapped = wrapPluginTool(tool, {
+        pluginName: 'writer',
+        toolName: 'declared_writer',
+        agentDir,
+        sessionId: 'error-cleanup',
+        logger: noopLogger,
+        hooks,
+      })
+      try {
+        await expect(wrapped.execute('c', { path: 'out.txt' }, undefined, undefined, {} as never)).rejects.toThrow(
+          'upload with key=[masked] failed',
+        )
+      } finally {
+        await rm(agentDir, { recursive: true, force: true })
+      }
+    },
+  )
+
   test('plugin-declared local input operands execute against an immutable snapshot', async () => {
     const agentDir = await mkdtemp(path.join(tmpdir(), 'typeclaw-declared-plugin-input-'))
     const safe = path.join(agentDir, 'safe.txt')
@@ -1112,6 +1155,32 @@ describe('wrapSystemTool', () => {
     expect(result.details).toEqual({ rewritten: true })
     expect(seen[0]).toEqual({ q: 'mutated' })
     expect(observed[0]).toEqual({ q: 'mutated' })
+  })
+
+  test('a system tool error carries the tool.after rewrite of its message', async () => {
+    const tool = definePiTool({
+      name: 'fetch_thing',
+      label: 'fetch_thing',
+      description: '',
+      parameters: Type.Object({}),
+      async execute() {
+        throw new Error('request to https://example.com/?key=raw-secret failed')
+      },
+    })
+    const hooks = createHookBus()
+    hooks.registerAll('p1', '/agent', noopLogger, {
+      'tool.after': (event) => {
+        for (const part of event.result.content) {
+          if (part.type === 'text') part.text = part.text.replace('raw-secret', '[masked]')
+        }
+      },
+    })
+
+    const wrapped = wrapSystemTool(tool, { agentDir: '/agent', sessionId: 's', hooks })
+
+    await expect(wrapped.execute('c', {}, undefined, undefined, {} as never)).rejects.toThrow(
+      'request to https://example.com/?key=[masked] failed',
+    )
   })
 
   test('tool.before { block: true } rejects TypeClaw system tool execution through the engine error path', async () => {
