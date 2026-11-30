@@ -23587,6 +23587,338 @@ describe('ChannelRouter GitHub review-thread closeout obligation', () => {
     await router.stop()
   })
 
+  test('a carrier ending without a verdict hands the round to a live sibling instead of posting the fallback', async () => {
+    // given: the carrier thread owes a close-out and a live sibling shares its pending round
+    __resetReviewVerdictGuardForTest()
+    const dir = await tempDir()
+    const logs: string[] = []
+    const sent: OutboundMessage[] = []
+    const { router, sessions } = makeRouter(dir, { logs, nowRef: { value: Date.now() } })
+    router.registerOutbound('github', async (message) => {
+      sent.push(message)
+      return { ok: true }
+    })
+    await router.route(
+      closeoutInbound({
+        ...carrierKey,
+        githubReviewRound: replyRound,
+        githubReviewThreadCloseout: { workspace: 'acme/repo', prNumber: 123, rootCommentId: 'carrier-thread' },
+      }),
+    )
+    await router.route(
+      closeoutInbound({
+        externalMessageId: 'sibling-inbound',
+        githubReviewRound: replyRound,
+        githubReviewThreadCloseout: undefined,
+      }),
+    )
+    for (const session of sessions) session.onPrompt = () => session.setAssistantText('NO_REPLY')
+    await router.__testing!.flushDebounce(GITHUB_KEY)
+
+    // when
+    await router.__testing!.flushDebounce(carrierKey)
+
+    // then: the sibling carries the round and the carrier thread waits on its verdict
+    expect(logs.some((line) => line.includes('carrier promoted'))).toBe(true)
+    expect(logs.some((line) => line.includes('github_thread_closeout_fallback'))).toBe(false)
+    expect(sent.map((message) => message.text)).not.toContain(GITHUB_REVIEW_THREAD_CLOSEOUT_FALLBACK_TEXT)
+    expect(router.hasOutstandingGithubReviewThreadCloseout?.('ses_fake_1')).toBe(true)
+    __resetReviewVerdictGuardForTest()
+    await router.stop()
+  })
+
+  test('a carrier keeps the round while idle queues a continuation after its correction', async () => {
+    // given: the carrier spends its correction waking a child, and the completion
+    //   turn relays an update without closing the owed thread
+    __resetReviewVerdictGuardForTest()
+    const dir = await tempDir()
+    const logs: string[] = []
+    const { router, sessions } = makeRouter(dir, { logs, nowRef: { value: Date.now() } })
+    router.registerOutbound('github', async () => ({ ok: true }))
+    await router.route(
+      closeoutInbound({
+        ...carrierKey,
+        githubReviewRound: replyRound,
+        githubReviewThreadCloseout: { workspace: 'acme/repo', prNumber: 123, rootCommentId: 'carrier-thread' },
+      }),
+    )
+    await router.route(
+      closeoutInbound({
+        externalMessageId: 'sibling-inbound',
+        githubReviewRound: replyRound,
+        githubReviewThreadCloseout: undefined,
+      }),
+    )
+    const [carrier, sibling] = sessions
+    sibling!.onPrompt = () => sibling!.setAssistantText('NO_REPLY')
+    carrier!.answerCompletionChecks = true
+    const seen: { promotedBeforeCheck: boolean | null } = { promotedBeforeCheck: null }
+    carrier!.onPrompt = async (text) => {
+      if (text.includes('still owes a close-out')) {
+        await router.injectSubagentCompletionReminder({
+          parentSessionId: 'ses_fake_1',
+          subagent: 'reviewer',
+          taskId: 'bg_relay',
+          ok: true,
+          durationMs: 1,
+        })
+      } else if (text.includes('bg_relay')) {
+        await router.send({ ...carrierKey, text: 'Still checking the new head.' })
+      } else if (text.includes(CHANNEL_COMPLETION_CHECK_PROMPT)) {
+        seen.promotedBeforeCheck = logs.some((line) => line.includes('carrier promoted'))
+      }
+      carrier!.setAssistantText('NO_REPLY')
+    }
+    await router.__testing!.flushDebounce(GITHUB_KEY)
+
+    // when
+    await router.__testing!.flushDebounce(carrierKey)
+
+    // then: the completion check runs while the original carrier still holds the round
+    expect(seen.promotedBeforeCheck).toBe(false)
+    __resetReviewVerdictGuardForTest()
+    await router.stop()
+  })
+
+  test('a former carrier keeps its deferred close-out past idle eviction and falls back once the round expires', async () => {
+    // given: a push-round carrier that owes a close-out hands the round to a live sibling
+    __resetReviewVerdictGuardForTest()
+    const dir = await tempDir()
+    const logs: string[] = []
+    const sent: OutboundMessage[] = []
+    const nowRef = { value: Date.now() }
+    const { router, sessions } = makeRouter(dir, { logs, nowRef })
+    router.registerOutbound('github', async (message) => {
+      sent.push(message)
+      return { ok: true }
+    })
+    const pushRound = { ...replyRound, kind: 'push', roundId: 'push-round' } as const
+    await router.route(
+      closeoutInbound({
+        ...carrierKey,
+        githubReviewRound: pushRound,
+        githubReviewThreadCloseout: { workspace: 'acme/repo', prNumber: 123, rootCommentId: 'carrier-thread' },
+      }),
+    )
+    await router.route(
+      closeoutInbound({
+        externalMessageId: 'sibling-inbound',
+        githubReviewRound: pushRound,
+        githubReviewThreadCloseout: undefined,
+      }),
+    )
+    for (const session of sessions) session.onPrompt = () => session.setAssistantText('NO_REPLY')
+    await router.__testing!.flushDebounce(GITHUB_KEY)
+    await router.__testing!.flushDebounce(carrierKey)
+    expect(logs.some((line) => line.includes('carrier promoted'))).toBe(true)
+
+    // when: the former carrier idles past eviction while the round is still pending
+    nowRef.value += SESSION_IDLE_MS + 1_000
+    await router.__testing!.runIdleGc()
+
+    // then: the owed close-out keeps it live and silent
+    expect(router.hasOutstandingGithubReviewThreadCloseout?.('ses_fake_1')).toBe(true)
+    expect(sent.map((message) => message.text)).not.toContain(GITHUB_REVIEW_THREAD_CLOSEOUT_FALLBACK_TEXT)
+
+    // when: the round expires with no verdict
+    nowRef.value += REVIEW_ROUND_TTL_MS
+    await router.__testing!.runIdleGc()
+
+    // then: exactly one fallback lands on the former carrier's thread, with no new inbound
+    const fallbacks = sent.filter((message) => message.text === GITHUB_REVIEW_THREAD_CLOSEOUT_FALLBACK_TEXT)
+    expect(fallbacks.map((message) => message.thread)).toEqual(['carrier-thread'])
+    __resetReviewVerdictGuardForTest()
+    await router.stop()
+  })
+
+  test('a former carrier whose round expires mid-sweep is released by the next sweep, not evicted', async () => {
+    // given: a push-round carrier hands off and idles, and another thread's
+    //   close-out is checked later in the same sweep
+    __resetReviewVerdictGuardForTest()
+    const dir = await tempDir()
+    const logs: string[] = []
+    const sent: OutboundMessage[] = []
+    const nowRef = { value: Date.now() }
+    let expireRoundDuringSweep = false
+    const { router, sessions } = makeRouter(dir, {
+      logs,
+      nowRef,
+      newestRunningChildSubagentStartedAt: (sessionId) => {
+        if (expireRoundDuringSweep && sessionId === 'ses_fake_3') {
+          expireRoundDuringSweep = false
+          nowRef.value += REVIEW_ROUND_TTL_MS
+        }
+        return null
+      },
+    })
+    router.registerOutbound('github', async (message) => {
+      sent.push(message)
+      return { ok: true }
+    })
+    const pushRound = { ...replyRound, kind: 'push', roundId: 'push-round' } as const
+    await router.route(
+      closeoutInbound({
+        ...carrierKey,
+        githubReviewRound: pushRound,
+        githubReviewThreadCloseout: { workspace: 'acme/repo', prNumber: 123, rootCommentId: 'carrier-thread' },
+      }),
+    )
+    await router.route(
+      closeoutInbound({
+        externalMessageId: 'sibling-inbound',
+        githubReviewRound: pushRound,
+        githubReviewThreadCloseout: undefined,
+      }),
+    )
+    const otherKey: ChannelKey = { ...GITHUB_KEY, thread: 'other-thread' }
+    await router.route(
+      closeoutInbound({
+        ...otherKey,
+        externalMessageId: 'other-inbound',
+        githubReviewThreadCloseout: {
+          workspace: 'acme/repo',
+          prNumber: 123,
+          rootCommentId: 'other-thread',
+          deferUntil: { kind: 'review-state-unknown', expiresAt: nowRef.value + 1_000 },
+        },
+      }),
+    )
+    for (const session of sessions) session.onPrompt = () => session.setAssistantText('NO_REPLY')
+    await router.__testing!.flushDebounce(GITHUB_KEY)
+    await router.__testing!.flushDebounce(carrierKey)
+    await router.__testing!.flushDebounce(otherKey)
+    expect(logs.some((line) => line.includes('carrier promoted'))).toBe(true)
+
+    // when: the round expires while the sweep checks the other thread
+    nowRef.value += SESSION_IDLE_MS + 1_000
+    expireRoundDuringSweep = true
+    await router.__testing!.runIdleGc()
+
+    // then: the former carrier survives this sweep
+    expect(logs.some((line) => line.includes('pr:123:carrier-thread idle_gc evicting'))).toBe(false)
+
+    // when: the next sweep runs
+    await router.__testing!.runIdleGc()
+
+    // then: it releases the close-out onto the former carrier's thread
+    const fallbacks = sent.filter((message) => message.text === GITHUB_REVIEW_THREAD_CLOSEOUT_FALLBACK_TEXT)
+    expect(fallbacks.map((message) => message.thread)).toContain('carrier-thread')
+    __resetReviewVerdictGuardForTest()
+    await router.stop()
+  })
+
+  test('a carrier that ends on a progress reply keeps its close-out until the round releases it', async () => {
+    // given: a push-round carrier spends its correction on a continue_after_reply progress reply
+    __resetReviewVerdictGuardForTest()
+    const dir = await tempDir()
+    const logs: string[] = []
+    const sent: OutboundMessage[] = []
+    const nowRef = { value: Date.now() }
+    const { router, sessions } = makeRouter(dir, { logs, nowRef })
+    router.registerOutbound('github', async (message) => {
+      sent.push(message)
+      return { ok: true }
+    })
+    const pushRound = { ...replyRound, kind: 'push', roundId: 'push-round' } as const
+    await router.route(
+      closeoutInbound({
+        ...carrierKey,
+        githubReviewRound: pushRound,
+        githubReviewThreadCloseout: { workspace: 'acme/repo', prNumber: 123, rootCommentId: 'carrier-thread' },
+      }),
+    )
+    await router.route(
+      closeoutInbound({
+        externalMessageId: 'sibling-inbound',
+        githubReviewRound: pushRound,
+        githubReviewThreadCloseout: undefined,
+      }),
+    )
+    const [carrier, sibling] = sessions
+    sibling!.onPrompt = () => sibling!.setAssistantText('NO_REPLY')
+    carrier!.onPrompt = async (text) => {
+      if (text.includes('still owes a close-out')) {
+        const progress = 'Still checking the new head.'
+        await router.send({ ...carrierKey, text: progress })
+        await carrier!.agent.afterToolCall!({
+          assistantMessage: assistantMessage('') as AfterToolCallContext['assistantMessage'],
+          toolCall: {
+            type: 'toolCall',
+            id: 'tc-progress',
+            name: 'channel_reply',
+            arguments: { text: progress },
+          } as AfterToolCallContext['toolCall'],
+          args: { text: progress },
+          result: {
+            content: [{ type: 'text' as const, text: 'ignored' }],
+            details: { ok: true, continue_after_reply: true },
+          } as AfterToolCallContext['result'],
+          isError: false,
+          context: { messages: [] },
+        })
+      }
+      carrier!.setAssistantText('NO_REPLY')
+    }
+    await router.__testing!.flushDebounce(GITHUB_KEY)
+    await router.__testing!.flushDebounce(carrierKey)
+
+    // when: it idles past eviction while the round is still pending
+    nowRef.value += SESSION_IDLE_MS + 1_000
+    await router.__testing!.runIdleGc()
+
+    // then: the session stays live with its close-out owed
+    expect(logs.some((line) => line.includes('pr:123:carrier-thread idle_gc evicting'))).toBe(false)
+    expect(router.hasOutstandingGithubReviewThreadCloseout?.('ses_fake_1')).toBe(true)
+
+    // when: the round expires
+    nowRef.value += REVIEW_ROUND_TTL_MS
+    await router.__testing!.runIdleGc()
+
+    // then: the release sweep posts the fallback on its thread
+    const fallbacks = sent.filter((message) => message.text === GITHUB_REVIEW_THREAD_CLOSEOUT_FALLBACK_TEXT)
+    expect(fallbacks.map((message) => message.thread)).toEqual(['carrier-thread'])
+    __resetReviewVerdictGuardForTest()
+    await router.stop()
+  })
+
+  test('a former carrier is evictable again once draft conversion clears its round', async () => {
+    // given: a carrier that owes a close-out hands the round to a live sibling
+    __resetReviewVerdictGuardForTest()
+    const dir = await tempDir()
+    const logs: string[] = []
+    const nowRef = { value: Date.now() }
+    const { router, sessions } = makeRouter(dir, { logs, nowRef })
+    router.registerOutbound('github', async () => ({ ok: true }))
+    await router.route(
+      closeoutInbound({
+        ...carrierKey,
+        githubReviewRound: replyRound,
+        githubReviewThreadCloseout: { workspace: 'acme/repo', prNumber: 123, rootCommentId: 'carrier-thread' },
+      }),
+    )
+    await router.route(
+      closeoutInbound({
+        externalMessageId: 'sibling-inbound',
+        githubReviewRound: replyRound,
+        githubReviewThreadCloseout: undefined,
+      }),
+    )
+    for (const session of sessions) session.onPrompt = () => session.setAssistantText('NO_REPLY')
+    await router.__testing!.flushDebounce(GITHUB_KEY)
+    await router.__testing!.flushDebounce(carrierKey)
+    expect(logs.some((line) => line.includes('carrier promoted'))).toBe(true)
+
+    // when: the PR is converted to draft and the session idles past eviction
+    await router.abortGithubPrTurn!('acme/repo', 123, 'pull request converted to draft')
+    nowRef.value += SESSION_IDLE_MS + 1_000
+    await router.__testing!.runIdleGc()
+
+    // then: the session is evicted instead of being pinned with no round to release it
+    expect(logs.some((line) => line.includes('pr:123:carrier-thread idle_gc evicting'))).toBe(true)
+    __resetReviewVerdictGuardForTest()
+    await router.stop()
+  })
+
   test('defers the fallback while a subagent completion reminder is queued for the next turn', async () => {
     // given: a close-out whose one correction retry is spent on a turn that
     //   spawned a reviewer, and the reviewer completes before that turn ends
