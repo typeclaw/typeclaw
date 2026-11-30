@@ -603,6 +603,7 @@ function makeRouter(
     isWatchVerdictPending?: CreateChannelRouterOptions['isWatchVerdictPending']
     reviewOutbound?: CreateChannelRouterOptions['reviewOutbound']
     outboundReviewerActive?: () => boolean
+    shutdownTypingClearTimeoutMs?: number
   } = {},
 ): { router: ChannelRouter; sessions: FakeSession[]; origins: SessionOrigin[] } {
   const sessions: FakeSession[] = options.sessions ?? []
@@ -619,6 +620,9 @@ function makeRouter(
     configForAdapter: () => options.config ?? baseConfig,
     ...(options.configuredAliases !== undefined ? { configuredAliases: options.configuredAliases } : {}),
     ...(options.ensureLiveTimeoutMs !== undefined ? { ensureLiveTimeoutMs: options.ensureLiveTimeoutMs } : {}),
+    ...(options.shutdownTypingClearTimeoutMs !== undefined
+      ? { shutdownTypingClearTimeoutMs: options.shutdownTypingClearTimeoutMs }
+      : {}),
     ...(options.retryRandom !== undefined ? { retryRandom: options.retryRandom } : {}),
     ...(options.onRetryBackoffStart !== undefined ? { onRetryBackoffStart: options.onRetryBackoffStart } : {}),
     ...(options.claimHandler !== undefined ? { claimHandler: options.claimHandler } : {}),
@@ -11663,6 +11667,37 @@ describe('ChannelRouter typing indicator', () => {
     })
     await router.route(inbound({ isDm: true, thread: null, typingThread: 'dm-ts-1', text: 'hi bot' }))
     expect(calls[0]).toEqual({ chat: 'c1', thread: null, typingThread: 'dm-ts-1' })
+  })
+
+  test('stopAllTyping clears live indicators and keeps typing off for later activity', async () => {
+    const dir = await tempDir()
+    const { router } = makeRouter(dir)
+    const phases: string[] = []
+    router.registerTyping('discord-bot', async (target) => {
+      phases.push(target.phase)
+    })
+    await router.route(inbound({ text: 'hi bot' }))
+
+    await router.stopAllTyping()
+    await router.route(inbound({ text: 'another', externalMessageId: 'm-2' }))
+
+    expect(phases).toEqual(['tick', 'stop'])
+    expect(router.__testing!.isTypingActive(KEY)).toBe(false)
+  })
+
+  test('stopAllTyping gives up on a stalled clear so shutdown can continue', async () => {
+    const dir = await tempDir()
+    const logs: string[] = []
+    const { router } = makeRouter(dir, { shutdownTypingClearTimeoutMs: 20, logs })
+    router.registerTyping('discord-bot', (target) =>
+      target.phase === 'stop' ? new Promise(() => {}) : Promise.resolve(),
+    )
+    await router.route(inbound({ text: 'hi bot' }))
+
+    await router.stopAllTyping()
+    await router.stop()
+
+    expect(logs.some((line) => line.includes('shutdown typing clear timed out'))).toBe(true)
   })
 
   test('typing-callback rejection does not crash route', async () => {

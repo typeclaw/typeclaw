@@ -965,6 +965,7 @@ export function createChannelManager(options: ChannelManagerOptions): ChannelMan
       lifecycleEpoch += 1
       stopRecoveryTimer()
       failed.clear()
+      await router.stopAllTyping()
       // Drain every id, not just the live ones: an in-flight retry for a
       // currently-dead adapter has to be awaited too, and its `canCommit` will
       // have aborted it by the time this barrier runs.

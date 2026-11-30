@@ -114,6 +114,7 @@ function fakeRouter(handler: (msg: OutboundMessage) => Promise<SendResult>): Cha
     registerHistoryAttachments: () => {},
     getSelfAliases: () => [],
     stop: async () => {},
+    stopAllTyping: async () => {},
     tearDownAllLive: async () => {},
     markRestartAbortForAllLive: async () => {},
     liveCount: () => 0,

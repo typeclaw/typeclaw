@@ -123,6 +123,7 @@ function makeRouter(options: FakeRouterOptions = {}): ChannelRouter & { searchSe
     reserveRestartHandoff: () => null,
     resumeRestartHandoff: async () => {},
     stop: async () => {},
+    stopAllTyping: async () => {},
     tearDownAllLive: async () => {},
     markRestartAbortForAllLive: async () => {},
     liveCount: () => 0,
