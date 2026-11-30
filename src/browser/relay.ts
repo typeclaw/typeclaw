@@ -47,6 +47,8 @@ export type CdpRelay = {
   // and its close keeps Chrome's side open. Chrome clears a tab's virtual authenticators whenever any DevTools
   // session on it detaches, so the runtime holds the tab while its own authenticator is in use.
   holdTab: (targetId: string) => () => void
+  // Whether a live session connection has WebAuthn enabled in a session on the tab, so may own its environment.
+  driverUsesWebAuthn: (targetId: string) => boolean
   // Drops a session's open connections so an ended session sends no new commands.
   disconnect: (owner: string) => void
   close: () => Promise<void>
@@ -66,6 +68,7 @@ export async function startCdpRelay(options: CdpRelayOptions): Promise<CdpRelay>
   return {
     port: address.port,
     holdTab: (targetId) => holds.hold(targetId),
+    driverUsesWebAuthn: (targetId) => holds.webAuthnOn(targetId),
     disconnect: (owner) => {
       for (const client of connections.get(owner) ?? []) client.destroy()
     },
@@ -109,7 +112,12 @@ function handleClient(
       const taps =
         owner === undefined || options.sessions === undefined
           ? undefined
-          : tabTaps(owner, options.sessions, () => holds.recheck())
+          : tabTaps(
+              owner,
+              options.sessions,
+              () => holds.recheck(),
+              (targetId) => holds.resetWebAuthn(targetId),
+            )
       const page = PAGE_PATH.exec(request.path)?.[1]
       if (taps !== undefined && page !== undefined) taps.attached(page)
       if (owner !== undefined && options.sessions !== undefined) {
@@ -205,10 +213,21 @@ function pipeUpgrade(
         client.pipe(upstream, { end: false })
         upstream.pipe(client)
         client.resume()
-        if (taps !== undefined) holds.track({ client, upstream, targets: taps.targets })
+        if (taps !== undefined)
+          holds.track({
+            client,
+            upstream,
+            targets: taps.targets,
+            webAuthnOn: taps.webAuthnOn,
+            resetWebAuthn: taps.resetWebAuthn,
+          })
       })
       upstream.on('error', () => client.destroy())
-      upstream.on('close', () => client.destroy())
+      upstream.on('close', () => {
+        client.destroy()
+        // Chrome's side is gone only now, a deferred disconnect included: its sessions detached from their tabs.
+        if (taps !== undefined) for (const tab of taps.attachedTabs()) holds.resetWebAuthn(tab)
+      })
       client.on('close', () => {
         if (taps === undefined) return void upstream.destroy()
         // Chrome creates the tab even though nobody reads the reply, so keep
@@ -224,6 +243,8 @@ function pipeUpgrade(
           if (holds.holdsAny(taps.targets)) return holds.onReleased(taps.targets, teardown)
           gone = true
           clearTimeout(giveUp)
+          // Reset before Chrome's side goes, so no ownership outlives the sessions this close detaches.
+          for (const tab of taps.attachedTabs()) holds.resetWebAuthn(tab)
           upstream.destroy()
         }
         // The grace only bounds the wait for a create reply; a hold still decides when the session ends.
@@ -257,37 +278,108 @@ type TabTaps = {
   pendingCreates: () => number
   onSettled: (callback: () => void) => void
   attached: (targetId: string) => void
+  // Whether one of this connection's sessions on the tab has WebAuthn enabled.
+  webAuthnOn: (targetId: string) => boolean
+  resetWebAuthn: (targetId: string) => void
+  // The tabs this connection's sessions are attached to upstream, the page of a page connection included.
+  attachedTabs: () => ReadonlySet<string>
 }
 
-function tabTaps(owner: string, sessions: CdpRelaySessions, onTarget: (targetId: string) => void): TabTaps {
+function tabTaps(
+  owner: string,
+  sessions: CdpRelaySessions,
+  onTarget: (targetId: string) => void,
+  // A tab's whole WebAuthn environment was reset (a confirmed disable or a detach), whoever's session it was.
+  onReset: (targetId: string) => void,
+): TabTaps {
   const targets = new Set<string>()
   const used = (targetId: string): void => {
     targets.add(targetId)
     sessions.onTabUsed(owner, targetId)
     onTarget(targetId)
   }
-  const pendingCreates = new Set<number>()
+  // Flattened sessions each number their own commands, so a reply is matched by its session and id together.
+  const key = (session: unknown, id: number): string => `${typeof session === 'string' ? session : ''}:${id}`
+  const pendingCreates = new Set<string>()
   const settledCallbacks: (() => void)[] = []
+  // WebAuthn is enabled per DevTools session, and a session belongs to one tab. A page-endpoint connection's own
+  // session has no id, and belongs to its page. State changes count once Chrome confirms them.
+  const PAGE_SESSION = ''
+  let page: string | undefined
+  const sessionTabs = new Map<string, string>()
+  const pendingAttaches = new Map<string, string>()
+  const pendingWebAuthn = new Map<string, { session: string; on: boolean }>()
+  const webAuthnSessions = new Set<string>()
+  const tabOf = (session: string): string | undefined => (session === PAGE_SESSION ? page : sessionTabs.get(session))
   const fromClient = createTextMessageTap((text) => {
+    if (text.includes('"WebAuthn.enable"') || text.includes('"WebAuthn.disable"')) {
+      const message = parseCdpMessage(text)
+      const on = message?.method === 'WebAuthn.enable'
+      if ((on || message?.method === 'WebAuthn.disable') && typeof message?.id === 'number') {
+        pendingWebAuthn.set(key(message.sessionId, message.id), {
+          session: typeof message.sessionId === 'string' ? message.sessionId : PAGE_SESSION,
+          on,
+        })
+      }
+    }
     if (!text.includes('"Target.')) return
     const message = parseCdpMessage(text)
     if (message?.method === 'Target.createTarget' && typeof message.id === 'number') {
-      pendingCreates.add(message.id)
+      pendingCreates.add(key(message.sessionId, message.id))
     } else if (message?.method === 'Target.attachToTarget' && typeof message.params?.['targetId'] === 'string') {
       used(message.params['targetId'])
+      if (typeof message.id === 'number')
+        pendingAttaches.set(key(message.sessionId, message.id), message.params['targetId'])
     }
   }, MAX_TAPPED_MESSAGE_BYTES)
   const fromBrowser = createTextMessageTap((text) => {
     // Engines that auto-attach (browser-use) learn of tabs from this event
     // instead of sending Target.attachToTarget themselves.
     if (text.includes('"Target.attachedToTarget"')) {
-      const info = parseCdpMessage(text)?.params?.['targetInfo'] as Record<string, unknown> | undefined
+      const params = parseCdpMessage(text)?.params
+      const info = params?.['targetInfo'] as Record<string, unknown> | undefined
+      if (typeof info?.['targetId'] === 'string' && typeof params?.['sessionId'] === 'string') {
+        sessionTabs.set(params['sessionId'], info['targetId'])
+      }
       if (info?.['type'] === 'page' && typeof info['targetId'] === 'string') used(info['targetId'])
       return
     }
-    if (pendingCreates.size === 0) return
+    if (text.includes('"Target.detachedFromTarget"')) {
+      const session = parseCdpMessage(text)?.params?.['sessionId']
+      if (typeof session === 'string') {
+        const tab = sessionTabs.get(session)
+        sessionTabs.delete(session)
+        webAuthnSessions.delete(session)
+        // Chrome disables a detaching session's handlers, which clears the tab's environment for every session.
+        if (tab !== undefined) onReset(tab)
+      }
+      return
+    }
+    if (pendingCreates.size === 0 && pendingAttaches.size === 0 && pendingWebAuthn.size === 0) return
     const message = parseCdpMessage(text)
-    if (typeof message?.id !== 'number' || message.method !== undefined || !pendingCreates.delete(message.id)) return
+    if (typeof message?.id !== 'number' || message.method !== undefined) return
+    const reply = key(message.sessionId, message.id)
+    const attaching = pendingAttaches.get(reply)
+    if (attaching !== undefined) {
+      pendingAttaches.delete(reply)
+      const session = message.result?.['sessionId']
+      if (typeof session === 'string') sessionTabs.set(session, attaching)
+      return
+    }
+    const change = pendingWebAuthn.get(reply)
+    if (change !== undefined) {
+      pendingWebAuthn.delete(reply)
+      if (message.error === undefined) {
+        if (change.on) webAuthnSessions.add(change.session)
+        else {
+          // Disabling clears the tab's shared environment, so every session's ownership of it ends.
+          const tab = tabOf(change.session)
+          if (tab !== undefined) onReset(tab)
+        }
+      }
+      return
+    }
+    if (!pendingCreates.delete(reply)) return
     const targetId = message.result?.['targetId']
     if (typeof targetId === 'string') sessions.onTabCreated(owner, targetId)
     if (pendingCreates.size === 0) for (const callback of settledCallbacks.splice(0)) callback()
@@ -298,11 +390,28 @@ function tabTaps(owner: string, sessions: CdpRelaySessions, onTarget: (targetId:
     fromBrowser,
     pendingCreates: () => pendingCreates.size,
     onSettled: (callback) => void settledCallbacks.push(callback),
-    attached: used,
+    attached: (targetId) => {
+      page = targetId
+      used(targetId)
+    },
+    webAuthnOn: (targetId) => {
+      for (const session of webAuthnSessions) if (tabOf(session) === targetId) return true
+      return false
+    },
+    resetWebAuthn: (targetId) => {
+      for (const session of webAuthnSessions) if (tabOf(session) === targetId) webAuthnSessions.delete(session)
+    },
+    attachedTabs: () => new Set([...sessionTabs.values(), ...(page === undefined ? [] : [page])]),
   }
 }
 
-type Piped = { client: Socket; upstream: Socket; targets: ReadonlySet<string> }
+type Piped = {
+  client: Socket
+  upstream: Socket
+  targets: ReadonlySet<string>
+  webAuthnOn: (targetId: string) => boolean
+  resetWebAuthn: (targetId: string) => void
+}
 
 class TabHolds {
   readonly #held = new Map<string, number>()
@@ -322,6 +431,15 @@ class TabHolds {
       else this.#held.delete(targetId)
       this.#settle()
     }
+  }
+
+  resetWebAuthn(targetId: string): void {
+    for (const piped of this.#tracked) piped.resetWebAuthn(targetId)
+  }
+
+  webAuthnOn(targetId: string): boolean {
+    for (const piped of this.#tracked) if (piped.webAuthnOn(targetId)) return true
+    return false
   }
 
   holdsAny(targets: ReadonlySet<string>): boolean {
@@ -368,8 +486,10 @@ class TabHolds {
 type CdpMessage = {
   id?: unknown
   method?: unknown
+  sessionId?: unknown
   params?: Record<string, unknown>
   result?: Record<string, unknown>
+  error?: unknown
 }
 
 function parseCdpMessage(text: string): CdpMessage | undefined {
@@ -441,7 +561,7 @@ export async function startTokenStreamRelay(options: {
   token: string
   upstreamSocket: string
   describe?: () => Promise<string>
-}): Promise<Omit<CdpRelay, 'disconnect' | 'holdTab'>> {
+}): Promise<Omit<CdpRelay, 'disconnect' | 'holdTab' | 'driverUsesWebAuthn'>> {
   const server = createServer((client) => {
     let buffered = Buffer.alloc(0)
     const onData = (chunk: Buffer): void => {

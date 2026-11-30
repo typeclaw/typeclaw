@@ -155,6 +155,7 @@ describe.skipIf(process.platform === 'win32')('browser_passkey', () => {
   const managed = () => ({
     cdpUrl: 'ws://127.0.0.1:1/devtools',
     holdTab: () => () => undefined,
+    driverUsesWebAuthn: () => true,
     takeTurn: turns,
   })
   const run = async (answer: typeof answerPasskeyPrompt, args: Record<string, unknown>): Promise<string> => {

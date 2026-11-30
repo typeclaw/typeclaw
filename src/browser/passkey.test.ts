@@ -208,6 +208,25 @@ describe('answerPasskeyPrompt', () => {
 
 describe('answerPasskeyPrompt on a tab it keeps', () => {
   test.each([
+    ['no driver enabled WebAuthn on the tab', false, true],
+    ['a driver enabled WebAuthn on the tab', true, false],
+    ['the relay cannot tell', undefined, false],
+  ] as const)('after a ceremony, disables WebAuthn only when %s says so', async (_, driverOwns, disables) => {
+    // given
+    const chrome = fakeChrome({ url: 'https://example.com/login', site: 'asserts' })
+    const driverUsesWebAuthn = driverOwns === undefined ? undefined : () => driverOwns
+
+    // when
+    await answerPasskeyPrompt({ cdpUrl: chrome.cdpUrl, credential: stored, driverUsesWebAuthn })
+
+    // then the empty virtual environment is dropped only when it was the tool's alone, after its authenticator went
+    const sent = methods(chrome.calls)
+    expect(sent.includes('WebAuthn.disable')).toBe(disables)
+    if (disables)
+      expect(sent.indexOf('WebAuthn.disable')).toBeGreaterThan(sent.indexOf('WebAuthn.removeVirtualAuthenticator'))
+  })
+
+  test.each([
     ['nothing is focused', { focused: null }],
     ['the tab already has a platform authenticator', { failAdd: true }],
   ] as const)('never detaches from the tab when it refuses because %s', async (_, refusal) => {

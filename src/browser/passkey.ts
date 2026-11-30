@@ -34,6 +34,8 @@ export type PasskeyOptions = {
   timeoutMs?: number
   // Keeps every other DevTools connection's detach from reaching the tab until the returned release runs.
   holdTab?: (targetId: string) => () => void
+  // False when no browser driver on the tab enabled WebAuthn, so the virtual environment is the tool's alone.
+  driverUsesWebAuthn?: (targetId: string) => boolean
 }
 
 export type PasskeyOutcome =
@@ -64,8 +66,6 @@ export async function answerPasskeyPrompt(options: PasskeyOptions): Promise<Pass
         reason: `nothing is focused on ${target.url}; focus the site's passkey button with your browser driver (without clicking it) first`,
       }
     }
-    // Left enabled afterwards: disabling WebAuthn is what clears the tab's shared environment, a driver's
-    // authenticators included.
     await cdp.send('WebAuthn.enable', { enableUI: false }, sessionId)
     // From here to the removal, no driver's detach reaches Chrome, so none can drop this authenticator mid-ceremony.
     const release = options.holdTab?.(target.targetId)
@@ -90,6 +90,11 @@ export async function answerPasskeyPrompt(options: PasskeyOptions): Promise<Pass
         return await ceremony(cdp, sessionId, authenticatorId, target.url, loaded, options.timeoutMs)
       } finally {
         await cdp.send('WebAuthn.removeVirtualAuthenticator', { authenticatorId }, sessionId).catch(() => undefined)
+        // An empty virtual environment still captures the page's own passkey requests, so it is dropped when it was
+        // the tool's alone. Disabling clears the whole environment, so one a driver also uses stays.
+        if (options.driverUsesWebAuthn?.(target.targetId) === false) {
+          await cdp.send('WebAuthn.disable', {}, sessionId).catch(() => undefined)
+        }
       }
     } finally {
       release?.()

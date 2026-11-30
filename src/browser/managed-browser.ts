@@ -41,6 +41,8 @@ export type ManagedBrowser = {
   sessionCdpUrl: (sessionId: string) => string
   // See CdpRelay.holdTab: a passkey ceremony holds its tab so no driver's detach clears its authenticator.
   holdTab: (targetId: string) => () => void
+  // See CdpRelay.driverUsesWebAuthn: the passkey tool leaves an environment a driver uses in place.
+  driverUsesWebAuthn: (targetId: string) => boolean
   // The runtime's own CDP tools take turns: a fill's detach must not clear a passkey ceremony's authenticator.
   takeTurn: Turns
   endSession: (sessionId: string) => Promise<void>
@@ -161,6 +163,7 @@ export async function startManagedBrowser(options: {
     token,
     sessionCdpUrl: (sessionId) => cdpWebSocketUrl(relay.port, sessions.tokenFor(sessionId)),
     holdTab: (targetId) => relay.holdTab(targetId),
+    driverUsesWebAuthn: (targetId) => relay.driverUsesWebAuthn(targetId),
     takeTurn: createTurns(),
     endSession: async (sessionId) => {
       relay.disconnect(sessionId)

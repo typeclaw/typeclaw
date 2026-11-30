@@ -203,10 +203,10 @@ export const BROWSERSKILL_PASSKEY_CONFLICT =
   "this agent's browser runs the BrowserSkill extension, whose debugger can detach from a tab outside TypeClaw's control and wipe the passkey mid-ceremony; an operator can remove `browserskill` from `browser.extensions` (restart required) to use passkeys"
 
 export function createPasskeyTool(
-  browser: Pick<ManagedBrowser, 'cdpUrl' | 'holdTab' | 'takeTurn'> & { unavailable?: string },
+  browser: Pick<ManagedBrowser, 'cdpUrl' | 'holdTab' | 'driverUsesWebAuthn' | 'takeTurn'> & { unavailable?: string },
   answer: typeof answerPasskeyPrompt = answerPasskeyPrompt,
 ) {
-  const { cdpUrl, holdTab, takeTurn, unavailable } = browser
+  const { cdpUrl, holdTab, driverUsesWebAuthn, takeTurn, unavailable } = browser
   return defineTool({
     description: [
       'Register or sign in with a passkey in a shared-browser tab, using a credential kept in the vault; the private key never enters your context.',
@@ -233,7 +233,7 @@ export function createPasskeyTool(
         if (args.action === 'register') {
           const planned = await planPasskeyRegistration(ctx.sessionId, args.name, 'register a passkey')
           if (!planned.ok) return text(`Not registered: ${planned.reason}.`)
-          const outcome = await answer({ cdpUrl, holdTab, ...tab })
+          const outcome = await answer({ cdpUrl, holdTab, driverUsesWebAuthn, ...tab })
           if (outcome.status === 'refused') return text(`Not registered: ${outcome.reason}.`)
           if (outcome.status === 'not-used') {
             return text(
@@ -254,7 +254,7 @@ export function createPasskeyTool(
         }
         const read = await readPasskeyForSignIn(ctx.sessionId, args.name, 'sign in with a passkey')
         if (!read.ok) return text(`Not signed in: ${read.reason}.`)
-        const outcome = await answer({ cdpUrl, holdTab, ...tab, credential: read.signIn.passkey })
+        const outcome = await answer({ cdpUrl, holdTab, driverUsesWebAuthn, ...tab, credential: read.signIn.passkey })
         if (outcome.status === 'refused') return text(`Not signed in: ${outcome.reason}.`)
         if (outcome.status === 'not-used') {
           return text(
