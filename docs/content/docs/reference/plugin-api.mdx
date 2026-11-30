@@ -108,8 +108,11 @@ type ToolContext = {
 type ToolResult = {
   content: ContentPart[] // { type: 'text'; text } | { type: 'image'; mimeType; data }
   details?: unknown
+  terminate?: boolean // skip the model call after this tool batch; only when every result in the batch sets it
 }
 ```
+
+`terminate` skips the automatic model call that would follow the tool batch. It applies only when every result in that batch sets it, and it does not cancel queued follow-up messages, which still start another model call. It also does not count as a channel reply: a channel turn that ends this way without delivering one can still be re-prompted by the channel router's recovery.
 
 `fileOperands` declares which string fields carry local filesystem paths. Entries are dotted operand paths: for example, `source.path` addresses `args.source.path`, while `attachments.path` addresses the `path` field of each object in an `attachments` array (array indexes are not part of the path). `input` operands pass through normal authorization and execute against bounded immutable snapshots. `output` operands are authorized and descriptor-anchored by the runtime before dispatch; a missing target is atomically reserved as a new single-link regular file, and the plugin writes the rewritten path it receives without performing its own anchoring. `create` is the exclusive-creation variant: the runtime verifies the destination is absent and descriptor-anchors its parent, while the plugin must create the rewritten path with `O_CREAT | O_EXCL`; cleanup verifies the resulting file is single-link and remains below the authorized parent. `destructive` operands are not treated as reads or snapshotted, so the tool's delete/move primitive remains responsible for their authorization and anchoring. `nonFile` marks a field as a remote identifier or control token even if its value happens to name an existing agent-root entry; use it narrowly and never for a field the tool may open locally. MCP servers declare the same five categories over the wire via `_meta['x-file-operands']`; see [MCP](/docs/reference/mcp) for the wire format and malformed-declaration rules.
 

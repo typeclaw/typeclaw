@@ -10,6 +10,9 @@ export type ContentPart = { type: 'text'; text: string } | { type: 'image'; mime
 export type ToolResult = {
   content: ContentPart[]
   details?: unknown
+  // Stops the agent loop after the current tool batch instead of sending the
+  // results back to the model. Honored only when every result in the batch sets it.
+  terminate?: boolean
 }
 
 export type ToolLogger = {

@@ -1887,7 +1887,7 @@ function replaceResultPath(result: ToolResult, rewrite: Rewrite): ToolResult {
     part.type === 'text' ? { ...part, text: part.text.split(rewrite.pinned).join(rewrite.original) } : part,
   )
   const details = replaceDeep(result.details, rewrite)
-  return { content, details }
+  return { ...result, content, details }
 }
 
 function replaceDeep(value: unknown, rewrite: Rewrite): unknown {
