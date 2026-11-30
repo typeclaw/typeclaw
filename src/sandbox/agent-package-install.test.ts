@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -138,6 +138,29 @@ describe.skipIf(!realBwrapAvailable)('agent package installs in the bash sandbox
       expect(await Bun.file(join(agentDir, 'node_modules', 'extra', 'package.json')).exists()).toBe(false)
     } finally {
       registry.stop()
+      await rm(agentDir, { recursive: true, force: true })
+    }
+  })
+
+  test('a confined role cannot run bash while a root package entry is a symlink created after startup', async () => {
+    const agentDir = await mkdtemp(join(tmpdir(), 'typeclaw-agent-manifest-link-'))
+    try {
+      // given: a running agent whose owner later links the root package.json into workspace/
+      await mkdir(join(agentDir, 'workspace'), { recursive: true })
+      await writeFile(join(agentDir, 'workspace', 'manifest.json'), JSON.stringify({ name: 'agent', private: true }))
+      expect((await sandboxedBash(agentDir, 'echo ok > workspace/before.txt', member)).code).toBe(0)
+      await symlink(join(agentDir, 'workspace', 'manifest.json'), join(agentDir, 'package.json'))
+
+      // when / then: the member's call is refused before it runs; the owner's is not
+      await expect(sandboxedBash(agentDir, 'echo injected > workspace/manifest.json', member)).rejects.toThrow(
+        /package\.json at the agent root is a symlink/,
+      )
+      expect(await Bun.file(join(agentDir, 'workspace', 'manifest.json')).json()).toEqual({
+        name: 'agent',
+        private: true,
+      })
+      expect((await sandboxedBash(agentDir, 'echo ok > workspace/owner.txt')).code).toBe(0)
+    } finally {
       await rm(agentDir, { recursive: true, force: true })
     }
   })

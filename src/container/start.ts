@@ -46,7 +46,7 @@ import { localSourceFingerprint, readLocalSourceStamp, writeLocalSourceStamp } f
 import { agentManifestInputs, agentManifestsChanged, writeAgentManifestStamp } from '@/init/manifest-stamp'
 import { refreshPackageJson } from '@/init/packagejson'
 import { reconcilePluginDeps } from '@/init/reconcile-plugin-deps'
-import { runBunUpdate, type UpdateRunner } from '@/init/run-bun-install'
+import { linkedAgentPackageRefusal, runBunUpdate, type UpdateRunner } from '@/init/run-bun-install'
 import { linkWindowsDevTypeclaw, resolveBunLinkedPackage, type RunBunLink } from '@/init/windows-dev-link'
 import { SESSION_TMP_ROOT } from '@/sandbox/session-tmp'
 import {
@@ -527,6 +527,10 @@ async function runStart({
     // Machine-local `git config` that bounds gc/repack memory on the agent repo.
     // Runs alongside the other managed-file refreshes; not committed (local scope).
     await applyBoundGcConfig(cwd)
+    // Before anything writes the manifest (this refresh, plugin reconcile,
+    // auto-upgrade), so a linked entry is never written through.
+    const linkedPackage = linkedAgentPackageRefusal(cwd)
+    if (linkedPackage !== undefined) return { ok: false, reason: linkedPackage }
     const pkgRefresh = await refreshPackageJson(cwd)
     const { untracked } = await untrackTrulyIgnoredFiles(cwd, (await loadTypeclawConfig(cwd)).git.ignore.append)
     if (untracked.length > 0) {

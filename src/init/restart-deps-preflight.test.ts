@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises'
+import { mkdtemp, mkdir, writeFile, rm, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -16,6 +16,21 @@ async function writePackage(dir: string, name: string, pkg: unknown): Promise<vo
 }
 
 describe('validateRestartDeps', () => {
+  test('refuses when the root package.json is a symlink', async () => {
+    const cwd = await makeAgentDir()
+    try {
+      await mkdir(join(cwd, 'workspace'), { recursive: true })
+      await writeFile(join(cwd, 'workspace', 'manifest.json'), '{}')
+      await symlink(join(cwd, 'workspace', 'manifest.json'), join(cwd, 'package.json'))
+
+      const result = await validateRestartDeps({ cwd, plugins: [] })
+
+      expect(result.ok ? '' : result.reason).toContain('package.json in ')
+    } finally {
+      await rm(cwd, { recursive: true, force: true })
+    }
+  })
+
   test('refuses when a workspace member pins a non-workspace dep via workspace:*', async () => {
     const cwd = await makeAgentDir()
     try {

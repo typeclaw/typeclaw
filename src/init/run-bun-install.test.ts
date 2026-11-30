@@ -1,6 +1,6 @@
 import { describe, expect, test, spyOn } from 'bun:test'
 import { existsSync } from 'node:fs'
-import { link, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -457,6 +457,38 @@ try { withConfigFileLockSync(${JSON.stringify(join(cwd, 'typeclaw.json'))}, () =
       await rm(cwd, { recursive: true, force: true })
     }
   })
+})
+
+describe('linked agent package entries', () => {
+  test.each(['package.json', 'node_modules'])(
+    'install and update refuse a symlinked root %s without spawning Bun',
+    async (name) => {
+      const cwd = await mkdtemp(join(tmpdir(), 'tc-bun-install-linked-'))
+      try {
+        // given: the entry links into workspace/
+        await mkdir(join(cwd, 'workspace', 'target'), { recursive: true })
+        await writeFile(join(cwd, 'workspace', 'manifest.json'), '{}')
+        if (name === 'package.json') await symlink(join(cwd, 'workspace', 'manifest.json'), join(cwd, 'package.json'))
+        else {
+          await writeFile(join(cwd, 'package.json'), '{}')
+          await symlink(join(cwd, 'workspace', 'target'), join(cwd, 'node_modules'))
+        }
+        const spawned = spawnCapturingEnv()
+
+        // when
+        const install = await runBunInstall(cwd, { spawn: spawned.spawn, env: { PATH: '/usr/bin' } })
+        const update = await runBunUpdate(cwd, 'typeclaw', { spawn: spawned.spawn, env: { PATH: '/usr/bin' } })
+
+        // then
+        for (const result of [install, update]) {
+          expect(result.ok ? '' : result.reason).toContain(`${name} in `)
+        }
+        expect(spawned.calls).toEqual([])
+      } finally {
+        await rm(cwd, { recursive: true, force: true })
+      }
+    },
+  )
 })
 
 describe('runBunPmViewVersion', () => {

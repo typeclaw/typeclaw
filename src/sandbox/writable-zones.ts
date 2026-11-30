@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import { lstatSync } from 'node:fs'
 import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises'
 import path, { isAbsolute, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -190,6 +191,17 @@ export async function resolveProtectedZones(agentDir: string): Promise<Protected
   }
 
   return { dirs: dedupe(dirs), files: dedupe(files) }
+}
+
+// The agent root is read-only to confined sessions, but a link at the root can
+// point into a zone they can write, directly or through further links, and so
+// change what the host installs and the runtime imports. Startup refuses to
+// install and confined bash refuses to run while any of these is a link, which
+// covers every such chain at once.
+export function symlinkedAgentPackageEntries(agentDir: string): string[] {
+  return ['package.json', 'bun.lock', 'node_modules'].filter(
+    (name) => lstatSync(join(agentDir, name), { throwIfNoEntry: false })?.isSymbolicLink() === true,
+  )
 }
 
 export async function isGitControlPath(agentDir: string, candidate: string): Promise<boolean> {

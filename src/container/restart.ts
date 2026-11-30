@@ -1,3 +1,5 @@
+import { linkedAgentPackageRefusal } from '@/init/run-bun-install'
+
 import { type AgentOperationLease, type WithAgentOperationLock, withAgentOperationLock } from './agent-operation-lock'
 import { type CurrentHostDaemon, start, type StartResult } from './start'
 import { stop, type StopResult } from './stop'
@@ -39,6 +41,9 @@ async function restartWithLease(
   lease: AgentOperationLease,
   operationLock: WithAgentOperationLock,
 ): Promise<RestartResult> {
+  // start() would refuse this, but only after stop() took the agent offline.
+  const linked = linkedAgentPackageRefusal(options.cwd)
+  if (linked !== undefined) return { ok: false, reason: linked }
   const stopped = await stop({
     cwd: options.cwd,
     onWarning: options.onWarning,

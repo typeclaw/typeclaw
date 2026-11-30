@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'bun:test'
-import { resolve } from 'node:path'
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 
 import type { AgentOperation, AgentOperationLease, WithAgentOperationLock } from './agent-operation-lock'
 import { restart } from './restart'
@@ -30,6 +32,36 @@ describe('restart', () => {
       { operation: 'stop', lease },
       { operation: 'start', lease },
     ])
+  })
+
+  test('refuses before stopping when a root package entry is a symlink', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'typeclaw-restart-linked-'))
+    try {
+      // given: a running agent whose root package.json links into workspace/
+      await mkdir(join(cwd, 'workspace'), { recursive: true })
+      await writeFile(join(cwd, 'workspace', 'manifest.json'), '{}')
+      await symlink(join(cwd, 'workspace', 'manifest.json'), join(cwd, 'package.json'))
+      const operations: string[] = []
+      const operationLock: WithAgentOperationLock = async <T>(
+        input: { agentDir: string; operation: AgentOperation; lease?: AgentOperationLease },
+        run: (lease: AgentOperationLease) => Promise<T>,
+      ) => {
+        operations.push(input.operation)
+        if (input.operation === 'restart') {
+          return { ok: true, value: await run({ containerName: 'test-agent', agentDir: resolve(input.agentDir) }) }
+        }
+        return { ok: true, value: { ok: true } as T }
+      }
+
+      // when
+      const result = await restart({ cwd, preferredHostPort: 8973, operationLock })
+
+      // then: the current container was never stopped
+      expect(result.ok ? '' : result.reason).toContain('package.json in ')
+      expect(operations).toEqual(['restart'])
+    } finally {
+      await rm(cwd, { recursive: true, force: true })
+    }
   })
 
   test('short-circuits start when stop fails', async () => {

@@ -20,6 +20,7 @@ import {
   resolveProcSelfExe,
   resolveProtectedZones,
   resolveSandboxSymlinks,
+  symlinkedAgentPackageEntries,
   resolveWritableZones,
   SandboxDegradedProcError,
   SandboxProcProbeUnverifiedError,
@@ -176,6 +177,12 @@ export async function prepareBashSandbox(options: BashSandboxRequest): Promise<P
       files,
     })
     const writableRoot = canWriteAgentRootInSandbox(permissions, origin)
+    const linkedPackage = writableRoot ? [] : symlinkedAgentPackageEntries(agentDir)
+    if (linkedPackage.length > 0) {
+      throw new SandboxPolicyError(
+        `[TypeClaw sandbox] This command was not run: ${linkedPackage.join(', ')} at the agent root is a symlink, which can point into a folder this session can write and so change the agent's dependencies. Ask an owner or trusted session, or the operator, to replace it with the file or directory it points to.`,
+      )
+    }
     const baseProtectedZones =
       writableRoot || writable.dirs.includes(join(agentDir, '.git'))
         ? subtractMasked(await resolveProtectedZones(agentDir), { dirs, files })

@@ -6,6 +6,7 @@ import {
   COPYFILE_INSTALL_MARKER,
   type InstallResult,
   type InstallRunner,
+  linkedAgentPackageRefusal,
   markIndependentInstall,
   recoverHiddenOperatorDotenv,
   runBunInstall,
@@ -65,6 +66,9 @@ export async function ensureDepsInstalled(options: EnsureDepsOptions): Promise<E
   const { cwd } = options
   const install = options.install ?? runBunInstall
   const detect = options.detect ?? detectMissingDeps
+  // Checked before the rebuild below can move a linked node_modules aside.
+  const linked = linkedAgentPackageRefusal(cwd)
+  if (linked !== undefined) return { ok: false, reason: linked, missing: [] }
   // A crashed host Bun run can leave the operator's .env in credential staging,
   // and an interrupted rebuild can leave the last working tree aside; put both
   // back before anything reads the folder.

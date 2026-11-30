@@ -349,6 +349,35 @@ describe('ensureDepsInstalled', () => {
     expect(existsSync(join(root, 'node_modules', 'partial'))).toBe(false)
   })
 
+  test.each(['package.json', 'node_modules'])('refuses to install when the root %s is a symlink', async (name) => {
+    // given: the entry is a link into workspace/, which confined sessions can write
+    await mkdir(join(root, 'workspace', 'target'), { recursive: true })
+    await writeFile(join(root, 'workspace', 'manifest.json'), JSON.stringify({ name: 'agent' }))
+    if (name === 'package.json') await symlink(join(root, 'workspace', 'manifest.json'), join(root, 'package.json'))
+    else {
+      await writePackageJson(root, { name: 'agent' })
+      await symlink(join(root, 'workspace', 'target'), join(root, 'node_modules'))
+    }
+    let installed = 0
+
+    // when
+    const result = await ensureDepsInstalled({
+      cwd: root,
+      detect: async () => ['zod'],
+      install: async () => {
+        installed++
+        return { ok: true }
+      },
+    })
+
+    // then: nothing ran, and the reason names the entry and the fix
+    expect(installed).toBe(0)
+    expect(result).toMatchObject({ ok: false })
+    if (result.ok) throw new Error('expected refusal')
+    expect(result.reason).toContain(`${name} in `)
+    expect(result.reason).toContain('Replace it with the file or directory it points to')
+  })
+
   test('puts the legacy tree back when the rebuild install fails', async () => {
     await mkdir(join(root, 'node_modules', 'kept'), { recursive: true })
     await writeFile(join(root, 'node_modules', 'kept', 'index.js'), 'old')
