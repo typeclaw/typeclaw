@@ -50,6 +50,11 @@ export type TunnelProviderHandle = {
 
 export type TunnelLogSubscriber = (line: string) => void
 
+export type TunnelProviderLogger = {
+  warn: (m: string) => void
+  error: (m: string) => void
+}
+
 export type TunnelUrlChangedPayload = {
   kind: 'tunnel-url-changed'
   tunnelName: string

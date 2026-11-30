@@ -1,5 +1,5 @@
 import { describe, expect, it, test } from 'bun:test'
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -186,6 +186,56 @@ sleep 30
   })
 
   // Spawns cloudflared; absent on the Windows runner. #899
+  test.skipIf(onWindows)('restarts after an exit even while a leftover process holds stderr open', async () => {
+    const scratchDir = createScratchDir()
+    const countFile = join(scratchDir, 'count.txt')
+    const releaseFile = join(scratchDir, 'release')
+    const releasedFile = join(scratchDir, 'released')
+    const binary = installFakeCloudflared(
+      scratchDir,
+      `
+count=0
+if [ -f "${countFile}" ]; then count=$(cat "${countFile}"); fi
+count=$((count + 1))
+printf '%s' "$count" > "${countFile}"
+if [ "$count" -eq 1 ]; then
+  (i=0; while [ ! -f '${releaseFile}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i + 1)); done; touch '${releasedFile}') &
+  echo first crash >&2
+  exit 2
+fi
+echo "https://after-held-stderr.trycloudflare.com" >&2
+trap 'exit 0' TERM
+sleep 30
+`,
+    )
+    const urls: string[] = []
+    const provider = createCloudflareQuickProvider({
+      config,
+      upstreamPort: 8975,
+      binary,
+      onUrlChange: (url) => urls.push(url),
+      probeUpstream: async () => true,
+      restartBackoffMs: [1],
+      stderrDrainMs: 10,
+      logger: { warn: () => {}, error: () => {} },
+      stopGraceMs: 10,
+    })
+
+    try {
+      await provider.start()
+      await waitFor(() => urls.length === 1, { description: 'URL from the relaunch' })
+
+      expect(urls).toEqual(['https://after-held-stderr.trycloudflare.com'])
+      expect(await readFile(countFile, 'utf8')).toBe('2')
+    } finally {
+      writeFileSync(releaseFile, '')
+      await waitFor(() => existsSync(releasedFile), { description: 'stderr holder released' })
+      await provider.stop()
+      rmSync(scratchDir, { recursive: true, force: true })
+    }
+  })
+
+  // Spawns cloudflared; absent on the Windows runner. #899
   test.skipIf(onWindows)('stops retrying after the failure cap is reached before any URL is emitted', async () => {
     const scratchDir = createScratchDir()
     const countFile = join(scratchDir, 'count.txt')
@@ -200,6 +250,8 @@ echo crash "$count" >&2
 exit 3
 `,
     )
+    const warnings: string[] = []
+    const errors: string[] = []
     const provider = createCloudflareQuickProvider({
       config,
       upstreamPort: 8975,
@@ -207,6 +259,7 @@ exit 3
       onUrlChange: () => {},
       restartBackoffMs: [1],
       maxConsecutiveFailuresWithoutUrl: 2,
+      logger: { warn: (m) => warnings.push(m), error: (m) => errors.push(m) },
     })
 
     try {
@@ -214,6 +267,12 @@ exit 3
       await waitFor(() => provider.snapshot().status === 'permanently-failed', { description: 'permanent failure' })
 
       expect(await readFile(countFile, 'utf8')).toBe('2')
+      expect(warnings).toEqual([
+        '[tunnels] github-webhook: cloudflared exited 3; restarting in 1ms; last output: crash 1',
+      ])
+      expect(errors).toEqual([
+        '[tunnels] github-webhook: cloudflared exited 3; retry cap reached before URL emission; last output: crash 2',
+      ])
       await provider.stop()
     } finally {
       await provider.stop()
