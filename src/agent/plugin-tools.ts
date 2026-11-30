@@ -457,7 +457,7 @@ export function wrapPluginTool(tool: Tool<any>, opts: WrapToolOptions): ToolDefi
       if (finalError !== undefined) {
         const failure = errorResult(finalError instanceof Error ? finalError.message : String(finalError))
         await runToolAfterSafely(opts, opts.toolName, toolCallId, failure)
-        if (cleanupError !== undefined) throw finalError
+        if (cleanupError !== undefined) throw errorWithResultText(finalError, failure)
         return failure
       }
       if (result === undefined) throw new Error('plugin tool execution returned no result')
@@ -572,8 +572,7 @@ export function wrapSystemTool<TParams extends TSchema, TDetails = unknown, TSta
       }
       const finalError = executionError ?? cleanupError
       if (finalError !== undefined) {
-        await runToolAfterSafely(opts, tool.name, toolCallId, toErrorResult(finalError))
-        throw finalError
+        throw await runToolAfterOnError(opts, tool.name, toolCallId, finalError)
       }
       if (result === undefined) throw new Error('system tool execution returned no result')
       const restoredResult = pinnedFiles.restoreResult({
@@ -973,17 +972,7 @@ export function wrapBuiltinToolDefinition<TParams extends TSchema, TDetails = un
             renderSandboxPolicyNote(preparedSandboxRuntime.withheld, opts.agentDir),
           )
         }
-        const errorResult = toErrorResult(finalError)
-        await runToolAfterSafely(opts, tool.name, toolCallId, errorResult)
-        const annotatedMessage = errorResult.content
-          .filter((part) => part.type === 'text')
-          .map((part) => part.text)
-          .join('\n')
-        if (annotatedMessage !== (finalError instanceof Error ? finalError.message : String(finalError))) {
-          if (finalError instanceof Error) finalError.message = annotatedMessage
-          else finalError = new Error(annotatedMessage)
-        }
-        throw finalError
+        throw await runToolAfterOnError(opts, tool.name, toolCallId, finalError)
       }
       if (pinnedFiles === undefined) throw new Error('tool file boundary was not initialized')
       if (rawResult === undefined) throw new Error('tool execution returned no result')
@@ -1048,6 +1037,30 @@ function toErrorResult(error: unknown): ToolResult {
 
 // The original tool error must always propagate, so a failure inside the
 // after-hook itself is swallowed rather than masking the real cause.
+// The thrown error becomes the tool result the model sees, so it carries any
+// rewrite an after-hook made (annotations, secret redaction), not the raw text.
+async function runToolAfterOnError(
+  opts: WrapSystemToolOptions,
+  tool: string,
+  callId: string,
+  error: unknown,
+): Promise<unknown> {
+  const errorResult = toErrorResult(error)
+  await runToolAfterSafely(opts, tool, callId, errorResult)
+  return errorWithResultText(error, errorResult)
+}
+
+function errorWithResultText(error: unknown, result: ToolResult): unknown {
+  const message = result.content
+    .filter((part) => part.type === 'text')
+    .map((part) => part.text)
+    .join('\n')
+  if (message === (error instanceof Error ? error.message : String(error))) return error
+  if (!(error instanceof Error)) return new Error(message)
+  error.message = message
+  return error
+}
+
 async function runToolAfterSafely(
   opts: WrapSystemToolOptions,
   tool: string,
