@@ -4728,6 +4728,11 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     return isGithubReviewRoundPending(round, now) ? round : null
   }
 
+  const isPendingGithubReviewRoundCarrier = (live: LiveSession): boolean => {
+    const round = live.githubReviewRound
+    return round !== null && round.carrierThread === live.key.thread && isGithubReviewRoundPending(round, now)
+  }
+
   const isReviewStateUnknownDeferralActive = (closeout: GithubReviewThreadCloseout): boolean =>
     closeout.deferUntil?.kind === 'review-state-unknown' && closeout.deferUntil.expiresAt > now()
 
@@ -4752,7 +4757,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     return Math.min(closeout.startedAt, state.createdAt)
   }
 
-  const enforceGithubReviewThreadCloseout = async (live: LiveSession): Promise<void> => {
+  const enforceGithubReviewThreadCloseout = async (live: LiveSession, atIdleCheckpoint = false): Promise<void> => {
     const closeout = live.githubReviewThreadCloseout
     if (
       closeout === null ||
@@ -4809,6 +4814,16 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
             `close-out message with no narration about internal review rounds, carriers, sessions, verdict registration, ` +
             `or sticky review state. Do not treat a PR-level verdict stand-down as satisfying this thread-level obligation.\n</system-reminder>`,
         ),
+      )
+      return
+    }
+    // A pending round's carrier that ended without a verdict is handed to a live
+    // sibling at the idle checkpoint, after continuations are queued, and that
+    // sibling's verdict re-prompts this thread. Leave the decision to that
+    // checkpoint instead of posting the canned fallback before the handoff.
+    if (!atIdleCheckpoint && isPendingGithubReviewRoundCarrier(live)) {
+      logger.info(
+        `[channels] ${live.keyId} github_thread_closeout_deferred pr=${closeout.prNumber} root=${closeout.rootCommentId} reason=carrier_idle_checkpoint`,
       )
       return
     }
@@ -6687,7 +6702,12 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
           live.stagedFallbackCause !== null ||
           live.promisedWorkOutstandingThisLogicalTurn ||
           isAwaitingBackgroundChild(live, 'github-review-failover', -Infinity)
-        if (!logicalTurnStillOpen) await failoverGithubReviewRound(live)
+        if (!logicalTurnStillOpen) {
+          const carrierOwesCloseout =
+            isPendingGithubReviewRoundCarrier(live) && (live.githubReviewThreadCloseout?.correctionAttempts ?? 0) > 0
+          await failoverGithubReviewRound(live)
+          if (carrierOwesCloseout) await enforceGithubReviewThreadCloseout(live, true)
+        }
         await transferAbandonedTurnCoverage(live)
         if (batch.length > 0 && live.currentTurnAuthorId !== null) {
           live.lastTurnAuthorIds = new Set(live.currentTurnAuthorIds)
@@ -9461,7 +9481,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
       const unknownStateExpired =
         closeout.deferUntil?.kind === 'review-state-unknown' && closeout.deferUntil.expiresAt <= now()
       if (round === null && !unknownStateExpired) continue
-      if (round?.carrierThread === live.key.thread) continue
+      if (isPendingGithubReviewRoundCarrier(live)) continue
       if (live.draining || live.promptQueue.length > 0 || live.pendingSystemReminders.length > 0) continue
       if (deferredPendingReviewRound(live) !== null) continue
       if (isAwaitingBackgroundChild(live, 'github-thread-closeout-release', closeout.startedAt)) continue
@@ -9488,6 +9508,12 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
       // wakes an idle session immediately, but deliberately leaves a pending
       // inbound debounce in charge so both queues coalesce into one turn.
       if (live.pendingSystemReminders.length > 0) continue
+      // A round-backed close-out is revisited only on a live session (the release
+      // sweep above, a sibling's verdict wake-up), so keep the session until it is
+      // handled. The release sweep handles it once the round completes or
+      // expires, so the round TTL bounds the hold; a cleared round (draft
+      // conversion) leaves the session evictable as before.
+      if (live.githubReviewThreadCloseout !== null && live.githubReviewRound !== null) continue
       if (t - live.lastInboundAt <= SESSION_IDLE_MS) continue
       if (isPinnedByRunningChild(live.sessionId, live.keyId, 'idle_gc evicting')) continue
       // Coverage deferred to another session's running child (a reload successor
