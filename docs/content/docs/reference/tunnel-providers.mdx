@@ -34,6 +34,17 @@ A crashed `cloudflared` restarts with short backoff and turns `permanently-faile
 
 `trycloudflare.com` rate-limits quick tunnel creation per host and answers with HTTP 429 (Cloudflare error 1015). Many agents on one machine, frequent restarts, or fast retries can trip it. A rate-limited attempt does not count toward the failure cap: the tunnel stays `unhealthy` with a detail naming the rate limit and retries after base delays of 1, 2, 5, then every 10 minutes, each plus up to 50% random jitter so agents restarted together do not retry in lockstep, until Cloudflare lifts the block. For a tunnel that must not wait on that, use `cloudflare-named`.
 
+## Shared quick tunnel
+
+Cloudflare rate-limits Quick Tunnel creation per public IP (HTTP 429, error 1015), so `cloudflare-quick` tunnels in one agent share a single `cloudflared` process and URL where they can:
+
+- The GitHub channel tunnel takes paths under `/typeclaw/v1/github/`.
+- When `typevault.enabled` is on and you have not configured your own tunnel to `typevault.promptPort`, the secret-page tunnel TypeVault adds for itself takes paths under `/r/`. A tunnel you configured to that port keeps its own host.
+
+When both share a process, every other path gets 404. A tunnel alone in its process keeps plain whole-host forwarding: a GitHub-only or TypeVault-only quick tunnel sends every path to its upstream, as before. Every tunnel in the shared process reports the same URL, and its health reflects only its own upstream. Restarts and the rate-limit backoff above apply to the shared process, so all of its tunnels wait and come back together, and each gets the new URL.
+
+Other `cloudflare-quick` tunnels, such as manual ones for a web app, always run their own `cloudflared` with their own URL. They serve arbitrary pages, and on the shared hostname they would share a browser origin with the TypeVault secret page.
+
 ## `cloudflare-named` setup
 
 A `cloudflare-named` tunnel is a "remotely-managed" tunnel ([Cloudflare docs](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/configure-tunnels/remote-management/)). The user creates and configures it in the Cloudflare Zero Trust dashboard; typeclaw only runs `cloudflared` with the dashboard-issued token.
