@@ -1,7 +1,7 @@
 import type { Stream } from '@/stream'
 
 import { createCloudflareNamedProvider } from './providers/cloudflare-named'
-import { createCloudflareQuickProvider } from './providers/cloudflare-quick'
+import { createCloudflareQuickProvider, type CloudflareQuickRoute } from './providers/cloudflare-quick'
 import { createExternalProvider } from './providers/external'
 import type { TunnelConfig, TunnelProviderHandle, TunnelState, TunnelUrlChangedPayload } from './types'
 
@@ -15,6 +15,10 @@ export type TunnelManagerOptions = {
   tunnels: TunnelConfig[]
   stream: Stream
   resolveChannelUpstreamPort?: (channelName: string) => number | null
+  // Ingress path regex a cloudflare-quick tunnel's service owns, or undefined
+  // when it serves the whole hostname. Quick tunnels with a path share one
+  // cloudflared process; path-less ones keep their own.
+  resolveRoutePath?: (config: TunnelConfig) => string | undefined
   cloudflareQuickBinary?: string
   cloudflareNamedBinary?: string
   // Reads an env var by name. Defaults to `process.env[name]` in production.
@@ -44,17 +48,47 @@ export function createTunnelManager(options: TunnelManagerOptions): TunnelManage
   const handles = new Map<string, TunnelProviderHandle>()
   const resolveEnv = options.resolveEnv ?? ((name: string) => process.env[name])
 
+  const quickRoutes: CloudflareQuickRoute[] = []
   for (const config of options.tunnels) {
-    const handle = buildProvider(
-      config,
-      options.resolveChannelUpstreamPort,
-      (url) => publishUrlChange(options.stream, config, url, logger),
-      options.cloudflareQuickBinary,
-      options.cloudflareNamedBinary,
-      resolveEnv,
+    const onUrlChange = (url: string): void => publishUrlChange(options.stream, config, url, logger)
+    switch (config.provider) {
+      case 'external':
+        handles.set(config.name, createExternalProvider({ config, onUrlChange }))
+        break
+      case 'cloudflare-named':
+        handles.set(
+          config.name,
+          createCloudflareNamedProvider({
+            config,
+            onUrlChange,
+            resolveToken: () => (config.tokenEnv !== undefined ? resolveEnv(config.tokenEnv) : undefined),
+            binary: options.cloudflareNamedBinary,
+            logger,
+          }),
+        )
+        break
+      case 'cloudflare-quick':
+        quickRoutes.push({
+          config,
+          upstreamPort: resolveUpstreamPort(config, options.resolveChannelUpstreamPort),
+          path: options.resolveRoutePath?.(config),
+        })
+        break
+    }
+  }
+  for (const group of groupQuickRoutes(quickRoutes)) {
+    const groupHandles = createCloudflareQuickProvider({
+      routes: group,
+      onUrlChange: (url) => {
+        for (const route of group) publishUrlChange(options.stream, route.config, url, logger)
+      },
+      binary: options.cloudflareQuickBinary,
       logger,
-    )
-    handles.set(config.name, handle)
+    })
+    group.forEach((route, index) => {
+      const handle = groupHandles[index]
+      if (handle !== undefined) handles.set(route.config.name, handle)
+    })
   }
 
   return {
@@ -97,35 +131,15 @@ export function createTunnelManager(options: TunnelManagerOptions): TunnelManage
   }
 }
 
-function buildProvider(
-  config: TunnelConfig,
-  resolveChannelUpstreamPort: TunnelManagerOptions['resolveChannelUpstreamPort'],
-  onUrlChange: (url: string) => void,
-  cloudflareQuickBinary: string | undefined,
-  cloudflareNamedBinary: string | undefined,
-  resolveEnv: (name: string) => string | undefined,
-  logger: TunnelManagerLogger,
-): TunnelProviderHandle {
-  switch (config.provider) {
-    case 'external':
-      return createExternalProvider({ config, onUrlChange })
-    case 'cloudflare-quick':
-      return createCloudflareQuickProvider({
-        config,
-        upstreamPort: resolveUpstreamPort(config, resolveChannelUpstreamPort),
-        onUrlChange,
-        binary: cloudflareQuickBinary,
-        logger,
-      })
-    case 'cloudflare-named':
-      return createCloudflareNamedProvider({
-        config,
-        onUrlChange,
-        resolveToken: () => (config.tokenEnv !== undefined ? resolveEnv(config.tokenEnv) : undefined),
-        binary: cloudflareNamedBinary,
-        logger,
-      })
-  }
+// Each quick tunnel creation counts against trycloudflare's per-IP rate limit,
+// so routed tunnels share a single process. A path-less tunnel serves an
+// arbitrary web app; on the shared hostname it would share a browser origin
+// with the TypeVault secret page (a root-scoped service worker could control
+// it), so each keeps its own process and hostname.
+function groupQuickRoutes(routes: CloudflareQuickRoute[]): CloudflareQuickRoute[][] {
+  const shared = routes.filter((route) => route.path !== undefined)
+  const separate = routes.filter((route) => route.path === undefined).map((route) => [route])
+  return shared.length === 0 ? separate : [shared, ...separate]
 }
 
 function resolveUpstreamPort(

@@ -7,7 +7,8 @@ import { join } from 'node:path'
 import { isWindows } from '@/shared'
 import { waitFor } from '@/test-helpers/wait-for'
 
-import { createCloudflareQuickProvider } from './cloudflare-quick'
+import type { TunnelProviderHandle } from '../types'
+import { createCloudflareQuickProvider, type CloudflareQuickProviderOptions } from './cloudflare-quick'
 
 const onWindows = isWindows()
 
@@ -16,6 +17,15 @@ const config = {
   provider: 'cloudflare-quick',
   for: { kind: 'channel', name: 'github' },
 } as const
+
+function createSingleRouteProvider(
+  options: Omit<CloudflareQuickProviderOptions, 'routes'> & { upstreamPort: number },
+): TunnelProviderHandle {
+  const { upstreamPort, ...rest } = options
+  const [provider] = createCloudflareQuickProvider({ ...rest, routes: [{ config, upstreamPort }] })
+  if (provider === undefined) throw new Error('expected one handle per route')
+  return provider
+}
 
 describe('createCloudflareQuickProvider', () => {
   function createScratchDir(): string {
@@ -44,8 +54,7 @@ sleep 30
 `,
     )
     const urls: string[] = []
-    const provider = createCloudflareQuickProvider({
-      config,
+    const provider = createSingleRouteProvider({
       upstreamPort: 8975,
       binary,
       onUrlChange: (url) => urls.push(url),
@@ -95,8 +104,7 @@ trap 'exit 0' TERM
 sleep 30
 `,
     )
-    const provider = createCloudflareQuickProvider({
-      config,
+    const provider = createSingleRouteProvider({
       upstreamPort: 8975,
       binary,
       onUrlChange: () => {},
@@ -121,8 +129,7 @@ sleep 30
 
   it('flips to permanently-failed with restart guidance when the cloudflared binary is missing', async () => {
     const scratchDir = createScratchDir()
-    const provider = createCloudflareQuickProvider({
-      config,
+    const provider = createSingleRouteProvider({
       upstreamPort: 8975,
       binary: join(scratchDir, 'cloudflared-does-not-exist'),
       onUrlChange: () => {},
@@ -162,8 +169,7 @@ sleep 30
 `,
     )
     const urls: string[] = []
-    const provider = createCloudflareQuickProvider({
-      config,
+    const provider = createSingleRouteProvider({
       upstreamPort: 8975,
       binary,
       onUrlChange: (url) => urls.push(url),
@@ -209,8 +215,7 @@ sleep 30
 `,
     )
     const urls: string[] = []
-    const provider = createCloudflareQuickProvider({
-      config,
+    const provider = createSingleRouteProvider({
       upstreamPort: 8975,
       binary,
       onUrlChange: (url) => urls.push(url),
@@ -252,8 +257,7 @@ exit 3
     )
     const warnings: string[] = []
     const errors: string[] = []
-    const provider = createCloudflareQuickProvider({
-      config,
+    const provider = createSingleRouteProvider({
       upstreamPort: 8975,
       binary,
       onUrlChange: () => {},
@@ -310,8 +314,7 @@ sleep 30
 `,
     )
     const warnings: string[] = []
-    const provider = createCloudflareQuickProvider({
-      config,
+    const provider = createSingleRouteProvider({
       upstreamPort: 8975,
       binary,
       onUrlChange: () => {},
@@ -346,8 +349,7 @@ sleep 30
   ])('reports a rate limit from %s cloudflared as the cause while it waits to retry', async (_, output) => {
     const scratchDir = createScratchDir()
     const binary = installFakeCloudflared(scratchDir, output)
-    const provider = createCloudflareQuickProvider({
-      config,
+    const provider = createSingleRouteProvider({
       upstreamPort: 8975,
       binary,
       onUrlChange: () => {},
@@ -398,8 +400,7 @@ echo plain crash >&2
 exit 1
 `,
     )
-    const provider = createCloudflareQuickProvider({
-      config,
+    const provider = createSingleRouteProvider({
       upstreamPort: 8975,
       binary,
       onUrlChange: () => {},
@@ -438,8 +439,7 @@ trap '' TERM
 sleep 30
 `,
     )
-    const provider = createCloudflareQuickProvider({
-      config,
+    const provider = createSingleRouteProvider({
       upstreamPort: 8975,
       binary,
       onUrlChange: () => {},
@@ -472,8 +472,7 @@ sleep 30
 `,
     )
     const urls: string[] = []
-    const provider = createCloudflareQuickProvider({
-      config,
+    const provider = createSingleRouteProvider({
       upstreamPort: 4851,
       binary,
       onUrlChange: (url) => urls.push(url),
@@ -510,8 +509,7 @@ sleep 30
 `,
     )
     let upstreamReady = false
-    const provider = createCloudflareQuickProvider({
-      config,
+    const provider = createSingleRouteProvider({
       upstreamPort: 4851,
       binary,
       onUrlChange: () => {},
@@ -550,8 +548,7 @@ exit 1
         releaseProbe = resolve
       })
       let probeStarted = false
-      const provider = createCloudflareQuickProvider({
-        config,
+      const provider = createSingleRouteProvider({
         upstreamPort: 4851,
         binary,
         onUrlChange: () => {},
@@ -585,6 +582,180 @@ exit 1
       } finally {
         releaseProbe()
         await provider.stop()
+        rmSync(scratchDir, { recursive: true, force: true })
+      }
+    },
+  )
+
+  // Spawns cloudflared; absent on the Windows runner. #899
+  test.skipIf(onWindows)('serves several routes from one cloudflared process through path ingress', async () => {
+    // given
+    const scratchDir = createScratchDir()
+    const argvFile = join(scratchDir, 'argv.txt')
+    const ingressFile = join(scratchDir, 'ingress.json')
+    const countFile = join(scratchDir, 'count.txt')
+    const binary = installFakeCloudflared(
+      scratchDir,
+      `
+printf '%s\n' "$@" > "${argvFile}"
+cp "$3" "${ingressFile}.tmp" && mv "${ingressFile}.tmp" "${ingressFile}"
+echo x >> "${countFile}"
+echo "https://shared.trycloudflare.com" >&2
+trap 'exit 0' TERM
+sleep 30
+`,
+    )
+    const urls: string[] = []
+    const handles = createCloudflareQuickProvider({
+      routes: [
+        { config, upstreamPort: 8975, path: '^/typeclaw/v1/github/' },
+        {
+          config: { name: 'typevault', provider: 'cloudflare-quick', for: { kind: 'manual' } },
+          upstreamPort: 8976,
+          path: '^/r/',
+        },
+      ],
+      binary,
+      onUrlChange: (url) => urls.push(url),
+      probeUpstream: async (port) => port !== 8976,
+      upstreamRecheckMs: 60_000,
+      stopGraceMs: 10,
+    })
+    const [github, vault] = handles
+
+    try {
+      // when
+      await Promise.all(handles.map((handle) => handle.start()))
+      await waitFor(() => github?.snapshot().status === 'healthy', { description: 'github route healthy' })
+
+      // then
+      expect(await readFile(countFile, 'utf8')).toBe('x\n')
+      expect(urls).toEqual(['https://shared.trycloudflare.com'])
+      const argv = (await readFile(argvFile, 'utf8')).split('\n').filter(Boolean)
+      expect(argv[0]).toBe('tunnel')
+      expect(argv[1]).toBe('--config')
+      expect(argv.slice(3)).toEqual(['--url', 'http://127.0.0.1:8975', '--no-autoupdate', '--metrics', '127.0.0.1:0'])
+      expect(JSON.parse(await readFile(ingressFile, 'utf8'))).toEqual({
+        ingress: [
+          { path: '^/typeclaw/v1/github/', service: 'http://127.0.0.1:8975' },
+          { path: '^/r/', service: 'http://127.0.0.1:8976' },
+          { service: 'http_status:404' },
+        ],
+      })
+      expect(vault?.snapshot()).toMatchObject({
+        name: 'typevault',
+        url: 'https://shared.trycloudflare.com',
+        status: 'unhealthy',
+      })
+      expect(vault?.snapshot().detail).toContain('8976')
+      expect(github?.snapshot()).toMatchObject({ url: 'https://shared.trycloudflare.com', status: 'healthy' })
+
+      await vault?.stop()
+      expect(handles.map((handle) => handle.snapshot().status)).toEqual(['stopped', 'stopped'])
+      expect(existsSync(argv[2] ?? '')).toBe(false)
+    } finally {
+      await github?.stop()
+      rmSync(scratchDir, { recursive: true, force: true })
+    }
+  })
+
+  it('fails the shared tunnel, without launching, when its ingress config cannot be written', async () => {
+    // given
+    const scratchDir = createScratchDir()
+    const handles = createCloudflareQuickProvider({
+      routes: [
+        { config, upstreamPort: 8975, path: '^/typeclaw/v1/github/' },
+        {
+          config: { name: 'typevault', provider: 'cloudflare-quick', for: { kind: 'manual' } },
+          upstreamPort: 8976,
+          path: '^/r/',
+        },
+      ],
+      binary: join(scratchDir, 'cloudflared-never-launched'),
+      configRoot: join(scratchDir, 'missing-dir'),
+      onUrlChange: () => {},
+      stopGraceMs: 10,
+    })
+
+    try {
+      // when
+      await handles[0]?.start()
+
+      // then
+      for (const handle of handles) {
+        const snap = handle.snapshot()
+        expect(snap.status).toBe('permanently-failed')
+        expect(snap.detail).toContain('could not write the cloudflared ingress config')
+        expect(snap.detail).not.toContain('docker.file.cloudflared')
+      }
+    } finally {
+      await handles[0]?.stop()
+      rmSync(scratchDir, { recursive: true, force: true })
+    }
+  })
+
+  // Spawns cloudflared; absent on the Windows runner. #899
+  test.skipIf(onWindows)(
+    'a shared process recovers from a rate limit and publishes the URL for every route',
+    async () => {
+      // given
+      const scratchDir = createScratchDir()
+      const countFile = join(scratchDir, 'count.txt')
+      const binary = installFakeCloudflared(
+        scratchDir,
+        `
+count=0
+if [ -f "${countFile}" ]; then count=$(cat "${countFile}"); fi
+count=$((count + 1))
+printf '%s' "$count" > "${countFile}"
+if [ "$count" -le 2 ]; then${rateLimitedOutput}
+fi
+echo "https://shared-after-rate-limit.trycloudflare.com" >&2
+trap 'exit 0' TERM
+sleep 30
+`,
+      )
+      const urls: string[] = []
+      const warnings: string[] = []
+      const handles = createCloudflareQuickProvider({
+        routes: [
+          { config, upstreamPort: 8975, path: '^/typeclaw/v1/github/' },
+          {
+            config: { name: 'typevault', provider: 'cloudflare-quick', for: { kind: 'manual' } },
+            upstreamPort: 8976,
+            path: '^/r/',
+          },
+        ],
+        binary,
+        onUrlChange: (url) => urls.push(url),
+        probeUpstream: async () => true,
+        restartBackoffMs: [1],
+        rateLimitBackoffMs: [1],
+        jitter: () => 0,
+        maxConsecutiveFailuresWithoutUrl: 1,
+        logger: { warn: (m) => warnings.push(m), error: () => {} },
+        stopGraceMs: 10,
+      })
+      const [github, vault] = handles
+
+      try {
+        // when
+        await github?.start()
+        await waitFor(() => github?.snapshot().status === 'healthy' && vault?.snapshot().status === 'healthy', {
+          description: 'both routes healthy after the rate limit',
+        })
+
+        // then
+        expect(await readFile(countFile, 'utf8')).toBe('3')
+        expect(urls).toEqual(['https://shared-after-rate-limit.trycloudflare.com'])
+        expect(handles.map((handle) => handle.snapshot().url)).toEqual([
+          'https://shared-after-rate-limit.trycloudflare.com',
+          'https://shared-after-rate-limit.trycloudflare.com',
+        ])
+        expect(warnings).toHaveLength(2)
+        expect(warnings[0]).toStartWith('[tunnels] github-webhook, typevault: Cloudflare is rate-limiting')
+      } finally {
+        await github?.stop()
         rmSync(scratchDir, { recursive: true, force: true })
       }
     },
