@@ -258,6 +258,31 @@ describe('ensureDepsInstalled', () => {
     expect(result).toMatchObject({ ok: true, installed: true })
   })
 
+  test('rebuilds a hardlinked legacy tree even when an untrusted marker claims it was migrated', async () => {
+    // given: a pre-copyfile tree hardlinked to an outside cache file, plus a marker the agent wrote
+    const cache = await mkdtemp(join(tmpdir(), 'typeclaw-ensure-deps-forged-'))
+    try {
+      await writePackageJson(root, { name: 'agent', dependencies: { dep: 'file:./dep' } })
+      await mkdir(join(root, 'dep'), { recursive: true })
+      await writeFile(join(root, 'dep', 'package.json'), JSON.stringify({ name: 'dep', version: '1.0.0' }))
+      await writeFile(join(cache, 'index.js'), 'cache copy')
+      await mkdir(join(root, 'node_modules', 'stale'), { recursive: true })
+      await link(join(cache, 'index.js'), join(root, 'node_modules', 'stale', 'index.js'))
+      await writeFile(join(root, 'node_modules', COPYFILE_INSTALL_MARKER), '')
+
+      // when
+      const result = await ensureDepsInstalled({ cwd: root })
+
+      // then: the tree was rebuilt, and the outside file no longer shares its inode
+      expect(result).toMatchObject({ ok: true, installed: true })
+      expect(existsSync(join(root, 'node_modules', 'stale'))).toBe(false)
+      expect(await readFile(join(cache, 'index.js'), 'utf8')).toBe('cache copy')
+      expect((await stat(join(cache, 'index.js'))).nlink).toBe(1)
+    } finally {
+      await rm(cache, { recursive: true, force: true })
+    }
+  })
+
   test('rebuilds a legacy tree from empty, dropping stale entries and shared inodes, once', async () => {
     // given: a pre-copyfile tree with a stale package and a file hardlinked to an outside cache copy
     const cache = await mkdtemp(join(tmpdir(), 'typeclaw-ensure-deps-cache-'))

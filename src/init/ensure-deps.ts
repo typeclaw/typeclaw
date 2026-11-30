@@ -9,6 +9,7 @@ import {
   markIndependentInstall,
   recoverHiddenOperatorDotenv,
   runBunInstall,
+  sharesInodes,
 } from './run-bun-install'
 
 const PACKAGE_FILE = 'package.json'
@@ -72,7 +73,7 @@ export async function ensureDepsInstalled(options: EnsureDepsOptions): Promise<E
   // A tree installed before the copyfile backend can share inodes with the
   // host Bun cache, and the agent can write node_modules, so it is rebuilt once
   // from empty and marked only after the new tree is verified.
-  const rebuild = needsCopyfileRebuild(cwd)
+  const rebuild = await needsCopyfileRebuild(cwd)
   const force = options.force ?? false
   const refresh = options.refresh ?? false
 
@@ -177,9 +178,14 @@ function legacyTreePath(cwd: string): string {
   return join(cwd, `${NODE_MODULES}.typeclaw-legacy`)
 }
 
-function needsCopyfileRebuild(cwd: string): boolean {
+// The marker sits in a tree owner and trusted sessions can write, so it is a
+// hint, not proof: a marked tree is also checked for files that still share an
+// inode (a hardlink into the host Bun cache) before startup trusts it.
+async function needsCopyfileRebuild(cwd: string): Promise<boolean> {
   const nodeModules = join(cwd, NODE_MODULES)
-  return existsSync(nodeModules) && !existsSync(join(nodeModules, COPYFILE_INSTALL_MARKER))
+  if (!existsSync(nodeModules)) return false
+  if (!existsSync(join(nodeModules, COPYFILE_INSTALL_MARKER))) return true
+  return await sharesInodes(nodeModules)
 }
 
 export async function detectMissingDeps(cwd: string): Promise<readonly string[]> {

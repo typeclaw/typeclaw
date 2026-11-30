@@ -206,7 +206,7 @@ function lexists(path: string): boolean {
   }
 }
 
-async function sharesInodes(dir: string): Promise<boolean> {
+export async function sharesInodes(dir: string): Promise<boolean> {
   for (const entry of await readdir(dir, { withFileTypes: true })) {
     const path = join(dir, entry.name)
     if (entry.isDirectory()) {
