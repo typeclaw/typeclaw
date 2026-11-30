@@ -379,7 +379,10 @@ function fileTargets(
   // generic operands either pins a real-repo anchor into a /tmp file:// path that
   // leaks into the posted review, or throws "ambiguous local file operand".
   if (tool === 'post_github_review') return targets
-  if (genericInputs) collectGenericFileTargets(tool, args, targets, maxCount, fileOperands, agentDir, logger)
+  if (genericInputs) {
+    const knownNonFile = toolProvenance === 'first-party' ? NON_FILE_OPERANDS[tool] : undefined
+    collectGenericFileTargets(tool, args, targets, maxCount, fileOperands, knownNonFile, agentDir, logger)
+  }
   return targets
 }
 
@@ -394,17 +397,20 @@ function fileTargets(
 // Scoped by full operand path, NOT key name — this is the fail-closed invariant:
 // an undeclared plugin/MCP reader that reuses `content`/`prompt`/`query` must
 // still hit the scan and cannot inherit an exemption from a common key name.
-// Plugin/MCP tools declare their own via `fileOperands.nonFile` (survives the
-// runtime `__plugin_*` name prefix, which a static table here would not).
+// Plugin/MCP tools declare their own via `fileOperands.nonFile`; this table
+// applies only to first-party calls, so a plugin reusing a listed tool name
+// still hits the scan.
+//
+// `watch.probe.command` is shell text that the watch runner later executes
+// through the sandboxed bash override, never a host-side read. `probe.cwd` is
+// deliberately absent: it selects a directory outside that sandbox's view, so
+// it stays scanned here and by the private-surface guard.
 const NON_FILE_OPERANDS: Readonly<Record<string, ReadonlySet<string>>> = {
   skip_response: new Set(['reason']),
   web_search: new Set(['query']),
   web_fetch: new Set(['url', 'query', 'selector', 'pattern']),
   todo_write: new Set(['todos.content']),
-}
-
-function isKnownNonFileOperand(tool: string, operandPath: string): boolean {
-  return NON_FILE_OPERANDS[tool]?.has(operandPath) === true
+  watch: new Set(['probe.command']),
 }
 
 // Detection trims first: a leading-whitespace `  file://…` is still a file
@@ -502,6 +508,7 @@ function collectGenericFileTargets(
   out: FileTarget[],
   maxCount: number,
   operands: ToolFileOperands | undefined,
+  knownNonFileOperands: ReadonlySet<string> | undefined,
   agentDir: string,
   logger: Pick<ToolLogger, 'warn'> | undefined,
   parentPath = '',
@@ -520,7 +527,7 @@ function collectGenericFileTargets(
     // `fileOperands.nonFile` are tool+operand-path scoped, so an unknown tool
     // never inherits an exemption from a common key name.
     const declaredNonFile = !declaredInput && operands?.nonFile?.includes(parentPath) === true
-    const knownNonFile = !declaredInput && isKnownNonFileOperand(tool, parentPath)
+    const knownNonFile = !declaredInput && knownNonFileOperands?.has(parentPath) === true
     for (const [index, item] of value.entries()) {
       if (typeof item === 'string') {
         if (declaredNonFile || (knownNonFile && !isFileUri(item))) continue
@@ -535,7 +542,7 @@ function collectGenericFileTargets(
         }
         continue
       }
-      collectGenericFileTargets(tool, item, out, maxCount, operands, agentDir, logger, parentPath)
+      collectGenericFileTargets(tool, item, out, maxCount, operands, knownNonFileOperands, agentDir, logger, parentPath)
     }
     return
   }
@@ -555,7 +562,7 @@ function collectGenericFileTargets(
       // path so an undeclared plugin reader using `content`/`prompt` still
       // fails closed.
       const declaredNonFile = !declaredInput && operands?.nonFile?.includes(operandPath) === true
-      const knownNonFile = !declaredInput && isKnownNonFileOperand(tool, operandPath)
+      const knownNonFile = !declaredInput && knownNonFileOperands?.has(operandPath) === true
       if (declaredNonFile || (knownNonFile && !isFileUri(item))) continue
       if (!nonInput && (isFileUri(item) || declaredInput)) {
         out.push(propertyTarget(value, childKey))
@@ -569,7 +576,7 @@ function collectGenericFileTargets(
         )
       }
     }
-    collectGenericFileTargets(tool, item, out, maxCount, operands, agentDir, logger, operandPath)
+    collectGenericFileTargets(tool, item, out, maxCount, operands, knownNonFileOperands, agentDir, logger, operandPath)
   }
 }
 

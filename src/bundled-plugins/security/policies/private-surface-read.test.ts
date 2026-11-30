@@ -255,6 +255,13 @@ describe('private-surface-read guard — free-text field scoping (no false posit
     ).toBeUndefined()
   })
 
+  test('a first-party watch probe cwd on the hidden surface is still blocked', () => {
+    expect(check('watch', { action: 'create', probe: { command: 'true', cwd: 'memory' } })?.block).toBe(true)
+    expect(
+      check('watch', { action: 'create', probe: { command: 'true', cwd: 'memory' } }, privilegedHidden),
+    ).toBeUndefined()
+  })
+
   test('the shared exemption is tool-scoped: an unknown tool with the same key still fails closed', () => {
     expect(check('plugin_reader', { workspace: 'memory' })?.block).toBe(true)
   })
