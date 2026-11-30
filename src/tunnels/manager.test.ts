@@ -212,6 +212,66 @@ printf '%s\n' "$@" > "${argvFile}"
     }
   })
 
+  // Spawns cloudflared; absent on the Windows runner. #899
+  test.skipIf(onWindows)('shares one quick tunnel across routed tunnels and keeps path-less ones apart', async () => {
+    // given
+    const scratchDir = createScratchDir()
+    const launchesFile = join(scratchDir, 'launches.txt')
+    const binary = installFakeCloudflared(
+      scratchDir,
+      `
+echo "$@" >> "${launchesFile}"
+echo "https://p$$.trycloudflare.com" >&2
+trap 'exit 0' TERM
+sleep 30 &
+wait
+`,
+    )
+    const stream = createStream()
+    const received: TunnelUrlChangedPayload[] = []
+    stream.subscribe({ target: { kind: 'broadcast' } }, (msg) => {
+      received.push(msg.payload as TunnelUrlChangedPayload)
+    })
+    const manager = createTunnelManager({
+      tunnels: [
+        cloudflareQuickConfig(),
+        cloudflareQuickConfig({ name: 'typevault', for: { kind: 'manual' }, upstreamPort: 8976 }),
+        cloudflareQuickConfig({ name: 'dashboard', for: { kind: 'manual' }, upstreamPort: 4848 }),
+        cloudflareQuickConfig({ name: 'docs', for: { kind: 'manual' }, upstreamPort: 4851 }),
+      ],
+      stream,
+      logger: silentLogger,
+      cloudflareQuickBinary: binary,
+      resolveChannelUpstreamPort: () => 8975,
+      resolveRoutePath: (tunnel) =>
+        tunnel.name === 'github-webhook' ? '^/typeclaw/v1/github/' : tunnel.name === 'typevault' ? '^/r/' : undefined,
+    })
+
+    try {
+      // when
+      await manager.start()
+      await waitFor(() => received.length === 4, { description: 'one broadcast per tunnel' })
+
+      // then
+      expect(readFileSync(launchesFile, 'utf8').trim().split('\n')).toHaveLength(3)
+      const shared = manager.urlFor('github-webhook')
+      expect(shared).not.toBeNull()
+      expect(manager.urlFor('typevault')).toBe(shared)
+      expect(manager.urlFor('dashboard')).not.toBe(shared)
+      expect(manager.urlFor('docs')).not.toBe(shared)
+      expect(manager.urlFor('dashboard')).not.toBe(manager.urlFor('docs'))
+      expect(
+        received
+          .filter((payload) => payload.url === shared)
+          .map((payload) => payload.tunnelName)
+          .sort(),
+      ).toEqual(['github-webhook', 'typevault'])
+    } finally {
+      await manager.stop()
+      rmSync(scratchDir, { recursive: true, force: true })
+    }
+  })
+
   it('rejects channel-owned quick tunnels when no upstream port resolves', () => {
     expect(() =>
       createTunnelManager({

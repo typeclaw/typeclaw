@@ -3,6 +3,9 @@ import type { TunnelState } from '@/tunnels/types'
 
 const PROMPT_TUNNEL_NAME = 'typevault'
 
+// TypeVault serves each one-time page, and takes its upload, at `/r/<token>`.
+const PROMPT_PAGE_ROUTE = '^/r/'
+
 type PromptTunnelConfig = { typevault: { enabled: boolean; promptPort: number }; tunnels: readonly TunnelConfig[] }
 
 // The one-time secret page must be reachable from the user's phone. An
@@ -55,6 +58,17 @@ export function promptTunnelStatus(
 
 function down(name: string, detail: string): PromptTunnelStatus {
   return { status: 'tunnel-down', name, detail }
+}
+
+// The ingress path for `tunnel` on a shared quick tunnel. Only the secret-page
+// tunnel an enabled vault generates for itself is narrowed to the page route.
+// An operator's own tunnel to the prompt port may front an app that serves
+// other paths there, so it keeps its whole host.
+export function promptTunnelRoutePath(config: PromptTunnelConfig, tunnel: TunnelConfig): string | undefined {
+  if (!config.typevault.enabled) return undefined
+  const prompt = typevaultPromptTunnel(config)
+  if (prompt === undefined || config.tunnels.some((entry) => entry.name === prompt.name)) return undefined
+  return prompt.name === tunnel.name ? PROMPT_PAGE_ROUTE : undefined
 }
 
 export function runtimeTunnels(config: PromptTunnelConfig): TunnelConfig[] {

@@ -52,6 +52,8 @@ The `for` discriminator owns lifecycle: `{ kind: 'channel', name }` is owned by 
 
 Schema rejects unimplemented provider names so `start` fails fast instead of tearing down a working container on each restart.
 
+`cloudflare-quick` tunnels share one `cloudflared` per agent because trycloudflare rate-limits creations per IP. `createTunnelManager` takes a `resolveRoutePath` (wired in `src/run/index.ts`: GitHub → `MANAGED_WEBHOOK_ROUTE`, enabled vault's runtime-generated prompt tunnel → `promptTunnelRoutePath`; an operator-configured tunnel to the prompt port is never narrowed). Routed tunnels form one group; each path-less tunnel stays in its own group, because sharing a hostname with the TypeVault page would share its browser origin (service workers). `createCloudflareQuickProvider` runs a group of one with plain `--url`; for larger groups it writes an ingress config (routes, then `http_status:404`) to a temp dir and passes `--config <file> --url <first route>`. A failed config write marks the group `permanently-failed` without launching. Quick mode needs `--url`, but configured ingress takes precedence. It returns one handle per route: they share the process, URL, and log ring, and each probes its own upstream for health.
+
 `cloudflare-named` reads its token from an env var named by `tokenEnv` (e.g. `CLOUDFLARE_TUNNEL_TOKEN`) set in `.env`. The token never lives in `typeclaw.json`. `hostname` is informational — `cloudflared` learns the actual hostname → upstream mapping from the Cloudflare dashboard's Public Hostname config, not from typeclaw. If the dashboard hostname drifts from `tunnels[].hostname`, traffic stops flowing but typeclaw still reports the stale URL.
 
 ## Integration

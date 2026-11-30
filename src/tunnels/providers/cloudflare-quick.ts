@@ -1,8 +1,12 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
 import type { Unsubscribe } from '@/stream'
 
 import { createLogRing, type LogLineSubscriber, type LogRing } from '../log-ring'
 import { extractQuickTunnelUrl } from '../quick-url-parser'
-import type { TunnelConfig, TunnelProviderHandle, TunnelProviderLogger, TunnelState } from '../types'
+import type { TunnelConfig, TunnelProviderHandle, TunnelProviderLogger, TunnelState, TunnelStatus } from '../types'
 import { isUpstreamReachable, type UpstreamProbe } from '../upstream-probe'
 import { isBinaryNotFound, MISSING_BINARY_DETAIL } from './cloudflared-binary'
 
@@ -22,11 +26,20 @@ const DEFAULT_STOP_GRACE_MS = 5_000
 const DEFAULT_UPSTREAM_RECHECK_MS = 2_000
 const DEFAULT_STDERR_DRAIN_MS = 1_000
 
-export type CloudflareQuickProviderOptions = {
+// One tunnel served by a quick tunnel process. `path` is a cloudflared ingress
+// path regex; a lone route may omit it to receive the whole hostname.
+export type CloudflareQuickRoute = {
   config: TunnelConfig
   upstreamPort: number
+  path?: string
+}
+
+export type CloudflareQuickProviderOptions = {
+  routes: CloudflareQuickRoute[]
   onUrlChange: (url: string) => void
   binary?: string
+  // Parent directory for a shared tunnel's ingress config. Defaults to tmpdir().
+  configRoot?: string
   restartBackoffMs?: number[]
   maxConsecutiveFailuresWithoutUrl?: number
   rateLimitBackoffMs?: number[]
@@ -43,23 +56,30 @@ export type CloudflareQuickProviderOptions = {
 // stopped launch's late stderr cannot describe its replacement's exit.
 type LaunchOutput = { lastLine: string; rateLimited: boolean }
 
+type RouteHealth = { status: TunnelStatus; detail: string }
+
 const consoleLogger: TunnelProviderLogger = {
   warn: (m) => console.warn(m),
   error: (m) => console.error(m),
 }
 
-export type CloudflareQuickProviderHandle = TunnelProviderHandle & {
-  tail: () => string[]
-  subscribeToLogs: (cb: LogLineSubscriber) => Unsubscribe
-}
-
-export function createCloudflareQuickProvider(options: CloudflareQuickProviderOptions): CloudflareQuickProviderHandle {
-  const { config, upstreamPort, onUrlChange } = options
-  if (config.provider !== 'cloudflare-quick') {
-    throw new Error(`createCloudflareQuickProvider: provider must be 'cloudflare-quick', got '${config.provider}'`)
+// Runs one cloudflared quick tunnel for every route and returns one handle per
+// route, in order. Every quick tunnel costs a creation call to trycloudflare,
+// which rate-limits creations per IP, so routes share a single process and its
+// URL. All handles drive that one process: starting or stopping any of them
+// starts or stops the tunnel for every route.
+export function createCloudflareQuickProvider(options: CloudflareQuickProviderOptions): TunnelProviderHandle[] {
+  const { routes, onUrlChange } = options
+  for (const { config, upstreamPort } of routes) {
+    if (config.provider !== 'cloudflare-quick') {
+      throw new Error(`createCloudflareQuickProvider: provider must be 'cloudflare-quick', got '${config.provider}'`)
+    }
+    if (!Number.isInteger(upstreamPort) || upstreamPort < 1 || upstreamPort > 65535) {
+      throw new Error(`tunnel '${config.name}' (cloudflare-quick): upstreamPort must be a valid TCP port`)
+    }
   }
-  if (!Number.isInteger(upstreamPort) || upstreamPort < 1 || upstreamPort > 65535) {
-    throw new Error(`tunnel '${config.name}' (cloudflare-quick): upstreamPort must be a valid TCP port`)
+  if (routes.length > 1 && routes.some((route) => route.path === undefined)) {
+    throw new Error('createCloudflareQuickProvider: every route in a shared quick tunnel needs a path')
   }
 
   const binary = options.binary ?? DEFAULT_BINARY
@@ -72,16 +92,18 @@ export function createCloudflareQuickProvider(options: CloudflareQuickProviderOp
   const upstreamRecheckMs = options.upstreamRecheckMs ?? DEFAULT_UPSTREAM_RECHECK_MS
   const stderrDrainMs = options.stderrDrainMs ?? DEFAULT_STDERR_DRAIN_MS
   const logger = options.logger ?? consoleLogger
+  const label = routes.map((route) => route.config.name).join(', ')
   const logs = createLogRing()
-  const state: TunnelState = {
-    name: config.name,
-    provider: 'cloudflare-quick',
-    for: config.for,
+  // Process-wide state. Once the URL is out, each route's own upstream probe
+  // decides its status, so a down upstream marks only the tunnels it serves.
+  const state: { url: string | null; status: TunnelStatus; lastUrlAt: number | null; detail: string } = {
     url: null,
     status: 'stopped',
     lastUrlAt: null,
     detail: '',
   }
+  const routeHealth = new Map<string, RouteHealth>()
+  let configDir: string | null = null
 
   let started = false
   let stopping = false
@@ -127,17 +149,21 @@ export function createCloudflareQuickProvider(options: CloudflareQuickProviderOp
 
   async function reprobeUpstream(generation: number): Promise<void> {
     if (generation !== launchGeneration || !started || stopping || state.url === null) return
-    const reachable = await probeUpstream(upstreamPort)
+    const reachable = await Promise.all(routes.map((route) => probeUpstream(route.upstreamPort)))
     if (generation !== launchGeneration || !started || stopping || state.url === null) return
-    if (reachable) {
-      state.status = 'healthy'
-      state.detail = 'quick tunnel URL emitted; upstream reachable'
-      clearRecheckTimer()
-      return
-    }
-    state.status = 'unhealthy'
-    state.detail = `quick tunnel URL emitted but upstream 127.0.0.1:${upstreamPort} is not reachable (requests will 502)`
     clearRecheckTimer()
+    routes.forEach((route, index) => {
+      routeHealth.set(
+        route.config.name,
+        reachable[index]
+          ? { status: 'healthy', detail: 'quick tunnel URL emitted; upstream reachable' }
+          : {
+              status: 'unhealthy',
+              detail: `quick tunnel URL emitted but upstream 127.0.0.1:${route.upstreamPort} is not reachable (requests will 502)`,
+            },
+      )
+    })
+    if (reachable.every(Boolean)) return
     recheckTimer = setTimeout(() => {
       recheckTimer = null
       void reprobeUpstream(generation)
@@ -149,19 +175,29 @@ export function createCloudflareQuickProvider(options: CloudflareQuickProviderOp
 
     const generation = ++launchGeneration
     attemptEmittedUrl = false
+    routeHealth.clear()
     state.status = 'starting'
     state.detail = 'starting cloudflared'
+    let origin: string[]
+    try {
+      origin = originArgs()
+    } catch (err) {
+      state.status = 'permanently-failed'
+      state.detail = `could not write the cloudflared ingress config: ${err instanceof Error ? err.message : String(err)}`
+      logger.error(`[tunnels] ${label}: ${state.detail}`)
+      return
+    }
     let spawned: Bun.Subprocess<'ignore', 'ignore', 'pipe'>
     try {
-      spawned = Bun.spawn(
-        [binary, 'tunnel', '--url', `http://127.0.0.1:${upstreamPort}`, '--no-autoupdate', '--metrics', '127.0.0.1:0'],
-        { stdout: 'ignore', stderr: 'pipe' },
-      )
+      spawned = Bun.spawn([binary, 'tunnel', ...origin, '--no-autoupdate', '--metrics', '127.0.0.1:0'], {
+        stdout: 'ignore',
+        stderr: 'pipe',
+      })
     } catch (err) {
       if (isBinaryNotFound(err)) {
         state.status = 'permanently-failed'
         state.detail = MISSING_BINARY_DETAIL
-        logger.error(`[tunnels] ${config.name}: ${MISSING_BINARY_DETAIL}`)
+        logger.error(`[tunnels] ${label}: ${MISSING_BINARY_DETAIL}`)
         return
       }
       throw err
@@ -187,6 +223,7 @@ export function createCloudflareQuickProvider(options: CloudflareQuickProviderOp
       // the pipe open long after cloudflared is gone.
       const exitGeneration = ++launchGeneration
       clearRecheckTimer()
+      routeHealth.clear()
       // A quick tunnel's URL dies with its process; the next launch gets a new one.
       state.url = null
       state.status = 'unhealthy'
@@ -197,6 +234,27 @@ export function createCloudflareQuickProvider(options: CloudflareQuickProviderOp
     })
   }
 
+  // A lone route takes plain `--url`. Several routes need ingress rules, which
+  // cloudflared reads from a config file; quick mode still needs `--url` set,
+  // but configured ingress takes precedence over it.
+  function originArgs(): string[] {
+    const [first] = routes
+    if (first === undefined) throw new Error('createCloudflareQuickProvider: at least one route is required')
+    const fallbackUrl = `http://127.0.0.1:${first.upstreamPort}`
+    if (routes.length === 1) return ['--url', fallbackUrl]
+    if (configDir === null) {
+      const dir = mkdtempSync(join(options.configRoot ?? tmpdir(), 'typeclaw-cloudflared-'))
+      try {
+        writeFileSync(join(dir, 'config.yml'), renderIngressConfig(routes), 'utf8')
+      } catch (err) {
+        rmSync(dir, { recursive: true, force: true })
+        throw err
+      }
+      configDir = dir
+    }
+    return ['--config', join(configDir, 'config.yml'), '--url', fallbackUrl]
+  }
+
   function handleExit(code: number, output: LaunchOutput): void {
     if (output.rateLimited && !attemptEmittedUrl) {
       consecutiveRateLimits += 1
@@ -204,7 +262,7 @@ export function createCloudflareQuickProvider(options: CloudflareQuickProviderOp
       const delay = Math.round(base * (1 + jitter() / 2))
       state.status = 'unhealthy'
       state.detail = `Cloudflare is rate-limiting quick tunnel creation from this host (HTTP 429); retrying in ${Math.ceil(delay / 1000)}s`
-      logger.warn(`[tunnels] ${config.name}: ${state.detail}`)
+      logger.warn(`[tunnels] ${label}: ${state.detail}`)
       scheduleLaunch(delay)
       return
     }
@@ -212,7 +270,7 @@ export function createCloudflareQuickProvider(options: CloudflareQuickProviderOp
     if (restartFailuresWithoutUrl >= maxConsecutiveFailuresWithoutUrl) {
       state.status = 'permanently-failed'
       state.detail = `cloudflared exited ${code}; retry cap reached before URL emission`
-      logger.error(`[tunnels] ${config.name}: ${state.detail}${lastOutput(output.lastLine)}`)
+      logger.error(`[tunnels] ${label}: ${state.detail}${lastOutput(output.lastLine)}`)
       return
     }
 
@@ -220,7 +278,7 @@ export function createCloudflareQuickProvider(options: CloudflareQuickProviderOp
     state.detail = `cloudflared exited ${code}; restarting`
     const delay = restartBackoffMs[Math.min(restartFailuresWithoutUrl - 1, restartBackoffMs.length - 1)] ?? 30_000
     logger.warn(
-      `[tunnels] ${config.name}: cloudflared exited ${code}; restarting in ${delay}ms${lastOutput(output.lastLine)}`,
+      `[tunnels] ${label}: cloudflared exited ${code}; restarting in ${delay}ms${lastOutput(output.lastLine)}`,
     )
     scheduleLaunch(delay)
   }
@@ -232,46 +290,64 @@ export function createCloudflareQuickProvider(options: CloudflareQuickProviderOp
     }, delay)
   }
 
-  return {
-    async start(): Promise<void> {
-      if (started) return
-      started = true
-      stopping = false
-      restartFailuresWithoutUrl = 0
-      consecutiveRateLimits = 0
-      await launch()
-    },
-    async stop(): Promise<void> {
-      if (!started && proc === null) return
-      started = false
-      stopping = true
-      broadcastedUrl = null
-      launchGeneration += 1
-      clearRecheckTimer()
-      if (retryTimer !== null) {
-        clearTimeout(retryTimer)
-        retryTimer = null
-      }
+  async function start(): Promise<void> {
+    if (started) return
+    started = true
+    stopping = false
+    restartFailuresWithoutUrl = 0
+    consecutiveRateLimits = 0
+    await launch()
+  }
 
-      const running = proc
-      proc = null
-      if (running !== null) {
-        running.kill('SIGTERM')
-        await Promise.race([
-          running.exited,
-          sleep(stopGraceMs).then(() => {
-            running.kill('SIGKILL')
-            return running.exited
-          }),
-        ])
-      }
+  async function stop(): Promise<void> {
+    if (!started && proc === null) return
+    started = false
+    stopping = true
+    broadcastedUrl = null
+    launchGeneration += 1
+    routeHealth.clear()
+    clearRecheckTimer()
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer)
+      retryTimer = null
+    }
 
-      stopping = false
-      state.status = 'stopped'
-      state.detail = ''
-    },
+    const running = proc
+    proc = null
+    if (running !== null) {
+      running.kill('SIGTERM')
+      await Promise.race([
+        running.exited,
+        sleep(stopGraceMs).then(() => {
+          running.kill('SIGKILL')
+          return running.exited
+        }),
+      ])
+    }
+    if (configDir !== null) {
+      rmSync(configDir, { recursive: true, force: true })
+      configDir = null
+    }
+
+    stopping = false
+    state.status = 'stopped'
+    state.detail = ''
+  }
+
+  return routes.map(({ config }) => ({
+    start,
+    stop,
     snapshot(): TunnelState {
-      return { ...state }
+      const health = routeHealth.get(config.name)
+      return {
+        name: config.name,
+        provider: 'cloudflare-quick',
+        for: config.for,
+        url: state.url,
+        status: health?.status ?? state.status,
+        lastUrlAt: state.lastUrlAt,
+        detail: health?.detail ?? state.detail,
+      }
     },
     tail(): string[] {
       return logs.snapshot()
@@ -279,7 +355,17 @@ export function createCloudflareQuickProvider(options: CloudflareQuickProviderOp
     subscribeToLogs(cb: LogLineSubscriber): Unsubscribe {
       return logs.subscribe(cb)
     },
-  }
+  }))
+}
+
+// JSON is valid YAML, so the ingress config needs no YAML quoting rules.
+// Paths no route claims get 404.
+function renderIngressConfig(routes: CloudflareQuickRoute[]): string {
+  const ingress = [
+    ...routes.map((route) => ({ path: route.path, service: `http://127.0.0.1:${route.upstreamPort}` })),
+    { service: 'http_status:404' },
+  ]
+  return `${JSON.stringify({ ingress }, null, 2)}\n`
 }
 
 async function pumpStderr(
