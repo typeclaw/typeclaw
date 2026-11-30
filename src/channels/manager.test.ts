@@ -1528,6 +1528,63 @@ describe('channel manager — reload detects missing tokens and stops adapter', 
     await mgr.stop()
   })
 
+  test('stop clears an in-flight typing indicator before the adapter unregisters its typing callback', async () => {
+    // given: a slack-bot adapter whose typing callback is only reachable until
+    //   its stop() unregisters it, and a turn still in flight with typing on
+    cfg['slack-bot'] = enabledAdapterCfg()
+    const phases: string[] = []
+    const typing = async (target: { phase: 'tick' | 'stop' }): Promise<void> => {
+      phases.push(target.phase)
+    }
+    const turn = deferred()
+    const fakeSession = {
+      prompt: () => turn.promise,
+      abort: async () => turn.resolve(),
+      agent: { streamFunction: () => undefined, abort: () => {} },
+      sessionManager: { getLeafEntry: () => undefined },
+      subscribe: () => () => {},
+    } as unknown as AgentSession
+    const mgr = createChannelManager({
+      agentDir,
+      channelsConfigRef: () => cfg,
+      env: { SLACK_BOT_TOKEN: 'xoxb-a', SLACK_APP_TOKEN: 'xapp-b' },
+      createSlackAdapter: ({ router }) => ({
+        start: async () => router.registerTyping('slack-bot', typing),
+        stop: async () => router.unregisterTyping('slack-bot', typing),
+        isConnected: () => true,
+      }),
+      createSessionForChannel: async () => ({
+        session: fakeSession,
+        sessionId: 'ses_test_typing',
+        dispose: async () => {},
+      }),
+    })
+    await mgr.start()
+    const key: ChannelKey = { adapter: 'slack-bot', workspace: 'TXXX', chat: 'D111', thread: null }
+    await mgr.router.route({
+      ...key,
+      text: 'hello',
+      externalMessageId: 'm1',
+      authorId: 'U_A',
+      authorName: 'A',
+      authorIsBot: false,
+      isBotMention: false,
+      replyToBotMessageId: null,
+      mentionsOthers: false,
+      replyToOtherMessageId: null,
+      isDm: true,
+      typingThread: '1.0',
+      ts: Date.parse('2026-05-01T00:00:00.000Z'),
+    })
+    expect(phases).toEqual(['tick'])
+
+    // when: the manager shuts down mid-turn
+    await mgr.stop()
+
+    // then: the adapter still received the stop that clears the indicator
+    expect(phases).toEqual(['tick', 'stop'])
+  })
+
   test('forwards selfAliasesRef to the webex adapter so alias-only inbounds engage like mentions', async () => {
     cfg['webex-bot'] = enabledAdapterCfg()
     let captured: { selfAliasesRef?: () => readonly string[] } | undefined

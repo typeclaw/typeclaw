@@ -108,6 +108,7 @@ function fakeRouter(handlers: {
     registerHistoryAttachments: () => {},
     getSelfAliases: () => [],
     stop: async () => {},
+    stopAllTyping: async () => {},
     tearDownAllLive: async () => {},
     markRestartAbortForAllLive: async () => {},
     liveCount: () => 0,

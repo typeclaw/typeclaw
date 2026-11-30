@@ -686,6 +686,11 @@ export const HISTORY_ATTACHMENT_LIMIT = 50
 // container restart. Per-handler attribution lives in plugin/hooks.ts.
 export const SESSION_IDLE_TIMEOUT_MS = 30_000
 
+// Shutdown typing clears are cosmetic, so they get a short shared budget: a
+// stalled platform request must not eat the SIGTERM deadline that adapter and
+// session teardown still need.
+export const SHUTDOWN_TYPING_CLEAR_TIMEOUT_MS = 2_000
+
 // Two-axis loop guard for peer-bot conversation. Peer bots route into
 // engagement under the SAME rules as humans, so a small ring (A→B→C→A) or
 // a fast cascade can otherwise ping-pong without bound. The guard trips
@@ -1982,6 +1987,9 @@ export type ChannelRouter = {
   // callers already past adapter startup; prefer the two-phase form at boot.
   resumeRestartHandoff: (handoff: RestartHandoff) => Promise<void>
   stop: () => Promise<void>
+  // Clear every live typing indicator and keep typing off for the rest of the
+  // process. Shutdown calls it before stopping adapters. See the impl.
+  stopAllTyping: () => Promise<void>
   tearDownAllLive: () => Promise<void>
   // Graceful-restart shutdown: mark + abort every live channel session so each
   // scope's incomplete todos auto-continue on the next boot. See the impl.
@@ -2099,6 +2107,8 @@ export type CreateChannelRouterOptions = {
   // Test seam: bound the session.idle hook chain so the timeout path is
   // exercisable in tens of milliseconds instead of the 30s default.
   sessionIdleTimeoutMs?: number
+  // Test seam: the shutdown typing-clear budget.
+  shutdownTypingClearTimeoutMs?: number
   // Wake-up gate: every inbound is gated by `permissions.has(partialOrigin,
   // 'channel.respond')` BEFORE ensureLive. Required by the production
   // wiring (manager.ts forwards `pluginsLoaded.permissions`); defaulted
@@ -2221,6 +2231,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
   const resolveChannelNamesTimeoutMs = options.resolveChannelNamesTimeoutMs ?? RESOLVE_CHANNEL_NAMES_TIMEOUT_MS
   const fetchHistoryTimeoutMs = options.fetchHistoryTimeoutMs ?? FETCH_HISTORY_TIMEOUT_MS
   const sessionIdleTimeoutMs = options.sessionIdleTimeoutMs ?? SESSION_IDLE_TIMEOUT_MS
+  const shutdownTypingClearTimeoutMs = options.shutdownTypingClearTimeoutMs ?? SHUTDOWN_TYPING_CLEAR_TIMEOUT_MS
   const permissions = options.permissions ?? GRANT_ALL_PERMISSIONS
   const claimHandler = options.claimHandler
   const stream = options.stream
@@ -2376,6 +2387,10 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
   // when it evaluates; a write appended afterward would still race a caller that
   // deletes the agent dir right after stop() resolves.
   let closing = false
+  // Set once shutdown has cleared every live typing indicator. Adapters stop
+  // (and unregister their typing callbacks) right after, so a heartbeat started
+  // past this point could set a platform status nothing is left to clear.
+  let typingClosed = false
   // Set once a graceful restart aborts every live turn. Those turns end because
   // the process is restarting, so their owed coverage stays for boot recovery's
   // restart notice instead of being transferred as a live-turn-ended one.
@@ -4416,7 +4431,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
   }
 
   const startTypingHeartbeat = (live: LiveSession): void => {
-    if (live.typingTimedOut || live.typingStopPromise) return
+    if (typingClosed || live.typingTimedOut || live.typingStopPromise) return
     if (live.destroyed) return
     if (live.typingTimer) {
       bumpTypingActivity(live)
@@ -4469,6 +4484,20 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     })
     live.typingStopPromise = stopped
     await stopped
+  }
+
+  // Shutdown stops adapters before tearing down sessions, and a stopped adapter
+  // has unregistered its typing callback, so the teardown's own stop would reach
+  // no one. Clear here first, while every adapter can still deliver it: some
+  // platform statuses (Slack agent sessions) never expire on their own.
+  const stopAllTyping = async (): Promise<void> => {
+    typingClosed = true
+    const clears = Promise.all(Array.from(liveSessions.values(), (live) => stopTypingHeartbeat(live)))
+    await raceWithTimeout(clears, shutdownTypingClearTimeoutMs, '[channels] shutdown typing clear').catch((err) => {
+      logger.warn(`${describeError(err)}; continuing shutdown`)
+      // Abandon the stalled clears, or session teardown would await them again.
+      for (const live of liveSessions.values()) live.typingStopPromise = null
+    })
   }
 
   const fireSessionIdle = async (live: LiveSession): Promise<void> => {
@@ -10795,6 +10824,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     reserveRestartHandoff,
     resumeRestartHandoff,
     stop,
+    stopAllTyping,
     tearDownAllLive,
     markRestartAbortForAllLive,
     liveCount: () => liveSessions.size,
