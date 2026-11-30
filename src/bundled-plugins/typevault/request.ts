@@ -2,8 +2,8 @@ import { z } from 'zod'
 
 import { getConfig } from '@/config'
 import { defineTool } from '@/plugin'
-import { activeTunnelUrl } from '@/tunnels/active'
-import { typevaultPromptTunnel } from '@/typevault/prompt-tunnel'
+import { activeTunnelState } from '@/tunnels/active'
+import { promptTunnelStatus, type PromptTunnelStatus } from '@/typevault/prompt-tunnel'
 import { agentSocketPath, isRoleTier, runtimeConfigRoot } from '@/typevault/vault'
 
 import { vaultRuntime } from './runtime'
@@ -13,13 +13,10 @@ export const VAULT_REQUEST_TOOL = 'vault_request'
 const OpenedSchema = z.object({ id: z.string(), url: z.string(), code: z.string() })
 const ErrorSchema = z.object({ error: z.object({ message: z.string() }) })
 
-export type RequestStatus = 'opened' | 'tunnel-missing' | 'tunnel-starting' | 'failed'
+export type RequestStatus = 'opened' | 'tunnel-missing' | 'tunnel-starting' | 'tunnel-down' | 'failed'
 
-export function promptTunnelUrl(): { status: 'ready'; url: string } | { status: 'tunnel-missing' | 'tunnel-starting' } {
-  const tunnel = typevaultPromptTunnel(getConfig())
-  if (tunnel === undefined) return { status: 'tunnel-missing' }
-  const url = activeTunnelUrl(tunnel.name)
-  return url === null ? { status: 'tunnel-starting' } : { status: 'ready', url }
+export function promptTunnelUrl(): PromptTunnelStatus {
+  return promptTunnelStatus(getConfig(), activeTunnelState)
 }
 
 export function createVaultRequestTool(tunnelUrl: typeof promptTunnelUrl = promptTunnelUrl) {
@@ -42,13 +39,20 @@ export function createVaultRequestTool(tunnelUrl: typeof promptTunnelUrl = promp
       const runtime = vaultRuntime()
       if (runtime === undefined) return result('failed', 'TypeVault is not enabled for this agent.')
       const tunnel = tunnelUrl()
-      if (tunnel.status !== 'ready') {
-        return tunnel.status === 'tunnel-missing'
-          ? result(
-              'tunnel-missing',
-              'The secret page has no public URL because TypeVault is not enabled at boot. Ask the operator to restart the agent.',
-            )
-          : result('tunnel-starting', 'The tunnel for the secret page has no public URL yet; try again in a moment.')
+      if (tunnel.status === 'tunnel-missing') {
+        return result(
+          'tunnel-missing',
+          'The secret page has no public URL because TypeVault is not enabled at boot. Ask the operator to restart the agent.',
+        )
+      }
+      if (tunnel.status === 'tunnel-starting') {
+        return result('tunnel-starting', 'The tunnel for the secret page has no public URL yet; try again in a moment.')
+      }
+      if (tunnel.status === 'tunnel-down') {
+        return result(
+          'tunnel-down',
+          `The secret page is unavailable because its public tunnel "${tunnel.name}" is down: ${tunnel.detail}. Do not wait for it in this turn. Tell the user you cannot open a secret link right now and why; the operator can check \`typeclaw tunnel status ${tunnel.name}\`.`,
+        )
       }
       const role = runtime.roles.get(ctx.sessionId)
       if (role === undefined || !isRoleTier(role)) return result('failed', 'This session has no vault tier.')

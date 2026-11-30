@@ -95,6 +95,19 @@ describe.skipIf(process.platform === 'win32')('vault_request', () => {
 
     expect((result.details as { status: string }).status).toBe('tunnel-missing')
   })
+
+  test('with the tunnel down it opens nothing and names the cause', async () => {
+    const detail = 'Cloudflare is rate-limiting quick tunnel creation from this host (HTTP 429); retrying in 300s'
+    const tool = createVaultRequestTool(() => ({ status: 'tunnel-down', name: 'typevault', detail }))
+
+    const result = await tool.execute(
+      tool.parameters.parse({ name: 'typevault://resend', reason: 'send the digest' }),
+      ctx(),
+    )
+
+    expect((result.details as { status: string }).status).toBe('tunnel-down')
+    expect(result.content.map((part) => (part.type === 'text' ? part.text : '')).join('')).toContain(detail)
+  })
 })
 
 describe.skipIf(process.platform === 'win32')('vault references', () => {
