@@ -687,6 +687,8 @@ export function wrapBuiltinToolDefinition<TParams extends TSchema, TDetails = un
       let tmpRedirect: TmpRedirect | undefined
       let rawResult: ToolResult | undefined
       let bashOutput: string | undefined
+      let completeBashOutput: string | undefined
+      let failedBashDetails: unknown
       let executionError: unknown
       let cleanupError: unknown
       let sandboxedRealProcSucceeded = false
@@ -699,6 +701,8 @@ export function wrapBuiltinToolDefinition<TParams extends TSchema, TDetails = un
         tmpRedirect = undefined
         rawResult = undefined
         bashOutput = undefined
+        completeBashOutput = undefined
+        failedBashDetails = undefined
         executionError = undefined
         cleanupError = undefined
         sandboxedRealProcSucceeded = false
@@ -814,9 +818,20 @@ export function wrapBuiltinToolDefinition<TParams extends TSchema, TDetails = un
                 : undefined
           const run = async () => {
             signal?.throwIfAborted()
-            const result = await bashEnvStore.run(spawnEnvContext, () =>
-              tool.execute(toolCallId, attemptArgs as Static<TParams>, signal, onUpdate, ctx),
-            )
+            let result: Awaited<ReturnType<typeof tool.execute>>
+            try {
+              result = await bashEnvStore.run(spawnEnvContext, () =>
+                tool.execute(toolCallId, attemptArgs as Static<TParams>, signal, onUpdate, ctx),
+              )
+            } catch (error) {
+              if (tool.name === 'bash') {
+                const thrown = classifyThrownBashOutput(error)
+                completeBashOutput = thrown.completeOutput
+                failedBashDetails = thrown.details
+              }
+              throw error
+            }
+            if (tool.name === 'bash') completeBashOutput = completeStructuredOutput(result.structuredContent)
             if (tool.name !== 'bash' || !opts.frameBashOutput || result.isError) return result
             // Pi's display truncates by line count as well as bytes. Use the
             // bounded protocol frame before that cut, still in plaintext for
@@ -870,6 +885,7 @@ export function wrapBuiltinToolDefinition<TParams extends TSchema, TDetails = un
           // content/details, so rethrow to keep the failure on the error path
           // (remediation, incident repair, sandbox note, model-facing isError).
           if (executed.isError === true) {
+            failedBashDetails = executed.details
             throw new Error(executed.content.map((part) => (part.type === 'text' ? part.text : '')).join('\n'))
           }
           rawResult = executed
@@ -972,7 +988,10 @@ export function wrapBuiltinToolDefinition<TParams extends TSchema, TDetails = un
             renderSandboxPolicyNote(preparedSandboxRuntime.withheld, opts.agentDir),
           )
         }
-        throw await runToolAfterOnError(opts, tool.name, toolCallId, finalError)
+        throw await runToolAfterOnError(opts, tool.name, toolCallId, finalError, {
+          details: failedBashDetails,
+          completeOutput: completeBashOutput,
+        })
       }
       if (pinnedFiles === undefined) throw new Error('tool file boundary was not initialized')
       if (rawResult === undefined) throw new Error('tool execution returned no result')
@@ -1015,7 +1034,9 @@ export function wrapBuiltinToolDefinition<TParams extends TSchema, TDetails = un
         sessionId: opts.sessionId,
         callId: toolCallId,
         result: hookResult,
+        ...(completeBashOutput !== undefined ? { completeOutput: completeBashOutput } : {}),
       })
+      dropRawWindowCopy(tool.name, hookResult.details)
       const successFingerprints = deriveMechanicallyVerifiedIncidentFingerprints({
         tool: tool.name,
         args: originalArgs,
@@ -1037,6 +1058,36 @@ function toErrorResult(error: unknown): ToolResult {
 
 // The original tool error must always propagate, so a failure inside the
 // after-hook itself is swallowed rather than masking the real cause.
+// Pi's bash and grep keep a second copy of their displayed window in
+// `details.truncation.content`. Hooks rewrite only the display text, so the copy
+// is dropped once they have run rather than stored with the transcript.
+function dropRawWindowCopy(tool: string, details: unknown): void {
+  if (tool !== 'bash' && tool !== 'grep') return
+  if (!isRecord(details) || !isRecord(details.truncation)) return
+  delete details.truncation.content
+}
+
+// Pi's bounded complete output, kept alongside its tail-window display. Absent
+// when pi had to cut even that bound.
+function completeStructuredOutput(structured: unknown): string | undefined {
+  if (!isRecord(structured) || structured.truncated !== false || typeof structured.output !== 'string') return undefined
+  return structured.output
+}
+
+// Pi's bash throws timeout and abort output as plain text with no window
+// metadata. Read the window from that text here, before any hook can rewrite
+// it: pi always appends its `[Showing ...]` notice after a cut, so the last such
+// marker ends the window, and without one the text is the complete output. A
+// marker forged by the command only makes the window look cut.
+function classifyThrownBashOutput(error: unknown): { completeOutput?: string; details?: unknown } {
+  const message = error instanceof Error ? error.message : String(error)
+  const notice = message.lastIndexOf(PI_WINDOW_MARKER)
+  if (notice === -1) return { completeOutput: message }
+  return { details: { truncation: { truncated: true, content: message.slice(0, notice) } } }
+}
+
+const PI_WINDOW_MARKER = '\n\n[Showing '
+
 // The thrown error becomes the tool result the model sees, so it carries any
 // rewrite an after-hook made (annotations, secret redaction), not the raw text.
 async function runToolAfterOnError(
@@ -1044,9 +1095,13 @@ async function runToolAfterOnError(
   tool: string,
   callId: string,
   error: unknown,
+  // A failed bash keeps pi's window metadata and complete output, so hooks can
+  // treat its window like a successful one.
+  context: { details?: unknown; completeOutput?: string } = {},
 ): Promise<unknown> {
   const errorResult = toErrorResult(error)
-  await runToolAfterSafely(opts, tool, callId, errorResult)
+  if (isRecord(context.details)) errorResult.details = { ...context.details, ...(errorResult.details as object) }
+  await runToolAfterSafely(opts, tool, callId, errorResult, context.completeOutput)
   return errorWithResultText(error, errorResult)
 }
 
@@ -1066,9 +1121,16 @@ async function runToolAfterSafely(
   tool: string,
   callId: string,
   result: ToolResult,
+  completeOutput?: string,
 ): Promise<void> {
   try {
-    await opts.hooks.runToolAfter({ tool, sessionId: opts.sessionId, callId, result })
+    await opts.hooks.runToolAfter({
+      tool,
+      sessionId: opts.sessionId,
+      callId,
+      result,
+      ...(completeOutput !== undefined ? { completeOutput } : {}),
+    })
   } catch {
     // intentionally ignored: never mask the originating tool error
   }
