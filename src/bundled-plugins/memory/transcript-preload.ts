@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises'
 
 import { decodeTranscriptCursor, encodeTranscriptCursor, transcriptDigest } from './transcript-cursor'
-import { projectTranscriptLine } from './transcript-view'
+import { projectTranscriptLine, repeatedSystemRecordStub, systemRecordFingerprint } from './transcript-view'
 
 // Pack complete projected records where possible. Large records are paged
 // reversibly; the checkpoint includes the next character offset and digest,
@@ -42,6 +42,10 @@ export type TranscriptPreload = {
   checkpoint: string | null
   startCheckpoint: string | null
   entryIds: string[]
+  // Fingerprints of system records shown in full on this page.
+  systemRecords: string[]
+  // Ids of system records replaced by a stub because an earlier page already showed them.
+  repeatedSystemRecordIds: string[]
   // First unread line when the byte cap stopped the preload early; null when
   // the preload reaches the end of the transcript.
   nextOffset: number | null
@@ -50,7 +54,7 @@ export type TranscriptPreload = {
 export async function buildTranscriptPreload(
   path: string,
   watermark: string | null,
-  options: { maxBytes?: number; untilLine?: number } = {},
+  options: { maxBytes?: number; untilLine?: number; knownSystemRecords?: ReadonlySet<string> } = {},
 ): Promise<TranscriptPreload | null> {
   const maxBytes = options.maxBytes ?? PRELOAD_MAX_BYTES
   let raw: string
@@ -89,6 +93,8 @@ export async function buildTranscriptPreload(
 
   const out: string[] = []
   const entryIds: string[] = []
+  const systemRecords: string[] = []
+  const repeatedSystemRecordIds: string[] = []
   let bytes = 0
   let checkpoint = watermark
   const firstId = recordId(lines[startIndex] ?? '')
@@ -106,11 +112,16 @@ export async function buildTranscriptPreload(
     const text = projectTranscriptLine(source)
     const offset = index === startIndex ? startOffset : 0
     const separatorBytes = out.length === 0 ? 0 : 1
-    if (offset === 0 && bytes + separatorBytes + Buffer.byteLength(text, 'utf8') <= maxBytes) {
-      out.push(text)
+    const fingerprint = offset === 0 ? systemRecordFingerprint(text) : null
+    const repeated = fingerprint !== null && options.knownSystemRecords?.has(fingerprint) === true
+    const packed = repeated ? repeatedSystemRecordStub(id, text) : text
+    if (offset === 0 && bytes + separatorBytes + Buffer.byteLength(packed, 'utf8') <= maxBytes) {
+      out.push(packed)
       entryIds.push(id)
-      bytes += separatorBytes + Buffer.byteLength(text, 'utf8')
+      bytes += separatorBytes + Buffer.byteLength(packed, 'utf8')
       checkpoint = id
+      if (repeated) repeatedSystemRecordIds.push(id)
+      else if (fingerprint !== null) systemRecords.push(fingerprint)
       continue
     }
     if (out.length > 0) break
@@ -156,6 +167,8 @@ export async function buildTranscriptPreload(
     checkpoint,
     startCheckpoint,
     entryIds,
+    systemRecords,
+    repeatedSystemRecordIds,
     nextOffset: index < totalLines ? index + 1 : null,
   }
 }
