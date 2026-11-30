@@ -1404,6 +1404,7 @@ function makeTunnelManager(): TunnelManager & { appendLog: (name: string, line: 
     start: async () => {},
     stop: async () => {},
     snapshot: () => [state],
+    use: async () => null,
     urlFor: () => state.url,
     tail: () => logs,
     subscribeToLogs: (_name, cb) => {

@@ -46,6 +46,9 @@ export type TunnelProviderHandle = {
   snapshot: () => TunnelState
   tail: () => string[]
   subscribeToLogs: (cb: TunnelLogSubscriber) => Unsubscribe
+  // Called after each status change. Providers that settle synchronously on
+  // start (static URLs) need not implement it.
+  subscribeToState?: (cb: () => void) => Unsubscribe
 }
 
 export type TunnelLogSubscriber = (line: string) => void

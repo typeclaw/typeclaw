@@ -3010,6 +3010,7 @@ describe('createServer tunnel handlers', () => {
       start: async () => {},
       stop: async () => {},
       snapshot: () => states,
+      use: async () => null,
       urlFor: (name) => states.find((state) => state.name === name)?.url ?? null,
       tail: (name) => logs.get(name) ?? [],
       subscribeToLogs: (name, cb) => {

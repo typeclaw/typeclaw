@@ -9,6 +9,7 @@ import type { LoadCronResult } from '@/cron'
 import { exportGithubCliStoreForAgent } from '@/secrets'
 import { rmTempDir } from '@/test-helpers/rm-temp-dir'
 import type { TunnelManager } from '@/tunnels'
+import { useActiveTunnel } from '@/tunnels/active'
 
 import { type LoadCronFn, startAgent as startAgentRuntime, type StartAgentOptions } from './index'
 
@@ -226,6 +227,7 @@ export default {
       },
       stop: async () => {},
       snapshot: () => [],
+      use: async () => null,
       urlFor: () => null,
       tail: () => [],
       subscribeToLogs: () => () => {},
@@ -269,6 +271,7 @@ export default {
       },
       stop: async () => {},
       snapshot: () => [],
+      use: async () => null,
       urlFor: () => null,
       tail: () => [],
       subscribeToLogs: () => () => {},
@@ -286,6 +289,53 @@ export default {
     ).rejects.toThrow('boot failure: tunnel start')
 
     expect(channelManagerStopped).toBe(true)
+  })
+
+  test('a boot failure after the tunnel manager is published stops and detaches it', async () => {
+    // given: once published, a turn may start an on-demand tunnel through it,
+    // and channelManager.start runs before the server binds
+    agentDir = await mkdtemp(join(tmpdir(), 'typeclaw-plugin-e2e-'))
+    await writeFile(
+      join(agentDir, 'typeclaw.json'),
+      JSON.stringify({ models: { default: 'fireworks/accounts/fireworks/routers/kimi-k2p6-turbo' } }),
+    )
+    let tunnelManagerStopped = false
+    const recordingTunnelManager = (): TunnelManager => ({
+      start: async () => {},
+      stop: async () => {
+        tunnelManagerStopped = true
+      },
+      snapshot: () => [],
+      use: async () => null,
+      urlFor: () => null,
+      tail: () => [],
+      subscribeToLogs: () => () => {},
+    })
+    const failingChannelManager = (): ChannelManager => ({
+      router: createChannelRouter({ agentDir: agentDir!, configForAdapter: () => undefined }),
+      start: async () => {
+        throw new Error('boot failure: channel start')
+      },
+      stop: async () => {},
+      reload: async () => ({ started: [], stopped: [], restarted: [], restartRequired: [] }),
+      restartAdapter: async () => {},
+    })
+
+    // when
+    await expect(
+      startAgent({
+        port: 0,
+        attachTui: false,
+        cwd: agentDir,
+        loadCron: noCron,
+        createChannelManager: failingChannelManager,
+        createTunnelManager: recordingTunnelManager,
+      }),
+    ).rejects.toThrow('boot failure: channel start')
+
+    // then
+    expect(tunnelManagerStopped).toBe(true)
+    expect(await useActiveTunnel('typevault')).toBeNull()
   })
 
   test('boot failure during channelManager.start still runs its teardown', async () => {

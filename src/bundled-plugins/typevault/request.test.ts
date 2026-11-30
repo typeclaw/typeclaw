@@ -72,7 +72,7 @@ const ctx = () => ({ signal: undefined, sessionId: 's1', agentDir: dir, logger }
 
 describe.skipIf(process.platform === 'win32')('vault_request', () => {
   test('opens a one-time page and serves its link from the tunnel origin', async () => {
-    const tool = createVaultRequestTool(() => ({ status: 'ready', url: 'https://agent.example.com' }))
+    const tool = createVaultRequestTool(async () => ({ status: 'ready', url: 'https://agent.example.com' }))
 
     const result = await tool.execute(
       tool.parameters.parse({ name: 'typevault://resend', reason: 'send the digest' }),
@@ -85,8 +85,28 @@ describe.skipIf(process.platform === 'win32')('vault_request', () => {
     expect(details.code.length).toBeGreaterThan(0)
   })
 
+  test('a turn stopped while the tunnel starts opens nothing', async () => {
+    // given
+    const controller = new AbortController()
+    const tool = createVaultRequestTool(async (signal) => {
+      await new Promise<void>((resolve) => signal?.addEventListener('abort', () => resolve(), { once: true }))
+      return { status: 'ready', url: 'https://agent.example.com' }
+    })
+
+    // when
+    const pending = tool.execute(tool.parameters.parse({ name: 'typevault://resend', reason: 'send the digest' }), {
+      ...ctx(),
+      signal: controller.signal,
+    })
+    controller.abort()
+    const result = await pending
+
+    // then
+    expect(result.details).toEqual({ status: 'failed' })
+  })
+
   test('without a tunnel for the prompt port it opens nothing', async () => {
-    const tool = createVaultRequestTool(() => ({ status: 'tunnel-missing' }))
+    const tool = createVaultRequestTool(async () => ({ status: 'tunnel-missing' }))
 
     const result = await tool.execute(
       tool.parameters.parse({ name: 'typevault://resend', reason: 'send the digest' }),
@@ -98,7 +118,7 @@ describe.skipIf(process.platform === 'win32')('vault_request', () => {
 
   test('with the tunnel down it opens nothing and names the cause', async () => {
     const detail = 'Cloudflare is rate-limiting quick tunnel creation from this host (HTTP 429); retrying in 300s'
-    const tool = createVaultRequestTool(() => ({ status: 'tunnel-down', name: 'typevault', detail }))
+    const tool = createVaultRequestTool(async () => ({ status: 'tunnel-down', name: 'typevault', detail }))
 
     const result = await tool.execute(
       tool.parameters.parse({ name: 'typevault://resend', reason: 'send the digest' }),

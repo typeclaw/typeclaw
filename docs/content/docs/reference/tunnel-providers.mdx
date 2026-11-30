@@ -43,6 +43,8 @@ Cloudflare rate-limits Quick Tunnel creation per public IP (HTTP 429, error 1015
 
 When both share a process, every other path gets 404. A tunnel alone in its process keeps plain whole-host forwarding: a GitHub-only or TypeVault-only quick tunnel sends every path to its upstream, as before. Every tunnel in the shared process reports the same URL, and its health reflects only its own upstream. Restarts and the rate-limit backoff above apply to the shared process, so all of its tunnels wait and come back together, and each gets the new URL.
 
+A tunnel TypeClaw adds for its own use, rather than one in your `tunnels[]`, starts when the runtime first needs it, not at boot. Today that is the TypeVault secret-page tunnel, which starts on the first `vault_request`. That call waits up to 20 seconds for the URL. Until then, `typeclaw tunnel status` shows the tunnel as `stopped` with `starts on first use`. If it shares a process with the GitHub tunnel, it starts at boot with it. Tunnels in your `tunnels[]` always start at boot, because they serve traffic from outside the agent.
+
 Other `cloudflare-quick` tunnels, such as manual ones for a web app, always run their own `cloudflared` with their own URL. They serve arbitrary pages, and on the shared hostname they would share a browser origin with the TypeVault secret page.
 
 ## `cloudflare-named` setup
