@@ -272,6 +272,268 @@ wait
     }
   })
 
+  // Spawns cloudflared; absent on the Windows runner. #899
+  test.skipIf(onWindows)('starts an on-demand tunnel on its first use and returns its URL', async () => {
+    // given
+    const scratchDir = createScratchDir()
+    const launchesFile = join(scratchDir, 'launches.txt')
+    const binary = installFakeCloudflared(
+      scratchDir,
+      `
+echo "$@" >> "${launchesFile}"
+echo "https://on-demand.trycloudflare.com" >&2
+trap 'exit 0' TERM
+sleep 30 &
+wait
+`,
+    )
+    const manager = createTunnelManager({
+      tunnels: [cloudflareQuickConfig({ name: 'typevault', for: { kind: 'manual' }, upstreamPort: 8976 })],
+      stream: createStream(),
+      logger: silentLogger,
+      cloudflareQuickBinary: binary,
+      resolveStartOnDemand: () => true,
+    })
+
+    try {
+      // when
+      await manager.start()
+
+      // then
+      expect(existsSync(launchesFile)).toBe(false)
+      expect(manager.snapshot()[0]).toMatchObject({ status: 'stopped', detail: 'starts on first use' })
+
+      // when
+      const state = await manager.use('typevault')
+
+      // then
+      expect(state?.url).toBe('https://on-demand.trycloudflare.com')
+      expect(readFileSync(launchesFile, 'utf8').trim().split('\n')).toHaveLength(1)
+      expect(await manager.use('typevault')).toMatchObject({ url: 'https://on-demand.trycloudflare.com' })
+      expect(readFileSync(launchesFile, 'utf8').trim().split('\n')).toHaveLength(1)
+      expect(await manager.use('unknown')).toBeNull()
+    } finally {
+      await manager.stop()
+      rmSync(scratchDir, { recursive: true, force: true })
+    }
+  })
+
+  // Spawns cloudflared; absent on the Windows runner. #899
+  test.skipIf(onWindows)('starts an on-demand route at boot when it shares a process with a boot route', async () => {
+    const scratchDir = createScratchDir()
+    const launchesFile = join(scratchDir, 'launches.txt')
+    const binary = installFakeCloudflared(
+      scratchDir,
+      `
+echo "$@" >> "${launchesFile}"
+trap 'exit 0' TERM
+sleep 30 &
+wait
+`,
+    )
+    const manager = createTunnelManager({
+      tunnels: [
+        cloudflareQuickConfig(),
+        cloudflareQuickConfig({ name: 'typevault', for: { kind: 'manual' }, upstreamPort: 8976 }),
+      ],
+      stream: createStream(),
+      logger: silentLogger,
+      cloudflareQuickBinary: binary,
+      resolveChannelUpstreamPort: () => 8975,
+      resolveRoutePath: (tunnel) => (tunnel.name === 'typevault' ? '^/r/' : '^/typeclaw/v1/github/'),
+      resolveStartOnDemand: (tunnel) => tunnel.name === 'typevault',
+    })
+
+    try {
+      await manager.start()
+      await waitFor(() => existsSync(launchesFile), { description: 'shared tunnel launched at boot' })
+
+      expect(readFileSync(launchesFile, 'utf8').trim().split('\n')).toHaveLength(1)
+    } finally {
+      await manager.stop()
+      rmSync(scratchDir, { recursive: true, force: true })
+    }
+  })
+
+  // Spawns cloudflared; absent on the Windows runner. #899
+  test.skipIf(onWindows)('returns the current state when no URL arrives before the use timeout', async () => {
+    const scratchDir = createScratchDir()
+    const binary = installFakeCloudflared(
+      scratchDir,
+      `
+trap 'exit 0' TERM
+sleep 30 &
+wait
+`,
+    )
+    const manager = createTunnelManager({
+      tunnels: [cloudflareQuickConfig({ name: 'typevault', for: { kind: 'manual' }, upstreamPort: 8976 })],
+      stream: createStream(),
+      logger: silentLogger,
+      cloudflareQuickBinary: binary,
+      resolveStartOnDemand: () => true,
+      useTimeoutMs: 20,
+    })
+
+    try {
+      expect(await manager.use('typevault')).toMatchObject({ status: 'starting', url: null })
+    } finally {
+      await manager.stop()
+      rmSync(scratchDir, { recursive: true, force: true })
+    }
+  })
+
+  // Spawns cloudflared; absent on the Windows runner. #899
+  test.skipIf(onWindows)('launches nothing for a use() after the manager stopped', async () => {
+    // given
+    const scratchDir = createScratchDir()
+    const launchesFile = join(scratchDir, 'launches.txt')
+    const binary = installFakeCloudflared(scratchDir, `echo "$@" >> "${launchesFile}"`)
+    const manager = createTunnelManager({
+      tunnels: [cloudflareQuickConfig({ name: 'typevault', for: { kind: 'manual' }, upstreamPort: 8976 })],
+      stream: createStream(),
+      logger: silentLogger,
+      cloudflareQuickBinary: binary,
+      resolveStartOnDemand: () => true,
+    })
+
+    try {
+      await manager.start()
+      await manager.stop()
+
+      // when
+      const state = await manager.use('typevault')
+
+      // then
+      expect(state?.status).toBe('stopped')
+      expect(existsSync(launchesFile)).toBe(false)
+    } finally {
+      await manager.stop()
+      rmSync(scratchDir, { recursive: true, force: true })
+    }
+  })
+
+  // A non-executable file makes posix_spawn fail with EACCES; absent on the Windows runner. #899
+  test.skipIf(onWindows)('answers use() at once, every time, when cloudflared cannot be spawned', async () => {
+    // given
+    const scratchDir = createScratchDir()
+    const binary = join(scratchDir, 'not-executable')
+    writeFileSync(binary, '#!/bin/sh\n', 'utf8')
+    const manager = createTunnelManager({
+      tunnels: [cloudflareQuickConfig({ name: 'typevault', for: { kind: 'manual' }, upstreamPort: 8976 })],
+      stream: createStream(),
+      logger: silentLogger,
+      cloudflareQuickBinary: binary,
+      resolveStartOnDemand: () => true,
+      useTimeoutMs: 60_000,
+    })
+
+    try {
+      // when
+      const first = await manager.use('typevault')
+      const second = await manager.use('typevault')
+
+      // then
+      expect(first?.status).toBe('permanently-failed')
+      expect(first?.detail).toContain('could not start cloudflared')
+      expect(second?.status).toBe('permanently-failed')
+    } finally {
+      await manager.stop()
+      rmSync(scratchDir, { recursive: true, force: true })
+    }
+  })
+
+  it('answers use() at once when the cloudflared binary is missing', async () => {
+    const scratchDir = createScratchDir()
+    const manager = createTunnelManager({
+      tunnels: [cloudflareQuickConfig({ name: 'typevault', for: { kind: 'manual' }, upstreamPort: 8976 })],
+      stream: createStream(),
+      logger: silentLogger,
+      cloudflareQuickBinary: join(scratchDir, 'cloudflared-does-not-exist'),
+      resolveStartOnDemand: () => true,
+      useTimeoutMs: 60_000,
+    })
+
+    try {
+      expect((await manager.use('typevault'))?.status).toBe('permanently-failed')
+    } finally {
+      await manager.stop()
+      rmSync(scratchDir, { recursive: true, force: true })
+    }
+  })
+
+  // Spawns cloudflared; absent on the Windows runner. #899
+  test.skipIf(onWindows)('answers use() at once on a rate limit and again during its backoff', async () => {
+    // given
+    const scratchDir = createScratchDir()
+    const launchesFile = join(scratchDir, 'launches.txt')
+    const binary = installFakeCloudflared(
+      scratchDir,
+      `
+echo "$@" >> "${launchesFile}"
+echo 'ERR Error unmarshaling QuickTunnel response: error code: 1015' >&2
+echo ' error="invalid character" status_code="429 Too Many Requests"' >&2
+exit 1
+`,
+    )
+    const manager = createTunnelManager({
+      tunnels: [cloudflareQuickConfig({ name: 'typevault', for: { kind: 'manual' }, upstreamPort: 8976 })],
+      stream: createStream(),
+      logger: silentLogger,
+      cloudflareQuickBinary: binary,
+      resolveStartOnDemand: () => true,
+      useTimeoutMs: 60_000,
+    })
+
+    try {
+      // when
+      const first = await manager.use('typevault')
+      const second = await manager.use('typevault')
+
+      // then
+      expect(first).toMatchObject({ status: 'unhealthy', url: null })
+      expect(first?.detail).toContain('rate-limiting')
+      expect(second?.detail).toContain('rate-limiting')
+      expect(readFileSync(launchesFile, 'utf8').trim().split('\n')).toHaveLength(1)
+    } finally {
+      await manager.stop()
+      rmSync(scratchDir, { recursive: true, force: true })
+    }
+  })
+
+  // Spawns cloudflared; absent on the Windows runner. #899
+  test.skipIf(onWindows)('ends the use() wait on abort without stopping the tunnel', async () => {
+    const scratchDir = createScratchDir()
+    const binary = installFakeCloudflared(
+      scratchDir,
+      `
+trap 'exit 0' TERM
+sleep 30 &
+wait
+`,
+    )
+    const manager = createTunnelManager({
+      tunnels: [cloudflareQuickConfig({ name: 'typevault', for: { kind: 'manual' }, upstreamPort: 8976 })],
+      stream: createStream(),
+      logger: silentLogger,
+      cloudflareQuickBinary: binary,
+      resolveStartOnDemand: () => true,
+      useTimeoutMs: 60_000,
+    })
+    const controller = new AbortController()
+
+    try {
+      const pending = manager.use('typevault', controller.signal)
+      controller.abort()
+
+      expect(await pending).toMatchObject({ status: 'starting', url: null })
+      expect(manager.snapshot()[0]?.status).toBe('starting')
+    } finally {
+      await manager.stop()
+      rmSync(scratchDir, { recursive: true, force: true })
+    }
+  })
+
   it('rejects channel-owned quick tunnels when no upstream port resolves', () => {
     expect(() =>
       createTunnelManager({

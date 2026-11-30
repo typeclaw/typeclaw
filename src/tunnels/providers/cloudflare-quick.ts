@@ -103,6 +103,10 @@ export function createCloudflareQuickProvider(options: CloudflareQuickProviderOp
     detail: '',
   }
   const routeHealth = new Map<string, RouteHealth>()
+  const stateListeners = new Set<() => void>()
+  const notifyState = (): void => {
+    for (const listener of [...stateListeners]) listener()
+  }
   let configDir: string | null = null
 
   let started = false
@@ -140,6 +144,7 @@ export function createCloudflareQuickProvider(options: CloudflareQuickProviderOp
     consecutiveRateLimits = 0
     state.url = url
     state.lastUrlAt = Date.now()
+    notifyState()
     if (broadcastedUrl !== url) {
       broadcastedUrl = url
       onUrlChange(url)
@@ -185,6 +190,7 @@ export function createCloudflareQuickProvider(options: CloudflareQuickProviderOp
       state.status = 'permanently-failed'
       state.detail = `could not write the cloudflared ingress config: ${err instanceof Error ? err.message : String(err)}`
       logger.error(`[tunnels] ${label}: ${state.detail}`)
+      notifyState()
       return
     }
     let spawned: Bun.Subprocess<'ignore', 'ignore', 'pipe'>
@@ -194,13 +200,14 @@ export function createCloudflareQuickProvider(options: CloudflareQuickProviderOp
         stderr: 'pipe',
       })
     } catch (err) {
-      if (isBinaryNotFound(err)) {
-        state.status = 'permanently-failed'
-        state.detail = MISSING_BINARY_DETAIL
-        logger.error(`[tunnels] ${label}: ${MISSING_BINARY_DETAIL}`)
-        return
-      }
-      throw err
+      // Nothing runs or retries after a failed spawn, so record why it failed.
+      state.status = 'permanently-failed'
+      state.detail = isBinaryNotFound(err)
+        ? MISSING_BINARY_DETAIL
+        : `could not start cloudflared: ${err instanceof Error ? err.message : String(err)}`
+      logger.error(`[tunnels] ${label}: ${state.detail}`)
+      notifyState()
+      return
     }
     proc = spawned
 
@@ -231,6 +238,7 @@ export function createCloudflareQuickProvider(options: CloudflareQuickProviderOp
       await Promise.race([stderrDone, sleep(stderrDrainMs)])
       if (!started || stopping || launchGeneration !== exitGeneration) return
       handleExit(code, output)
+      notifyState()
     })
   }
 
@@ -332,6 +340,7 @@ export function createCloudflareQuickProvider(options: CloudflareQuickProviderOp
     stopping = false
     state.status = 'stopped'
     state.detail = ''
+    notifyState()
   }
 
   return routes.map(({ config }) => ({
@@ -351,6 +360,10 @@ export function createCloudflareQuickProvider(options: CloudflareQuickProviderOp
     },
     tail(): string[] {
       return logs.snapshot()
+    },
+    subscribeToState(cb: () => void): Unsubscribe {
+      stateListeners.add(cb)
+      return () => stateListeners.delete(cb)
     },
     subscribeToLogs(cb: LogLineSubscriber): Unsubscribe {
       return logs.subscribe(cb)

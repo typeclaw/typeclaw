@@ -19,6 +19,14 @@ export type TunnelManagerOptions = {
   // when it serves the whole hostname. Quick tunnels with a path share one
   // cloudflared process; path-less ones keep their own.
   resolveRoutePath?: (config: TunnelConfig) => string | undefined
+  // Whether a tunnel waits for its first `use()` instead of starting at boot.
+  // Only for tunnels whose consumer is runtime code that calls `use()`: a
+  // tunnel serving outside traffic (webhooks, an operator's app) must exist
+  // before anyone asks. A shared quick tunnel starts at boot if any route on it
+  // does.
+  resolveStartOnDemand?: (config: TunnelConfig) => boolean
+  // How long `use()` waits for a starting tunnel's URL. Defaults to 20s.
+  useTimeoutMs?: number
   cloudflareQuickBinary?: string
   cloudflareNamedBinary?: string
   // Reads an env var by name. Defaults to `process.env[name]` in production.
@@ -32,10 +40,17 @@ export type TunnelManager = {
   start: () => Promise<void>
   stop: () => Promise<void>
   snapshot: () => TunnelState[]
+  // Starts the tunnel if it is not running and, while it is starting, waits up
+  // to `useTimeoutMs` for it to settle (URL, failure, or retry backoff) or for
+  // `signal` to abort. Resolves to its state either way, or null for an unknown
+  // name. Once `stop()` begins it no longer starts anything.
+  use: (tunnelName: string, signal?: AbortSignal) => Promise<TunnelState | null>
   urlFor: (tunnelName: string) => string | null
   tail: (tunnelName: string) => string[]
   subscribeToLogs: (tunnelName: string, cb: (line: string) => void) => () => void
 }
+
+const DEFAULT_USE_TIMEOUT_MS = 20_000
 
 const consoleLogger: TunnelManagerLogger = {
   info: (m) => console.log(m),
@@ -48,8 +63,11 @@ export function createTunnelManager(options: TunnelManagerOptions): TunnelManage
   const handles = new Map<string, TunnelProviderHandle>()
   const resolveEnv = options.resolveEnv ?? ((name: string) => process.env[name])
 
+  const startsOnDemand = (config: TunnelConfig): boolean => options.resolveStartOnDemand?.(config) ?? false
+  const onDemand = new Set<string>()
   const quickRoutes: CloudflareQuickRoute[] = []
   for (const config of options.tunnels) {
+    if (config.provider !== 'cloudflare-quick' && startsOnDemand(config)) onDemand.add(config.name)
     const onUrlChange = (url: string): void => publishUrlChange(options.stream, config, url, logger)
     switch (config.provider) {
       case 'external':
@@ -85,27 +103,69 @@ export function createTunnelManager(options: TunnelManagerOptions): TunnelManage
       binary: options.cloudflareQuickBinary,
       logger,
     })
+    const groupOnDemand = group.every((route) => startsOnDemand(route.config))
     group.forEach((route, index) => {
       const handle = groupHandles[index]
       if (handle !== undefined) handles.set(route.config.name, handle)
+      if (groupOnDemand) onDemand.add(route.config.name)
     })
+  }
+  const useTimeoutMs = options.useTimeoutMs ?? DEFAULT_USE_TIMEOUT_MS
+  let stopped = false
+
+  async function startHandle(handle: TunnelProviderHandle): Promise<void> {
+    try {
+      await handle.start()
+    } catch (err) {
+      logger.error(
+        `[tunnels] ${handle.snapshot().name}: start failed: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    }
   }
 
   return {
     async start(): Promise<void> {
       await Promise.all(
-        Array.from(handles.values()).map(async (h) => {
-          try {
-            await h.start()
-          } catch (err) {
-            logger.error(
-              `[tunnels] ${h.snapshot().name}: start failed: ${err instanceof Error ? err.message : String(err)}`,
-            )
-          }
-        }),
+        Array.from(handles.entries())
+          .filter(([name]) => !onDemand.has(name))
+          .map(([, handle]) => startHandle(handle)),
       )
     },
+    async use(tunnelName: string, signal?: AbortSignal): Promise<TunnelState | null> {
+      const handle = handles.get(tunnelName)
+      if (handle === undefined) return null
+      // After teardown begins, a late caller must not launch a process that no
+      // cleanup pass will stop.
+      if (stopped || signal?.aborted) return handle.snapshot()
+      await startHandle(handle)
+      // Wait only while cloudflared is starting. A URL, a terminal failure, or a
+      // retry backoff (a rate limit lasts minutes) is the answer now.
+      let unsubscribe: () => void = () => {}
+      let timer: ReturnType<typeof setTimeout> | undefined
+      let onAbort: (() => void) | undefined
+      try {
+        await new Promise<void>((resolve) => {
+          const settle = (): void => {
+            const state = handle.snapshot()
+            if (state.url !== null || state.status !== 'starting') resolve()
+          }
+          unsubscribe = handle.subscribeToState?.(settle) ?? (() => {})
+          timer = setTimeout(resolve, useTimeoutMs)
+          onAbort = resolve
+          signal?.addEventListener('abort', onAbort, { once: true })
+          // The caller may have aborted while the tunnel was starting.
+          if (signal?.aborted) resolve()
+          settle()
+        })
+      } finally {
+        clearTimeout(timer)
+        unsubscribe()
+        if (onAbort !== undefined) signal?.removeEventListener('abort', onAbort)
+      }
+      return handle.snapshot()
+    },
     async stop(): Promise<void> {
+      stopped = true
       await Promise.all(
         Array.from(handles.values()).map((h) =>
           h.stop().catch((err: unknown) => {
@@ -117,7 +177,10 @@ export function createTunnelManager(options: TunnelManagerOptions): TunnelManage
       )
     },
     snapshot(): TunnelState[] {
-      return Array.from(handles.values()).map((h) => h.snapshot())
+      return Array.from(handles.entries()).map(([name, handle]) => {
+        const state = handle.snapshot()
+        return onDemand.has(name) && state.status === 'stopped' ? { ...state, detail: 'starts on first use' } : state
+      })
     },
     urlFor(tunnelName: string): string | null {
       return handles.get(tunnelName)?.snapshot().url ?? null
