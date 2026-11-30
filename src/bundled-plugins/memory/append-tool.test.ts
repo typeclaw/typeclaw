@@ -202,7 +202,7 @@ describe('appendTool', () => {
 
     expect(err).toBeInstanceOf(Error)
     expect((err as Error).message).toMatch(/credential|secret/i)
-    expect((err as Error).message).toContain('github-pat')
+    expect((err as Error).message).toContain('github_fine_grained_pat')
   })
 
   test('does not create the file when content is rejected for containing a secret', async () => {
@@ -230,8 +230,8 @@ describe('appendTool', () => {
 
     const err = await callExpectingThrow(root, { body })
     const message = (err as Error).message
-    expect(message).toContain('github-classic-pat')
-    expect(message).toContain('aws-access-key')
+    expect(message).toContain('github_personal_access_token')
+    expect(message).toContain('aws_access_key_id')
   })
 
   test('still allows ordinary memory fragments through without false positives on prose', async () => {

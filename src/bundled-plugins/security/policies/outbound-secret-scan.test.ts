@@ -51,7 +51,30 @@ describe('outbound-secret-scan signature detection', () => {
 
   test('detects Slack user token', () => {
     const matches = findOutboundSecrets(slackUserFixture, {})
-    expect(matches.some((m) => m.kind === 'slack_user_token')).toBe(true)
+    expect(matches.some((m) => m.kind === 'slack_token')).toBe(true)
+  })
+
+  test('detects a legacy Slack user token with a short body', () => {
+    const legacy = 'xo' + 'xp-' + '1234-5678-' + 'X'.repeat(8)
+    const matches = findOutboundSecrets(legacy, {})
+    expect(matches.some((m) => m.kind === 'slack_token')).toBe(true)
+  })
+
+  test('detects a private key header with reformatted spacing', () => {
+    const matches = findOutboundSecrets('-----BEGIN  RSA   PRIVATE  KEY-----\nMIIE', {})
+    expect(matches.some((m) => m.kind === 'pem_private_key_block')).toBe(true)
+  })
+
+  test('classifies an Anthropic OAuth token as Anthropic, not OpenAI', () => {
+    const oauth = 's' + 'k' + '-' + 'ant-oat01-' + 'X'.repeat(40)
+    const kinds = findOutboundSecrets(oauth, {}).map((m) => m.kind)
+    expect(kinds).toContain('anthropic_api_key')
+    expect(kinds).not.toContain('openai_api_key')
+  })
+
+  test('still refuses IAM unique ids in outbound text', () => {
+    const matches = findOutboundSecrets(`role ${'AR' + 'OA' + 'X'.repeat(16)}`, {})
+    expect(matches.some((m) => m.kind === 'aws_iam_unique_id')).toBe(true)
   })
 
   test('detects Slack incoming webhook URL', () => {

@@ -1,3 +1,5 @@
+import { type SecretPattern, VENDOR_SECRET_PATTERNS } from '@/secrets/patterns'
+
 import type { SecuritySeverity } from '../permissions'
 import type { SecurityBlock } from '../policy'
 import { outboundTexts } from './outbound-text'
@@ -15,35 +17,17 @@ export const GUARD_OUTBOUND_SECRET = 'outboundSecret'
 // owner — see AGENTS.md `## Permissions` rules of thumb.
 export const GUARD_OUTBOUND_SECRET_SEVERITY: SecuritySeverity = 'high'
 
-const SIGNATURE_PATTERNS: ReadonlyArray<{ kind: string; pattern: RegExp }> = [
-  { kind: 'aws_access_key_id', pattern: /\b(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ABIA|ACCA)[A-Z0-9]{16}\b/ },
+// The shared vendor signatures plus outbound-only heuristics: a chat channel is
+// an audience-leak surface, so a `KEY=value` line or a CSR is worth a refusal
+// here even though tool-result redaction leaves them alone.
+const SIGNATURE_PATTERNS: ReadonlyArray<SecretPattern> = [
+  ...VENDOR_SECRET_PATTERNS,
+  // IAM unique ids name principals, not credentials, but listing them in a
+  // channel is still recon worth a refusal.
+  { kind: 'aws_iam_unique_id', pattern: /\b(?:AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ABIA|ACCA)[A-Z0-9]{16}\b/ },
   { kind: 'aws_secret_access_key', pattern: /(?:aws[_-]?secret|aws_secret_access_key)["'\s:=]+[A-Za-z0-9/+=]{40}\b/i },
-  { kind: 'github_personal_access_token', pattern: /\bghp_[A-Za-z0-9]{36}\b/ },
-  { kind: 'github_oauth_token', pattern: /\bgho_[A-Za-z0-9]{36}\b/ },
-  { kind: 'github_user_to_server_token', pattern: /\bghu_[A-Za-z0-9]{36}\b/ },
-  { kind: 'github_server_to_server_token', pattern: /\bghs_[A-Za-z0-9]{36}\b/ },
-  { kind: 'github_refresh_token', pattern: /\bghr_[A-Za-z0-9]{36}\b/ },
-  { kind: 'github_app_token', pattern: /\bghp_[A-Za-z0-9]{255,}\b/ },
-  { kind: 'github_fine_grained_pat', pattern: /\bgithub_pat_[A-Za-z0-9_]{60,}\b/ },
-  { kind: 'slack_user_token', pattern: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/ },
-  { kind: 'slack_webhook', pattern: /https:\/\/hooks\.slack\.com\/services\/T[A-Z0-9]+\/B[A-Z0-9]+\/[A-Za-z0-9]{20,}/ },
-  { kind: 'discord_bot_token', pattern: /\b[MN][A-Za-z\d]{23}\.[\w-]{6}\.[\w-]{27,}\b/ },
-  { kind: 'openai_api_key', pattern: /\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b/ },
-  { kind: 'anthropic_api_key', pattern: /\bsk-ant-(?:api|admin)\d{2,}-[A-Za-z0-9_-]{20,}\b/ },
-  { kind: 'google_api_key', pattern: /\bAIza[0-9A-Za-z_-]{35}\b/ },
-  { kind: 'fireworks_api_key', pattern: /\bfw_[A-Za-z0-9]{20,}\b/ },
-  { kind: 'stripe_secret_key', pattern: /\bsk_(?:live|test)_[A-Za-z0-9]{24,}\b/ },
-  { kind: 'stripe_restricted_key', pattern: /\brk_(?:live|test)_[A-Za-z0-9]{24,}\b/ },
   { kind: 'twilio_account_sid', pattern: /\bAC[a-f0-9]{32}\b/ },
-  { kind: 'sendgrid_api_key', pattern: /\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}\b/ },
-  { kind: 'square_access_token', pattern: /\bsq0atp-[A-Za-z0-9_-]{22,}\b/ },
-  { kind: 'jwt', pattern: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/ },
-  {
-    kind: 'pem_private_key_block',
-    pattern: /-----BEGIN\s+(?:RSA|DSA|EC|OPENSSH|PGP|ENCRYPTED|ANY)?\s*PRIVATE\s+KEY-----/,
-  },
   { kind: 'pem_certificate_request', pattern: /-----BEGIN\s+CERTIFICATE\s+REQUEST-----/ },
-  { kind: 'putty_private_key', pattern: /PuTTY-User-Key-File-\d:/ },
   {
     kind: 'env_assignment_with_secret_key',
     pattern:
