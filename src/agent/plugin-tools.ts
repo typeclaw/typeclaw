@@ -480,6 +480,7 @@ export function wrapPluginTool(tool: Tool<any>, opts: WrapToolOptions): ToolDefi
       return {
         content: result.content as ContentPart[],
         details: result.details,
+        ...(result.terminate === true ? { terminate: true } : {}),
       }
     },
   })
@@ -1255,7 +1256,7 @@ function normalizeDefaultTreeRoot(toolName: string, args: Record<string, unknown
 
 function appendLoopWarning(result: ToolResult, message: string): ToolResult {
   const content: ContentPart[] = [...(result.content as ContentPart[]), { type: 'text', text: message }]
-  return { content, details: result.details }
+  return { ...result, content }
 }
 
 // `subagent_output` is a read-only poll whose loop/no-loop classification only

@@ -2038,6 +2038,33 @@ describe('wrapSystemTool', () => {
     await rm(agentDir, { recursive: true, force: true })
   })
 
+  test('a terminating plugin tool keeps terminate when its pinned input path is restored', async () => {
+    const agentDir = await mkdtemp(path.join(tmpdir(), 'typeclaw-terminate-pin-'))
+    await writeFile(path.join(agentDir, 'notes.txt'), '메모\n')
+    const tool = defineTool({
+      description: '',
+      parameters: z.object({ path: z.string() }),
+      fileOperands: { input: ['path'] },
+      async execute(args) {
+        return { content: [{ type: 'text', text: `read ${args.path}` }], terminate: true }
+      },
+    })
+    const wrapped = wrapPluginTool(tool, {
+      pluginName: 'fixture',
+      toolName: 'finish_read',
+      agentDir,
+      sessionId: 'terminate-pin',
+      logger: noopLogger,
+      hooks: createHookBus(),
+    })
+
+    const result = await wrapped.execute('c', { path: 'notes.txt' }, undefined, undefined, {} as never)
+
+    expect(textOfFirstContent(result)).toBe('read notes.txt')
+    expect(result.terminate).toBe(true)
+    await rm(agentDir, { recursive: true, force: true })
+  })
+
   test('parallel read, look_at, and channel upload calls consume pinned bytes across symlink swaps', async () => {
     const agentDir = await mkdtemp(path.join(tmpdir(), 'typeclaw-pinned-read-'))
     const safe = path.join(agentDir, 'safe.txt')
@@ -7049,6 +7076,31 @@ describe('loop guard integration', () => {
     expect(r3.content.length).toBe(2)
     expect(r3.content[1]?.text).toContain('loop-guard')
     expect(r3.content[1]?.text).toContain('search')
+  })
+
+  test('keeps terminate on a result that carries a loop-guard warning', async () => {
+    const tool = defineTool({
+      description: '',
+      parameters: z.object({ q: z.string() }),
+      async execute(args) {
+        return { content: [{ type: 'text', text: `q=${args.q}` }], terminate: true }
+      },
+    })
+    const wrapped = wrapPluginTool(tool, {
+      pluginName: 'p1',
+      toolName: 'finish',
+      agentDir: '/agent',
+      sessionId: 'loop-terminate',
+      logger: noopLogger,
+      hooks: createHookBus(),
+    })
+
+    await wrapped.execute('c1', { q: 'a' }, undefined, undefined, {} as never)
+    await wrapped.execute('c2', { q: 'a' }, undefined, undefined, {} as never)
+    const warned = await wrapped.execute('c3', { q: 'a' }, undefined, undefined, {} as never)
+
+    expect(warned.content[1]).toMatchObject({ type: 'text', text: expect.stringContaining('loop-guard') })
+    expect(warned.terminate).toBe(true)
   })
 
   test('refuses the fifth identical plugin tool call with an error result and never invokes the tool', async () => {

@@ -203,6 +203,7 @@ tools: {
 - Args are **validated once** before `tool.before` hooks see them — no double-parse. Hooks receive `event.args` as a **mutable bag** (`Record<string, unknown>`); mutations propagate to later hooks and to `execute`.
 - `ToolContext` is **stripped down** to `{ signal, sessionId, agentDir, logger }`. It does NOT expose the engine's `ExtensionContext`. If your tool wants `read`/`bash`/etc., it cannot call them — declare a subagent with `tools: [readTool, ...]` instead.
 - `ToolResult.content` uses TypeClaw's `ContentPart` union: `{ type: 'text'; text }` or `{ type: 'image'; mimeType; data }`.
+- `ToolResult.terminate: true` skips the model call that would follow the current tool batch. It applies only when every result in that batch sets it, and it does not cancel queued follow-up messages or satisfy a channel turn's reply (channel recovery can still re-prompt). Use it for a final step whose result the model has no reason to read.
 - Tools have **no `permissions` field**. To gate one per role, declare the string on the plugin and block from a `tool.before` hook — and grant it in `typeclaw.json`, or the tool is dead for every caller. See "`permissions: [...]` — declaring and gating" in §5.7.
 
 #### Declare every filesystem operand
