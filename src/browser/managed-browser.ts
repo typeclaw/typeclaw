@@ -39,6 +39,8 @@ export type ManagedBrowser = {
   // Same access as `cdpUrl`, but the tabs opened through it close when
   // `endSession` is called for that session.
   sessionCdpUrl: (sessionId: string) => string
+  // See CdpRelay.holdTab: a passkey ceremony holds its tab so no driver's detach clears its authenticator.
+  holdTab: (targetId: string) => () => void
   endSession: (sessionId: string) => Promise<void>
   stop: () => Promise<void>
 }
@@ -144,6 +146,7 @@ export async function startManagedBrowser(options: {
     bskRelay: bskRelay === undefined ? undefined : `127.0.0.1:${bskRelay.port}`,
     token,
     sessionCdpUrl: (sessionId) => cdpWebSocketUrl(relay.port, sessions.tokenFor(sessionId)),
+    holdTab: (targetId) => relay.holdTab(targetId),
     endSession: async (sessionId) => {
       relay.disconnect(sessionId)
       const closed = await sessions.end(sessionId)

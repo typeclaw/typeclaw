@@ -12,6 +12,8 @@ import { createTextMessageTap } from './ws-tap'
 
 const MAX_HEAD_BYTES = 64 * 1024
 const BROWSER_PATH = /^\/devtools\/browser\/[^/?#]*/
+// A page connection is attached to its tab by the upgrade itself, with no attach command for the taps to see.
+const PAGE_PATH = /^\/devtools\/page\/([^/?#]+)/
 // CDP commands and the replies and events that create or open tabs are small;
 // anything larger (screenshots, DOM snapshots) is never inspected.
 const MAX_TAPPED_MESSAGE_BYTES = 64 * 1024
@@ -41,6 +43,10 @@ export type CdpRelaySessions = {
 
 export type CdpRelay = {
   port: number
+  // Until the returned release runs, no session connection that used the tab reaches Chrome: its commands wait,
+  // and its close keeps Chrome's side open. Chrome clears a tab's virtual authenticators whenever any DevTools
+  // session on it detaches, so the runtime holds the tab while its own authenticator is in use.
+  holdTab: (targetId: string) => () => void
   // Drops a session's open connections so an ended session sends no new commands.
   disconnect: (owner: string) => void
   close: () => Promise<void>
@@ -49,7 +55,8 @@ export type CdpRelay = {
 export async function startCdpRelay(options: CdpRelayOptions): Promise<CdpRelay> {
   const host = options.host ?? '127.0.0.1'
   const connections = new Map<string, Set<Socket>>()
-  const server = createServer((client) => handleClient(client, options, host, server, connections))
+  const holds = new TabHolds()
+  const server = createServer((client) => handleClient(client, options, host, server, connections, holds))
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject)
     server.listen(options.port ?? 0, host, () => resolve())
@@ -58,6 +65,7 @@ export async function startCdpRelay(options: CdpRelayOptions): Promise<CdpRelay>
   if (address === null || typeof address === 'string') throw new Error('CDP relay did not bind a TCP port')
   return {
     port: address.port,
+    holdTab: (targetId) => holds.hold(targetId),
     disconnect: (owner) => {
       for (const client of connections.get(owner) ?? []) client.destroy()
     },
@@ -75,6 +83,7 @@ function handleClient(
   host: string,
   server: Server,
   connections: Map<string, Set<Socket>>,
+  holds: TabHolds,
 ): void {
   let buffered = Buffer.alloc(0)
   const onData = (chunk: Buffer): void => {
@@ -97,7 +106,12 @@ function handleClient(
     }
     const relayPort = (server.address() as { port: number }).port
     if (request.isUpgrade) {
-      const taps = owner === undefined || options.sessions === undefined ? undefined : tabTaps(owner, options.sessions)
+      const taps =
+        owner === undefined || options.sessions === undefined
+          ? undefined
+          : tabTaps(owner, options.sessions, () => holds.recheck())
+      const page = PAGE_PATH.exec(request.path)?.[1]
+      if (taps !== undefined && page !== undefined) taps.attached(page)
       if (owner !== undefined && options.sessions !== undefined) {
         const sessions = options.sessions
         trackConnection(connections, owner, client)
@@ -105,8 +119,8 @@ function handleClient(
         client.once('close', () => sessions.onConnection(owner, false))
       }
       const gate = owner === undefined ? undefined : options.sessions?.admit(owner)
-      if (gate === undefined) pipeUpgrade(client, options.upstreamSocket, request, rest, taps)
-      else void gate.then(() => pipeUpgrade(client, options.upstreamSocket, request, rest, taps))
+      if (gate === undefined) pipeUpgrade(client, options.upstreamSocket, request, rest, taps, holds)
+      else void gate.then(() => pipeUpgrade(client, options.upstreamSocket, request, rest, taps, holds))
     } else {
       void answerDiscovery(client, options.upstreamSocket, token, request.path, `${host}:${relayPort}`)
     }
@@ -171,6 +185,7 @@ function pipeUpgrade(
   request: ParsedHead,
   rest: Buffer,
   taps: TabTaps | undefined,
+  holds: TabHolds,
 ): void {
   void resolveBrowserPath(upstreamSocket, request.path).then(
     (path) => {
@@ -190,20 +205,34 @@ function pipeUpgrade(
         client.pipe(upstream, { end: false })
         upstream.pipe(client)
         client.resume()
+        if (taps !== undefined) holds.track({ client, upstream, targets: taps.targets })
       })
       upstream.on('error', () => client.destroy())
       upstream.on('close', () => client.destroy())
       client.on('close', () => {
-        if (taps === undefined || taps.pendingCreates() === 0) return void upstream.destroy()
+        if (taps === undefined) return void upstream.destroy()
         // Chrome creates the tab even though nobody reads the reply, so keep
         // reading until it arrives and the tab is attributed to its session.
+        // A held tab keeps this session open too, or its close would detach.
         upstream.unpipe(client)
         upstream.resume()
-        const giveUp = setTimeout(() => upstream.destroy(), PENDING_CREATE_GRACE_MS)
-        taps.onSettled(() => {
+        let abandoned = false
+        let gone = false
+        // Judged when it runs, not at the disconnect: a hold can begin while a create reply is still owed.
+        const teardown = (): void => {
+          if (gone || (!abandoned && taps.pendingCreates() > 0)) return
+          if (holds.holdsAny(taps.targets)) return holds.onReleased(taps.targets, teardown)
+          gone = true
           clearTimeout(giveUp)
           upstream.destroy()
-        })
+        }
+        // The grace only bounds the wait for a create reply; a hold still decides when the session ends.
+        const giveUp = setTimeout(() => {
+          abandoned = true
+          teardown()
+        }, PENDING_CREATE_GRACE_MS)
+        taps.onSettled(teardown)
+        teardown()
       })
     },
     () => client.end('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'),
@@ -221,13 +250,22 @@ function trackConnection(connections: Map<string, Set<Socket>>, owner: string, c
 }
 
 type TabTaps = {
+  // The tabs this connection attached to, as its commands and Chrome's events show.
+  targets: ReadonlySet<string>
   fromClient: (chunk: Buffer) => void
   fromBrowser: (chunk: Buffer) => void
   pendingCreates: () => number
   onSettled: (callback: () => void) => void
+  attached: (targetId: string) => void
 }
 
-function tabTaps(owner: string, sessions: CdpRelaySessions): TabTaps {
+function tabTaps(owner: string, sessions: CdpRelaySessions, onTarget: (targetId: string) => void): TabTaps {
+  const targets = new Set<string>()
+  const used = (targetId: string): void => {
+    targets.add(targetId)
+    sessions.onTabUsed(owner, targetId)
+    onTarget(targetId)
+  }
   const pendingCreates = new Set<number>()
   const settledCallbacks: (() => void)[] = []
   const fromClient = createTextMessageTap((text) => {
@@ -236,7 +274,7 @@ function tabTaps(owner: string, sessions: CdpRelaySessions): TabTaps {
     if (message?.method === 'Target.createTarget' && typeof message.id === 'number') {
       pendingCreates.add(message.id)
     } else if (message?.method === 'Target.attachToTarget' && typeof message.params?.['targetId'] === 'string') {
-      sessions.onTabUsed(owner, message.params['targetId'])
+      used(message.params['targetId'])
     }
   }, MAX_TAPPED_MESSAGE_BYTES)
   const fromBrowser = createTextMessageTap((text) => {
@@ -244,7 +282,7 @@ function tabTaps(owner: string, sessions: CdpRelaySessions): TabTaps {
     // instead of sending Target.attachToTarget themselves.
     if (text.includes('"Target.attachedToTarget"')) {
       const info = parseCdpMessage(text)?.params?.['targetInfo'] as Record<string, unknown> | undefined
-      if (info?.['type'] === 'page' && typeof info['targetId'] === 'string') sessions.onTabUsed(owner, info['targetId'])
+      if (info?.['type'] === 'page' && typeof info['targetId'] === 'string') used(info['targetId'])
       return
     }
     if (pendingCreates.size === 0) return
@@ -255,10 +293,75 @@ function tabTaps(owner: string, sessions: CdpRelaySessions): TabTaps {
     if (pendingCreates.size === 0) for (const callback of settledCallbacks.splice(0)) callback()
   }, MAX_TAPPED_MESSAGE_BYTES)
   return {
+    targets,
     fromClient,
     fromBrowser,
     pendingCreates: () => pendingCreates.size,
     onSettled: (callback) => void settledCallbacks.push(callback),
+    attached: used,
+  }
+}
+
+type Piped = { client: Socket; upstream: Socket; targets: ReadonlySet<string> }
+
+class TabHolds {
+  readonly #held = new Map<string, number>()
+  readonly #tracked = new Set<Piped>()
+  readonly #paused = new Set<Piped>()
+  #waiting: { targets: ReadonlySet<string>; done: () => void }[] = []
+
+  hold(targetId: string): () => void {
+    this.#held.set(targetId, (this.#held.get(targetId) ?? 0) + 1)
+    this.recheck()
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      const left = (this.#held.get(targetId) ?? 1) - 1
+      if (left > 0) this.#held.set(targetId, left)
+      else this.#held.delete(targetId)
+      this.#settle()
+    }
+  }
+
+  holdsAny(targets: ReadonlySet<string>): boolean {
+    for (const target of targets) if (this.#held.has(target)) return true
+    return false
+  }
+
+  track(piped: Piped): void {
+    this.#tracked.add(piped)
+    piped.client.once('close', () => this.#tracked.delete(piped))
+    this.recheck()
+  }
+
+  // A connection can attach to a tab after the hold began; its later commands wait too.
+  recheck(): void {
+    for (const piped of this.#tracked) {
+      if (this.#paused.has(piped) || !this.holdsAny(piped.targets)) continue
+      this.#paused.add(piped)
+      // Paused, the socket also reads no close: a driver that disconnects now detaches once the hold ends.
+      piped.client.unpipe(piped.upstream)
+      piped.client.pause()
+    }
+  }
+
+  onReleased(targets: ReadonlySet<string>, done: () => void): void {
+    if (this.holdsAny(targets)) this.#waiting.push({ targets, done })
+    else done()
+  }
+
+  #settle(): void {
+    for (const piped of this.#paused) {
+      if (this.holdsAny(piped.targets)) continue
+      this.#paused.delete(piped)
+      if (piped.client.destroyed) continue
+      piped.client.pipe(piped.upstream, { end: false })
+      piped.client.resume()
+    }
+    const waiting = this.#waiting
+    this.#waiting = []
+    for (const wait of waiting) this.onReleased(wait.targets, wait.done)
   }
 }
 
@@ -338,7 +441,7 @@ export async function startTokenStreamRelay(options: {
   token: string
   upstreamSocket: string
   describe?: () => Promise<string>
-}): Promise<Omit<CdpRelay, 'disconnect'>> {
+}): Promise<Omit<CdpRelay, 'disconnect' | 'holdTab'>> {
   const server = createServer((client) => {
     let buffered = Buffer.alloc(0)
     const onData = (chunk: Buffer): void => {
