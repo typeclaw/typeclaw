@@ -51,7 +51,10 @@ export default definePlugin({
     return {
       skillsDirs,
       tools: {
-        [FILL_SECRET_TOOL]: createFillSecretTool(managed.cdpUrl),
+        // The two runtime tools take turns on the browser, so a fill's detach never lands mid-ceremony.
+        [FILL_SECRET_TOOL]: createFillSecretTool(managed.cdpUrl, (options) =>
+          managed.takeTurn(() => fillSecretIntoFocusedField(options)),
+        ),
         // Passkeys live only in the vault, so without one the tool could do nothing but fail.
         ...(vaultLive
           ? {
@@ -200,10 +203,10 @@ export const BROWSERSKILL_PASSKEY_CONFLICT =
   "this agent's browser runs the BrowserSkill extension, whose debugger can detach from a tab outside TypeClaw's control and wipe the passkey mid-ceremony; an operator can remove `browserskill` from `browser.extensions` (restart required) to use passkeys"
 
 export function createPasskeyTool(
-  browser: Pick<ManagedBrowser, 'cdpUrl' | 'holdTab'> & { unavailable?: string },
+  browser: Pick<ManagedBrowser, 'cdpUrl' | 'holdTab' | 'takeTurn'> & { unavailable?: string },
   answer: typeof answerPasskeyPrompt = answerPasskeyPrompt,
 ) {
-  const { cdpUrl, holdTab, unavailable } = browser
+  const { cdpUrl, holdTab, takeTurn, unavailable } = browser
   return defineTool({
     description: [
       'Register or sign in with a passkey in a shared-browser tab, using a credential kept in the vault; the private key never enters your context.',
@@ -224,43 +227,47 @@ export function createPasskeyTool(
         return text(`Not done: \`name\` must be a ${VAULT_REF_PREFIX} reference.`)
       }
       const tab = args.url === undefined ? {} : { url: args.url }
-      if (args.action === 'register') {
-        const planned = await planPasskeyRegistration(ctx.sessionId, args.name, 'register a passkey')
-        if (!planned.ok) return text(`Not registered: ${planned.reason}.`)
-        const outcome = await answer({ cdpUrl, holdTab, ...tab })
-        if (outcome.status === 'refused') return text(`Not registered: ${outcome.reason}.`)
-        if (outcome.status === 'not-used') {
+      // One turn spans the vault read through the write: a sign-in queued behind another with the same passkey must
+      // load the count that one stored, or both send the same count, which a site can take for a cloned key.
+      return takeTurn(async () => {
+        if (args.action === 'register') {
+          const planned = await planPasskeyRegistration(ctx.sessionId, args.name, 'register a passkey')
+          if (!planned.ok) return text(`Not registered: ${planned.reason}.`)
+          const outcome = await answer({ cdpUrl, holdTab, ...tab })
+          if (outcome.status === 'refused') return text(`Not registered: ${outcome.reason}.`)
+          if (outcome.status === 'not-used') {
+            return text(
+              `Not registered: the page on ${outcome.url} did not ask to create a passkey; check that the focused button is the site's create-passkey button.`,
+            )
+          }
+          const saved = await savePasskeyRegistration(
+            ctx.sessionId,
+            planned.plan,
+            outcome.credential,
+            URL.parse(outcome.url)?.origin,
+          )
           return text(
-            `Not registered: the page on ${outcome.url} did not ask to create a passkey; check that the focused button is the site's create-passkey button.`,
+            saved.ok
+              ? `Registered a passkey for ${outcome.credential.rp_id} and saved it as ${saved.name}.`
+              : `The site registered a passkey, but saving it failed: ${saved.reason}. Remove it from the site's account settings, since it can't be used again.`,
           )
         }
-        const saved = await savePasskeyRegistration(
-          ctx.sessionId,
-          planned.plan,
-          outcome.credential,
-          URL.parse(outcome.url)?.origin,
-        )
+        const read = await readPasskeyForSignIn(ctx.sessionId, args.name, 'sign in with a passkey')
+        if (!read.ok) return text(`Not signed in: ${read.reason}.`)
+        const outcome = await answer({ cdpUrl, holdTab, ...tab, credential: read.signIn.passkey })
+        if (outcome.status === 'refused') return text(`Not signed in: ${outcome.reason}.`)
+        if (outcome.status === 'not-used') {
+          return text(
+            `Not signed in: the page on ${outcome.url} did not ask for the passkey; check that the focused button starts the site's passkey sign-in.`,
+          )
+        }
+        const recorded = await recordPasskeySignIn(ctx.sessionId, read.signIn, outcome.credential)
         return text(
-          saved.ok
-            ? `Registered a passkey for ${outcome.credential.rp_id} and saved it as ${saved.name}.`
-            : `The site registered a passkey, but saving it failed: ${saved.reason}. Remove it from the site's account settings, since it can't be used again.`,
+          recorded.ok
+            ? `Gave the page on ${outcome.url} a passkey assertion. Check the page to confirm the site signed you in.`
+            : `Gave the page on ${outcome.url} a passkey assertion, but its sign count was not recorded: ${recorded.reason}. Check the page to confirm the site signed you in.`,
         )
-      }
-      const read = await readPasskeyForSignIn(ctx.sessionId, args.name, 'sign in with a passkey')
-      if (!read.ok) return text(`Not signed in: ${read.reason}.`)
-      const outcome = await answer({ cdpUrl, holdTab, ...tab, credential: read.signIn.passkey })
-      if (outcome.status === 'refused') return text(`Not signed in: ${outcome.reason}.`)
-      if (outcome.status === 'not-used') {
-        return text(
-          `Not signed in: the page on ${outcome.url} did not ask for the passkey; check that the focused button starts the site's passkey sign-in.`,
-        )
-      }
-      const recorded = await recordPasskeySignIn(ctx.sessionId, read.signIn, outcome.credential)
-      return text(
-        recorded.ok
-          ? `Gave the page on ${outcome.url} a passkey assertion. Check the page to confirm the site signed you in.`
-          : `Gave the page on ${outcome.url} a passkey assertion, but its sign count was not recorded: ${recorded.reason}. Check the page to confirm the site signed you in.`,
-      )
+      })
     },
   })
 }

@@ -41,8 +41,22 @@ export type ManagedBrowser = {
   sessionCdpUrl: (sessionId: string) => string
   // See CdpRelay.holdTab: a passkey ceremony holds its tab so no driver's detach clears its authenticator.
   holdTab: (targetId: string) => () => void
+  // The runtime's own CDP tools take turns: a fill's detach must not clear a passkey ceremony's authenticator.
+  takeTurn: Turns
   endSession: (sessionId: string) => Promise<void>
   stop: () => Promise<void>
+}
+
+export type Turns = <T>(work: () => Promise<T>) => Promise<T>
+
+// Runs each piece of work only after the previous one settled, whether it succeeded or not.
+export function createTurns(): Turns {
+  let last: Promise<unknown> = Promise.resolve()
+  return (work) => {
+    const run = last.then(work, work)
+    last = run.catch(() => undefined)
+    return run
+  }
 }
 
 // Workspace-relative so roles that can see workspace/ (the same tier that holds
@@ -147,6 +161,7 @@ export async function startManagedBrowser(options: {
     token,
     sessionCdpUrl: (sessionId) => cdpWebSocketUrl(relay.port, sessions.tokenFor(sessionId)),
     holdTab: (targetId) => relay.holdTab(targetId),
+    takeTurn: createTurns(),
     endSession: async (sessionId) => {
       relay.disconnect(sessionId)
       const closed = await sessions.end(sessionId)

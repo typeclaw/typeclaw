@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { createClient, type Passkey, parseEntryName } from 'typevault'
 
 import type { FillSecretOptions } from '@/browser/fill-secret'
+import { createTurns } from '@/browser/managed-browser'
 import type { answerPasskeyPrompt, PasskeyOptions, PasskeyOutcome } from '@/browser/passkey'
 import {
   createFillSecretTool,
@@ -146,23 +147,51 @@ describe.skipIf(process.platform === 'win32')('browser_passkey', () => {
     }
     return { answer, calls }
   }
+  // One queue per test, shared by every call in it, as the runtime shares one across its tools.
+  let turns = createTurns()
+  beforeEach(() => {
+    turns = createTurns()
+  })
+  const managed = () => ({
+    cdpUrl: 'ws://127.0.0.1:1/devtools',
+    holdTab: () => () => undefined,
+    takeTurn: turns,
+  })
   const run = async (answer: typeof answerPasskeyPrompt, args: Record<string, unknown>): Promise<string> => {
-    const tool = createPasskeyTool({ cdpUrl: 'ws://127.0.0.1:1/devtools', holdTab: () => () => undefined }, answer)
+    const tool = createPasskeyTool(managed(), answer)
     const result = await tool.execute(tool.parameters.parse(args), ctx())
     return result.content.map((part) => (part.type === 'text' ? part.text : '')).join('')
   }
 
+  test('gives a sign-in queued behind another with the same passkey the count that one stored', async () => {
+    // given a stored passkey at count 1, and a site that advances the count on each sign-in
+    const name = parseEntryName('typevault://member/twice')
+    const key = await passkeyOf('dHdpY2U', 1)
+    await (await direct()).set({ name, tier: 'member', fields: { passkey: { type: 'passkey', value: key } } })
+    const url = 'https://example.com/login'
+    const { answer, calls } = browser([
+      { status: 'signed-in', url, credential: { ...key, sign_count: 2 } },
+      { status: 'signed-in', url, credential: { ...key, sign_count: 3 } },
+    ])
+
+    // when two sign-ins with it are asked for at once
+    await Promise.all([
+      run(answer, { action: 'use', name: 'typevault://member/twice' }),
+      run(answer, { action: 'use', name: 'typevault://member/twice' }),
+    ])
+
+    // then the second loaded the count the first stored, and the last count was kept
+    expect(calls.map((call) => call.credential?.sign_count)).toEqual([1, 2])
+    expect((await (await direct()).get(name)).fields['passkey']).toEqual({
+      type: 'passkey',
+      value: { ...key, sign_count: 3 },
+    })
+  })
+
   test('refuses both actions, asking the browser nothing, where BrowserSkill can detach outside the tab hold', async () => {
     // given the tool as a BrowserSkill configuration builds it
     const { answer, calls } = browser([])
-    const tool = createPasskeyTool(
-      {
-        cdpUrl: 'ws://127.0.0.1:1/devtools',
-        holdTab: () => () => undefined,
-        unavailable: BROWSERSKILL_PASSKEY_CONFLICT,
-      },
-      answer,
-    )
+    const tool = createPasskeyTool({ ...managed(), unavailable: BROWSERSKILL_PASSKEY_CONFLICT }, answer)
     const call = async (args: Record<string, unknown>): Promise<string> =>
       (await tool.execute(tool.parameters.parse(args), ctx())).content
         .map((part) => (part.type === 'text' ? part.text : ''))

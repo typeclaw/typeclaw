@@ -7,6 +7,8 @@ import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { CdpConnection } from './cdp-connection'
+import { fillSecretIntoFocusedField } from './fill-secret'
+import { createTurns } from './managed-browser'
 import { answerPasskeyPrompt } from './passkey'
 import { cdpWebSocketUrl, type CdpRelay, startCdpRelay } from './relay'
 
@@ -179,6 +181,49 @@ describe.skipIf(chrome === undefined)('answerPasskeyPrompt in real Chromium behi
     const result = await outcome
     expect(result.status).toBe('registered')
     expect(result.status === 'registered' ? result.credential.rp_id : undefined).toBe('localhost')
+    observer.close()
+  })
+
+  test('completes a registration that a secret fill on the same tab overlaps, the fill taking its turn after', async () => {
+    // given a driver that focused the create-passkey button, the runtime's turns, and a watcher of its own
+    const driver = await driverOnNewTab()
+    await driver.cdp.send(
+      'Runtime.evaluate',
+      { expression: "document.getElementById('create').focus()" },
+      driver.sessionId,
+    )
+    const takeTurn = createTurns()
+    const observer = await CdpConnection.open(cdpWebSocketUrl(relay.port, TOKEN))
+    const { targetInfos } = (await observer.send('Target.getTargets')) as {
+      targetInfos: { targetId: string; url: string }[]
+    }
+    const tab = targetInfos.find((info) => info.url === driver.url)!
+    const { sessionId } = (await observer.send('Target.attachToTarget', { targetId: tab.targetId, flatten: true })) as {
+      sessionId: string
+    }
+
+    // when a fill on that tab, which refuses since no field is editable, is asked for mid-ceremony
+    const outcome = takeTurn(() => answer(driver.url))
+    await observer.send('Runtime.evaluate', { expression: 'window.pressed', awaitPromise: true }, sessionId)
+    let fillStarted = false
+    const fill = takeTurn(() => {
+      fillStarted = true
+      return fillSecretIntoFocusedField({
+        cdpUrl: cdpWebSocketUrl(relay.port, TOKEN),
+        value: 'dummy',
+        url: driver.url,
+        submit: false,
+      })
+    })
+    // A fill attaches to the tab and detaches; mid-ceremony that detach would clear the authenticator.
+    expect(fillStarted).toBe(false)
+    await observer.send('Runtime.evaluate', { expression: 'window.letGo()' }, sessionId)
+
+    // then the registration completes, and the fill ran after it and refused
+    const result = await outcome
+    expect(result.status).toBe('registered')
+    expect((await fill).status).toBe('refused')
+    driver.cdp.close()
     observer.close()
   })
 
