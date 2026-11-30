@@ -13,6 +13,7 @@ import {
 } from '@earendil-works/pi-ai'
 
 import { wrapPluginTool } from '@/agent/plugin-tools'
+import { capToolResult } from '@/bundled-plugins/tool-result-cap/cap-result'
 import { createHookBus } from '@/plugin'
 import { formatLocalDate } from '@/shared'
 
@@ -24,6 +25,7 @@ import { readLatestWatermark } from './watermark'
 
 const roots: string[] = []
 const logger = { info() {}, warn() {}, error() {} }
+const noopPluginLogger = logger
 
 afterEach(async () => {
   for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true })
@@ -449,5 +451,154 @@ describe('memory logger page session', () => {
 
     expect(faux.state.callCount).toBe(2)
     expect(await readLatestWatermark(streamsDir(root), 'parent-1')).not.toBe(issued)
+  })
+})
+
+describe('memory logger repeated system records', () => {
+  // Larger than read's 50 KB line cap, like real parent system snapshots.
+  const systemPrompt = '너는 이 팀의 TypeClaw 에이전트다. '.repeat(3000)
+  type Payload = { parentSessionId: string; parentTranscriptPath: string; agentDir: string }
+
+  function worker() {
+    return createMemoryLoggerSubagent({
+      logger,
+      fastModelLimits: () => [{ contextWindow: 400_000, outputTokens: 1000 }],
+    })
+  }
+
+  async function parent(root: string, name: string, prompt: string, minute: number): Promise<Payload> {
+    const path = join(root, `${name}.jsonl`)
+    const records = [
+      {
+        type: 'message',
+        id: `${name}-system`,
+        timestamp: `2026-01-01T00:0${minute}:00.000Z`,
+        message: { role: 'system', content: '', sections: { preamble: prompt }, timestamp: minute },
+      },
+      {
+        type: 'message',
+        id: `${name}-user`,
+        parentId: `${name}-system`,
+        message: { role: 'user', content: '배포 전에 항상 승인을 받아.' },
+      },
+    ]
+    await writeFile(path, records.map((record) => JSON.stringify(record)).join('\n') + '\n')
+    return { parentSessionId: name, parentTranscriptPath: path, agentDir: root }
+  }
+
+  async function runPage(
+    logger: ReturnType<typeof worker>,
+    root: string,
+    payload: Payload,
+    commit: boolean,
+    during: () => Promise<void> = async () => {},
+  ) {
+    let prompt = ''
+    await logger.handler!({ agentDir: root, payload, userPrompt: '' }, async (override) => {
+      prompt = override!.userPrompt!
+      await during()
+      if (!commit) return
+      await logger.customTools![3]!.execute(
+        { source: payload.parentSessionId, latestEntryId: page(prompt).checkpoint },
+        toolContext(root),
+      )
+    })
+    return { prompt, records: page(prompt).records }
+  }
+
+  // Through the runtime wrapper with a tool-result cap below the default chunk,
+  // so the cut-and-retry path the model follows is exercised.
+  async function readRepeatedRecord(logger: ReturnType<typeof worker>, root: string, id: string) {
+    const hooks = createHookBus()
+    hooks.registerAll('tool-result-cap', root, noopPluginLogger, {
+      'tool.after': (event) => {
+        capToolResult(event.tool, event.result, { imageMaxBytes: 262_144, textMaxBytes: 8_192 })
+      },
+    })
+    const reader = wrapPluginTool(logger.customTools![4]!, {
+      pluginName: 'memory',
+      toolName: 'memory_4',
+      agentDir: root,
+      sessionId: 'logger',
+      logger: noopPluginLogger,
+      hooks,
+    })
+    let text = ''
+    let offset: number | undefined = 0
+    let maxChars: number | undefined
+    while (offset !== undefined) {
+      const result = await reader.execute('read', { id, offset, maxChars }, undefined, undefined, {} as never)
+      // One text part, so provider serialization cannot insert separators.
+      expect(result.content).toHaveLength(1)
+      const body = (result.content[0] as { text: string }).text
+      const capped = /textMaxBytes=(\d+)\]$/.exec(body)
+      if (capped !== null) {
+        maxChars = Number(capped[1]) - 200
+        continue
+      }
+      const newline = body.indexOf('\n')
+      text += body.slice(newline + 1)
+      const next = /next offset=(\d+)/.exec(body.slice(0, newline))
+      offset = next === null ? undefined : Number(next[1])
+    }
+    return text
+  }
+
+  test('a repeated system record becomes a stub whose full text stays readable', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'memory-system-record-'))
+    roots.push(root)
+    const logger = worker()
+    await runPage(logger, root, await parent(root, 'first', systemPrompt, 1), true)
+
+    let fetched = ''
+    const second = await runPage(logger, root, await parent(root, 'second', systemPrompt, 2), true, async () => {
+      fetched = await readRepeatedRecord(logger, root, 'second-system')
+    })
+
+    expect(second.records[0]).toEqual({
+      type: 'repeated-system-record',
+      id: 'second-system',
+      bytes: expect.any(Number),
+    })
+    expect(second.records[1].message.content).toBe('배포 전에 항상 승인을 받아.')
+    expect(JSON.parse(fetched).message.sections.preamble).toBe(systemPrompt)
+    expect(await readLatestWatermark(streamsDir(root), 'second')).toBe('second-user')
+  })
+
+  test('the reader refuses records that are not stubbed on the current page', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'memory-system-record-'))
+    roots.push(root)
+    const logger = worker()
+    await runPage(logger, root, await parent(root, 'first', systemPrompt, 1), true)
+
+    let refusal: unknown
+    await runPage(logger, root, await parent(root, 'second', systemPrompt, 2), true, async () => {
+      refusal = await logger.customTools![4]!.execute({ id: 'second-user' }, toolContext(root)).catch((error) => error)
+    })
+
+    expect(String(refusal)).toContain('not a repeated system record')
+  })
+
+  test('keeps showing a system record in full when the page that showed it was not committed', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'memory-system-record-'))
+    roots.push(root)
+    const logger = worker()
+
+    await runPage(logger, root, await parent(root, 'first', systemPrompt, 1), false)
+    const second = await runPage(logger, root, await parent(root, 'second', systemPrompt, 2), true)
+
+    expect(second.records[0].message.sections.preamble).toBe(systemPrompt)
+    expect(second.prompt).not.toContain('repeated-system-record')
+  })
+
+  test('shows a changed system record in full', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'memory-system-record-'))
+    roots.push(root)
+    const logger = worker()
+
+    await runPage(logger, root, await parent(root, 'first', systemPrompt, 1), true)
+    const changed = await runPage(logger, root, await parent(root, 'second', `${systemPrompt} 새 규칙.`, 2), true)
+
+    expect(changed.records[0].message.sections.preamble).toBe(`${systemPrompt} 새 규칙.`)
   })
 })

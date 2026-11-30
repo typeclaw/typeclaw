@@ -19,6 +19,7 @@ import { streamFilePath, streamsDir } from './paths'
 import { listReferenceSlugs } from './references/load-references'
 import { createStoreReferenceTool, type ReferenceStoredHook } from './references/store-reference-tool'
 import { readEvents } from './stream-io'
+import { createSystemRecordTool } from './system-record-tool'
 import { decodeTranscriptCursor } from './transcript-cursor'
 import {
   buildTranscriptPreload,
@@ -293,6 +294,11 @@ function renderPreload(preload: TranscriptPreload): string {
       : 'More lines remain: the runtime will supply the next page after this page is committed.',
     `After all fragment writes, complete this page with latestEntryId from <memory-page-checkpoint>${preload.checkpoint}</memory-page-checkpoint>.`,
   ]
+  if (preload.repeatedSystemRecordIds.length > 0) {
+    header.push(
+      `${preload.repeatedSystemRecordIds.length} parent system record(s) appear as "repeated-system-record" stubs: each is byte-identical to a system record an earlier committed page already covered. If this page's evidence depends on one, read it with the repeated-system-record reader tool (pass its id, then the returned offset to continue); this is allowed even when the page reaches the end of the transcript.`,
+    )
+  }
   return [...header, '<transcript>', preload.text, '</transcript>'].join('\n')
 }
 
@@ -366,11 +372,16 @@ export function createMemoryLoggerSubagent(
   // single mutable cell safely carries this spawn's origin to the append tool.
   let currentOrigin: SessionOrigin | undefined
   let currentTranscriptPath: string | undefined
+  // Per-process and lost on restart: the first page after a restart shows the
+  // system prompt in full again, which is only a missed saving.
+  const coveredSystemRecords = new Set<string>()
   let page:
     | {
         source: string
         checkpoint: string | null
         entries: Set<string>
+        systemRecords: string[]
+        repeatedSystemRecordIds: Set<string>
         committed: boolean
         closed: boolean
         pending: number
@@ -428,13 +439,20 @@ export function createMemoryLoggerSubagent(
       if (page !== undefined) {
         page.committed = true
         page.closed = true
+        // Only a committed page counts as covering its system records; an
+        // interrupted page is replayed with them shown in full.
+        for (const fingerprint of page.systemRecords) coveredSystemRecords.add(fingerprint)
       }
     },
     // A committed page has nothing left for the model to do; another turn would
     // only resend the whole page. Later pages run in fresh sessions.
     terminate: () => page?.committed === true,
   })
-  const customTools = [findEntryTool, appendTool, storeReferenceTool, pageWatermarkTool]
+  const systemRecordTool = createSystemRecordTool({
+    transcriptPath: () => currentTranscriptPath,
+    repeatedIds: () => page?.repeatedSystemRecordIds ?? new Set(),
+  })
+  const customTools = [findEntryTool, appendTool, storeReferenceTool, pageWatermarkTool, systemRecordTool]
   return {
     systemPrompt: MEMORY_LOGGER_SYSTEM_PROMPT,
     // Logging is "read transcript past the watermark, decide 0-N fragments,
@@ -485,7 +503,11 @@ export function createMemoryLoggerSubagent(
         let maxBytes = preloadBudgetBytes(models, promptBytes)
         let endLine = untilLine
         while (maxBytes !== null) {
-          const preload = await buildTranscriptPreload(path, mark, { maxBytes, untilLine: endLine })
+          const preload = await buildTranscriptPreload(path, mark, {
+            maxBytes,
+            untilLine: endLine,
+            knownSystemRecords: coveredSystemRecords,
+          })
           if (preload === null) return null
           const frameBytes = Buffer.byteLength(renderPreload(preload), 'utf8') - Buffer.byteLength(preload.text, 'utf8')
           const fitted = preloadBudgetBytes(models, promptBytes - PRELOAD_FRAME_BYTES + frameBytes)
@@ -530,6 +552,8 @@ export function createMemoryLoggerSubagent(
               source: ctx.payload.parentSessionId,
               checkpoint: preload.entryIds.length === 0 ? null : preload.checkpoint,
               entries: new Set(preload.entryIds),
+              systemRecords: preload.systemRecords,
+              repeatedSystemRecordIds: new Set(preload.repeatedSystemRecordIds),
               committed: false,
               closed: false,
               pending: 0,
