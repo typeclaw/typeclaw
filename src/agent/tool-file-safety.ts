@@ -57,6 +57,14 @@ import { CANONICAL_AGENT_SECRET_FILES } from '@/sandbox/canonical-secrets'
 import type { HiddenPaths } from '@/sandbox/hidden-paths'
 
 import { normalizeFileReference } from './file-reference'
+import {
+  excludedSearchEntry,
+  extendSearchScope,
+  hasParentSearchRules,
+  SEARCH_REPO_MARKERS,
+  searchIgnoreFiles,
+  type SearchSnapshotScope,
+} from './search-snapshot'
 import { TOOLS_WITHOUT_LOCAL_FILE_OPERANDS } from './tools-without-local-file-operands'
 
 export { TOOLS_WITHOUT_LOCAL_FILE_OPERANDS }
@@ -244,6 +252,8 @@ export async function enforceAndPinToolFiles(
         const snapshot = await snapshotDirectoryTree({
           source: input,
           destination: pinned,
+          search: options.toolProvenance === 'first-party' && (options.tool === 'grep' || options.tool === 'find'),
+          grepGlob: options.tool === 'grep' ? options.args.glob : undefined,
           agentDir: options.agentDir,
           tool: options.tool,
           maxBytes,
@@ -1506,6 +1516,8 @@ async function streamSnapshot(
 async function snapshotDirectoryTree(options: {
   source: VerifiedInput
   destination: string
+  search: boolean
+  grepGlob: unknown
   agentDir: string
   tool: string
   maxBytes: number
@@ -1538,13 +1550,18 @@ async function snapshotDirectoryTree(options: {
     })
     const openedRoot = await realpath(`/proc/self/fd/${root.fd}`)
     const realAgentDir = await realpath(options.agentDir)
+    const isAgentRoot = openedRoot === realAgentDir
+    const scopeSearch = options.search && !hasParentSearchRules(options.destination, options.tool)
     await snapshotOpenedDirectory(
       root,
       options.destination,
       options,
       state,
       identityVerifier,
-      openedRoot === realAgentDir,
+      isAgentRoot,
+      // The agent-root view omits .git, so the search sees no repository
+      // there; prune with exactly that view rather than the live checkout's.
+      scopeSearch ? { git: false, files: new Set(), directories: new Set() } : undefined,
     )
     await chmod(options.destination, 0o500)
     return { copied: state.copied, omittedLinks: state.omittedLinks }
@@ -1565,13 +1582,45 @@ async function snapshotOpenedDirectory(
   },
   identityVerifier: PrivateSurfaceIdentityVerifier,
   isAgentRoot: boolean,
+  inheritedScope: SearchSnapshotScope | undefined,
 ): Promise<void> {
   const sourceRoot = `/proc/self/fd/${directory.fd}`
   const sourcePath = await realpath(sourceRoot)
   const entries = await readdir(sourceRoot, { withFileTypes: true })
+  const controls = searchIgnoreFiles(options.tool)
+  const isControl = (entry: (typeof entries)[number]) =>
+    SEARCH_REPO_MARKERS.includes(entry.name) || (entry.isFile() && controls.includes(entry.name))
+  let scope = inheritedScope
+  if (scope !== undefined) {
+    // First pin the rule files using the SAME path/inode checks and lease as
+    // every other input. Never ask rg/fd to enumerate the untrusted live tree.
+    entries.sort((a, b) => Number(isControl(b)) - Number(isControl(a)))
+  }
+  const rules = new Map<string, string>()
+  let rulesReady = false
   for (const entry of entries) {
     if (options.signal?.aborted === true) throw abortError(options.signal)
     if (isAgentRoot && AGENT_ROOT_SNAPSHOT_EXCLUDED_DIRS.has(entry.name)) continue
+    const ruleFile = controls.includes(entry.name) && entry.isFile()
+    if (scope !== undefined && !isControl(entry)) {
+      if (!rulesReady) {
+        // A directory or a regular .git marker (linked worktree) starts a
+        // repository. Consult the finished snapshot, not a racy live marker.
+        const gitBoundary = lstatSync(path.join(destination, '.git'), { throwIfNoEntry: false }) !== undefined
+        if (!gitBoundary && !scope.git && options.tool !== 'find') rules.delete('.gitignore')
+        // Let the installed rg/fd interpret a pinned Jujutsu boundary. In
+        // particular, outer Git exclusions must not prune its inner files.
+        scope = lstatSync(path.join(destination, '.jj'), { throwIfNoEntry: false })
+          ? undefined
+          : extendSearchScope(scope, destination, gitBoundary, [...rules.values()])
+        rulesReady = true
+      }
+      if (
+        scope !== undefined &&
+        excludedSearchEntry(scope, destination, entry.name, entry.isDirectory(), options.grepGlob)
+      )
+        continue
+    }
     state.entries += 1
     const maxEntries = state.mode === 'contents' ? TREE_SNAPSHOT_MAX_ENTRIES : TREE_NAMES_SNAPSHOT_MAX_ENTRIES
     if (state.entries > maxEntries) {
@@ -1599,7 +1648,15 @@ async function snapshotOpenedDirectory(
         await mkdir(target, { mode: 0o700 })
         // ls lists one level and only asks whether each entry is a directory.
         if (state.mode !== 'listing') {
-          await snapshotOpenedDirectory(child, target, options, state, identityVerifier, false)
+          await snapshotOpenedDirectory(
+            child,
+            target,
+            options,
+            state,
+            identityVerifier,
+            false,
+            SEARCH_REPO_MARKERS.includes(entry.name) ? undefined : scope,
+          )
         }
         await chmod(target, 0o500)
       } finally {
@@ -1633,6 +1690,12 @@ async function snapshotOpenedDirectory(
         options.signal,
       )
       await chmod(target, 0o400)
+      if (scope !== undefined && ruleFile) {
+        // An oversized ruleset remains available to the backend; do not
+        // allocate a second unbounded in-memory representation to optimize it.
+        if ((await stat(target)).size > 32 * 1024) scope = undefined
+        else rules.set(entry.name, await readFile(target, 'utf8'))
+      }
     } finally {
       await source.close()
     }
