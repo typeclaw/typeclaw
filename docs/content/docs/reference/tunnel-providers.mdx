@@ -28,6 +28,12 @@ type Tunnel = {
 
 The schema rejects unknown provider names so `typeclaw start` fails fast before tearing down a working container.
 
+## `cloudflare-quick` failures
+
+A crashed `cloudflared` restarts with short backoff and turns `permanently-failed` after 10 consecutive exits without a URL. Each restart and the final failure are logged to `typeclaw logs` with cloudflared's last output line; `typeclaw tunnel logs <name>` has the full output.
+
+`trycloudflare.com` rate-limits quick tunnel creation per host and answers with HTTP 429 (Cloudflare error 1015). Many agents on one machine, frequent restarts, or fast retries can trip it. A rate-limited attempt does not count toward the failure cap: the tunnel stays `unhealthy` with a detail naming the rate limit and retries after base delays of 1, 2, 5, then every 10 minutes, each plus up to 50% random jitter so agents restarted together do not retry in lockstep, until Cloudflare lifts the block. For a tunnel that must not wait on that, use `cloudflare-named`.
+
 ## `cloudflare-named` setup
 
 A `cloudflare-named` tunnel is a "remotely-managed" tunnel ([Cloudflare docs](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/configure-tunnels/remote-management/)). The user creates and configures it in the Cloudflare Zero Trust dashboard; typeclaw only runs `cloudflared` with the dashboard-issued token.

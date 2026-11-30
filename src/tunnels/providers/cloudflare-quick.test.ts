@@ -1,5 +1,5 @@
 import { describe, expect, it, test } from 'bun:test'
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -186,6 +186,56 @@ sleep 30
   })
 
   // Spawns cloudflared; absent on the Windows runner. #899
+  test.skipIf(onWindows)('restarts after an exit even while a leftover process holds stderr open', async () => {
+    const scratchDir = createScratchDir()
+    const countFile = join(scratchDir, 'count.txt')
+    const releaseFile = join(scratchDir, 'release')
+    const releasedFile = join(scratchDir, 'released')
+    const binary = installFakeCloudflared(
+      scratchDir,
+      `
+count=0
+if [ -f "${countFile}" ]; then count=$(cat "${countFile}"); fi
+count=$((count + 1))
+printf '%s' "$count" > "${countFile}"
+if [ "$count" -eq 1 ]; then
+  (i=0; while [ ! -f '${releaseFile}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i + 1)); done; touch '${releasedFile}') &
+  echo first crash >&2
+  exit 2
+fi
+echo "https://after-held-stderr.trycloudflare.com" >&2
+trap 'exit 0' TERM
+sleep 30
+`,
+    )
+    const urls: string[] = []
+    const provider = createCloudflareQuickProvider({
+      config,
+      upstreamPort: 8975,
+      binary,
+      onUrlChange: (url) => urls.push(url),
+      probeUpstream: async () => true,
+      restartBackoffMs: [1],
+      stderrDrainMs: 10,
+      logger: { warn: () => {}, error: () => {} },
+      stopGraceMs: 10,
+    })
+
+    try {
+      await provider.start()
+      await waitFor(() => urls.length === 1, { description: 'URL from the relaunch' })
+
+      expect(urls).toEqual(['https://after-held-stderr.trycloudflare.com'])
+      expect(await readFile(countFile, 'utf8')).toBe('2')
+    } finally {
+      writeFileSync(releaseFile, '')
+      await waitFor(() => existsSync(releasedFile), { description: 'stderr holder released' })
+      await provider.stop()
+      rmSync(scratchDir, { recursive: true, force: true })
+    }
+  })
+
+  // Spawns cloudflared; absent on the Windows runner. #899
   test.skipIf(onWindows)('stops retrying after the failure cap is reached before any URL is emitted', async () => {
     const scratchDir = createScratchDir()
     const countFile = join(scratchDir, 'count.txt')
@@ -200,6 +250,8 @@ echo crash "$count" >&2
 exit 3
 `,
     )
+    const warnings: string[] = []
+    const errors: string[] = []
     const provider = createCloudflareQuickProvider({
       config,
       upstreamPort: 8975,
@@ -207,6 +259,7 @@ exit 3
       onUrlChange: () => {},
       restartBackoffMs: [1],
       maxConsecutiveFailuresWithoutUrl: 2,
+      logger: { warn: (m) => warnings.push(m), error: (m) => errors.push(m) },
     })
 
     try {
@@ -214,7 +267,160 @@ exit 3
       await waitFor(() => provider.snapshot().status === 'permanently-failed', { description: 'permanent failure' })
 
       expect(await readFile(countFile, 'utf8')).toBe('2')
+      expect(warnings).toEqual([
+        '[tunnels] github-webhook: cloudflared exited 3; restarting in 1ms; last output: crash 1',
+      ])
+      expect(errors).toEqual([
+        '[tunnels] github-webhook: cloudflared exited 3; retry cap reached before URL emission; last output: crash 2',
+      ])
       await provider.stop()
+    } finally {
+      await provider.stop()
+      rmSync(scratchDir, { recursive: true, force: true })
+    }
+  })
+
+  const rateLimitedOutput = `
+echo "2026-01-01T00:00:00Z INF Requesting new quick Tunnel on trycloudflare.com..." >&2
+echo "2026-01-01T00:00:00Z ERR Error unmarshaling QuickTunnel response: error code: 1015" >&2
+echo ' error="invalid character e looking for beginning of value" status_code="429 Too Many Requests"' >&2
+echo "failed to unmarshal quick Tunnel: invalid character e looking for beginning of value" >&2
+exit 1`
+  const newerRateLimitedOutput = `
+echo "2026-01-01T00:00:00Z INF Requesting new quick Tunnel on trycloudflare.com..." >&2
+echo "failed to request quick Tunnel: quick tunnel provisioning failed with status 429" >&2
+exit 1`
+
+  // Spawns cloudflared; absent on the Windows runner. #899
+  test.skipIf(onWindows)('keeps retrying past the failure cap while Cloudflare rate-limits creation', async () => {
+    const scratchDir = createScratchDir()
+    const countFile = join(scratchDir, 'count.txt')
+    const binary = installFakeCloudflared(
+      scratchDir,
+      `
+count=0
+if [ -f "${countFile}" ]; then count=$(cat "${countFile}"); fi
+count=$((count + 1))
+printf '%s' "$count" > "${countFile}"
+if [ "$count" -le 2 ]; then${rateLimitedOutput}
+fi
+echo "https://after-rate-limit.trycloudflare.com" >&2
+trap 'exit 0' TERM
+sleep 30
+`,
+    )
+    const warnings: string[] = []
+    const provider = createCloudflareQuickProvider({
+      config,
+      upstreamPort: 8975,
+      binary,
+      onUrlChange: () => {},
+      probeUpstream: async () => true,
+      restartBackoffMs: [1],
+      rateLimitBackoffMs: [1],
+      jitter: () => 0,
+      maxConsecutiveFailuresWithoutUrl: 1,
+      logger: { warn: (m) => warnings.push(m), error: () => {} },
+      stopGraceMs: 10,
+    })
+
+    try {
+      await provider.start()
+      await waitFor(() => provider.snapshot().status === 'healthy', { description: 'healthy after the rate limit' })
+
+      expect(await readFile(countFile, 'utf8')).toBe('3')
+      expect(warnings).toEqual([
+        '[tunnels] github-webhook: Cloudflare is rate-limiting quick tunnel creation from this host (HTTP 429); retrying in 1s',
+        '[tunnels] github-webhook: Cloudflare is rate-limiting quick tunnel creation from this host (HTTP 429); retrying in 1s',
+      ])
+    } finally {
+      await provider.stop()
+      rmSync(scratchDir, { recursive: true, force: true })
+    }
+  })
+
+  // Spawns cloudflared; absent on the Windows runner. #899
+  test.skipIf(onWindows).each([
+    ['older', rateLimitedOutput],
+    ['newer', newerRateLimitedOutput],
+  ])('reports a rate limit from %s cloudflared as the cause while it waits to retry', async (_, output) => {
+    const scratchDir = createScratchDir()
+    const binary = installFakeCloudflared(scratchDir, output)
+    const provider = createCloudflareQuickProvider({
+      config,
+      upstreamPort: 8975,
+      binary,
+      onUrlChange: () => {},
+      rateLimitBackoffMs: [120_000],
+      jitter: () => 0.5,
+      logger: { warn: () => {}, error: () => {} },
+      stopGraceMs: 10,
+    })
+
+    try {
+      await provider.start()
+      await waitFor(() => provider.snapshot().detail.includes('HTTP 429'), { description: 'rate-limited backoff' })
+
+      expect(provider.snapshot()).toMatchObject({
+        status: 'unhealthy',
+        detail: 'Cloudflare is rate-limiting quick tunnel creation from this host (HTTP 429); retrying in 150s',
+      })
+    } finally {
+      await provider.stop()
+      rmSync(scratchDir, { recursive: true, force: true })
+    }
+  })
+
+  // Spawns cloudflared; absent on the Windows runner. #899
+  test.skipIf(onWindows)("a stopped launch's late 429 does not classify its replacement's failure", async () => {
+    const scratchDir = createScratchDir()
+    const countFile = join(scratchDir, 'count.txt')
+    const secondStarted = join(scratchDir, 'second-started')
+    const lateWritten = join(scratchDir, 'late-written')
+    // The first launch answers SIGTERM by exiting at once while a helper keeps
+    // its stderr open and prints a 429 only after the second launch started.
+    // The second launch fails with an ordinary error once that line is out.
+    const binary = installFakeCloudflared(
+      scratchDir,
+      `
+count=0
+if [ -f "${countFile}" ]; then count=$(cat "${countFile}"); fi
+count=$((count + 1))
+printf '%s' "$count" > "${countFile}"
+if [ "$count" -eq 1 ]; then
+  trap '(i=0; while [ ! -f "${secondStarted}" ] && [ $i -lt 3000 ]; do sleep 0.01; i=$((i + 1)); done; echo " status_code=\\"429 Too Many Requests\\"" >&2; touch "${lateWritten}") & exit 0' TERM
+  echo first running >&2
+  while :; do sleep 0.05; done
+fi
+touch "${secondStarted}"
+while [ ! -f "${lateWritten}" ]; do sleep 0.01; done
+echo plain crash >&2
+exit 1
+`,
+    )
+    const provider = createCloudflareQuickProvider({
+      config,
+      upstreamPort: 8975,
+      binary,
+      onUrlChange: () => {},
+      restartBackoffMs: [1],
+      rateLimitBackoffMs: [120_000],
+      maxConsecutiveFailuresWithoutUrl: 1,
+      logger: { warn: () => {}, error: () => {} },
+      stopGraceMs: 1_000,
+    })
+
+    try {
+      await provider.start()
+      await waitFor(() => provider.tail().includes('first running'), { description: 'first launch running' })
+      await provider.stop()
+      await provider.start()
+      await waitFor(() => provider.snapshot().status === 'permanently-failed', {
+        description: 'ordinary failure of the second launch',
+      })
+
+      expect(provider.tail()).toContain(' status_code="429 Too Many Requests"')
+      expect(provider.snapshot().detail).toBe('cloudflared exited 1; retry cap reached before URL emission')
     } finally {
       await provider.stop()
       rmSync(scratchDir, { recursive: true, force: true })

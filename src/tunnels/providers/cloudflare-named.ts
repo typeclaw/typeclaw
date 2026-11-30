@@ -1,7 +1,7 @@
 import type { Unsubscribe } from '@/stream'
 
 import { createLogRing, type LogLineSubscriber, type LogRing } from '../log-ring'
-import type { TunnelConfig, TunnelProviderHandle, TunnelState } from '../types'
+import type { TunnelConfig, TunnelProviderHandle, TunnelProviderLogger, TunnelState } from '../types'
 import { isBinaryNotFound, MISSING_BINARY_DETAIL } from './cloudflared-binary'
 
 const DEFAULT_BINARY = 'cloudflared'
@@ -21,6 +21,12 @@ export type CloudflareNamedProviderOptions = {
   restartBackoffMs?: number[]
   maxConsecutiveCrashes?: number
   stopGraceMs?: number
+  logger?: TunnelProviderLogger
+}
+
+const consoleLogger: TunnelProviderLogger = {
+  warn: (m) => console.warn(m),
+  error: (m) => console.error(m),
 }
 
 export type CloudflareNamedProviderHandle = TunnelProviderHandle & {
@@ -46,6 +52,7 @@ export function createCloudflareNamedProvider(options: CloudflareNamedProviderOp
   const restartBackoffMs = options.restartBackoffMs ?? DEFAULT_RESTART_BACKOFF_MS
   const maxConsecutiveCrashes = options.maxConsecutiveCrashes ?? DEFAULT_MAX_CONSECUTIVE_CRASHES
   const stopGraceMs = options.stopGraceMs ?? DEFAULT_STOP_GRACE_MS
+  const logger = options.logger ?? consoleLogger
   const logs = createLogRing()
   const state: TunnelState = {
     name: config.name,
@@ -75,6 +82,7 @@ export function createCloudflareNamedProvider(options: CloudflareNamedProviderOp
       // missing token.
       state.status = 'permanently-failed'
       state.detail = `env var ${tokenEnv} is unset or empty; set it in .env and restart`
+      logger.error(`[tunnels] ${config.name}: ${state.detail}`)
       return
     }
 
@@ -90,6 +98,7 @@ export function createCloudflareNamedProvider(options: CloudflareNamedProviderOp
       if (isBinaryNotFound(err)) {
         state.status = 'permanently-failed'
         state.detail = MISSING_BINARY_DETAIL
+        logger.error(`[tunnels] ${config.name}: ${MISSING_BINARY_DETAIL}`)
         return
       }
       throw err
@@ -129,12 +138,14 @@ export function createCloudflareNamedProvider(options: CloudflareNamedProviderOp
     if (consecutiveCrashes >= maxConsecutiveCrashes) {
       state.status = 'permanently-failed'
       state.detail = `cloudflared exited ${code}; retry cap reached after ${consecutiveCrashes} consecutive crashes`
+      logger.error(`[tunnels] ${config.name}: ${state.detail}`)
       return
     }
 
     state.status = 'unhealthy'
     state.detail = `cloudflared exited ${code}; restarting`
     const delay = restartBackoffMs[Math.min(consecutiveCrashes - 1, restartBackoffMs.length - 1)] ?? 30_000
+    logger.warn(`[tunnels] ${config.name}: cloudflared exited ${code}; restarting in ${delay}ms`)
     retryTimer = setTimeout(() => {
       retryTimer = null
       void launch()

@@ -52,6 +52,7 @@ export function createTunnelManager(options: TunnelManagerOptions): TunnelManage
       options.cloudflareQuickBinary,
       options.cloudflareNamedBinary,
       resolveEnv,
+      logger,
     )
     handles.set(config.name, handle)
   }
@@ -103,6 +104,7 @@ function buildProvider(
   cloudflareQuickBinary: string | undefined,
   cloudflareNamedBinary: string | undefined,
   resolveEnv: (name: string) => string | undefined,
+  logger: TunnelManagerLogger,
 ): TunnelProviderHandle {
   switch (config.provider) {
     case 'external':
@@ -113,6 +115,7 @@ function buildProvider(
         upstreamPort: resolveUpstreamPort(config, resolveChannelUpstreamPort),
         onUrlChange,
         binary: cloudflareQuickBinary,
+        logger,
       })
     case 'cloudflare-named':
       return createCloudflareNamedProvider({
@@ -120,6 +123,7 @@ function buildProvider(
         onUrlChange,
         resolveToken: () => (config.tokenEnv !== undefined ? resolveEnv(config.tokenEnv) : undefined),
         binary: cloudflareNamedBinary,
+        logger,
       })
   }
 }
