@@ -216,6 +216,11 @@ describe.skipIf(process.platform === 'win32')('codemode wrapped tool routing', (
     expect(result.isError).toBe(false)
     expect(checked).toBe(1)
     expect(calls).toBe(allowed ? 1 : 0)
-    expect(result.text.trim()).toBe('1')
+    expect(result.text.endsWith('1\n')).toBe(true)
+    expect(
+      result.text.startsWith(
+        '[codemode: 1 tool call(s) returned isError; first: plugin_echo: blocked: fixture denial]\n',
+      ),
+    ).toBe(!allowed)
   })
 })

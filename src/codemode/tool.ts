@@ -83,7 +83,12 @@ export function registerCodemodeTool(options: {
         if (result.isError) throw new CodemodeError('closed', result.text)
         return {
           content: [{ type: 'text', text: result.text || '(no output)' }],
-          details: { truncated: result.truncated, restarted: result.restarted },
+          details: {
+            truncated: result.truncated,
+            restarted: result.restarted,
+            toolCalls: result.toolCalls,
+            failedToolCalls: result.failedToolCalls,
+          },
         }
       },
     }),
