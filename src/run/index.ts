@@ -502,6 +502,16 @@ async function startAgentRuntime(
       if (tunnel.for.kind === 'channel' && tunnel.for.name === 'github') return MANAGED_WEBHOOK_ROUTE
       return promptTunnelRoutePath(getConfig(), tunnel)
     },
+    // Tunnels the runtime adds for its own in-process consumers (the TypeVault
+    // secret page) start when that consumer first needs them. Operator-configured
+    // tunnels serve outside traffic, so they start at boot.
+    resolveStartOnDemand: (tunnel) => !getConfig().tunnels.some((entry) => entry.name === tunnel.name),
+  })
+  // Registered before publishing: once published, a turn can start an
+  // on-demand tunnel, and a later boot failure must still stop it.
+  registerBootCleanup(async () => {
+    setActiveTunnelManager(undefined)
+    await tunnelManager.stop()
   })
   setActiveTunnelManager(tunnelManager)
 
@@ -1233,7 +1243,6 @@ async function startAgentRuntime(
   // or channel adapter availability. External providers resolve URLs
   // synchronously; future managed providers will resolve asynchronously
   // and broadcast URL events when ready.
-  registerBootCleanup(() => tunnelManager.stop())
   await tunnelManager.start()
 
   let stopped = false
@@ -1260,6 +1269,7 @@ async function startAgentRuntime(
       setReviewOutputObserver(null)
       await lastWords?.close()
       await stopCodingAgents()
+      setActiveTunnelManager(undefined)
       await tunnelManager.stop()
       await recoveryDispatcher?.stop()
       await channelManager.stop()

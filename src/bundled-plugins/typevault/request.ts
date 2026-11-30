@@ -2,8 +2,8 @@ import { z } from 'zod'
 
 import { getConfig } from '@/config'
 import { defineTool } from '@/plugin'
-import { activeTunnelState } from '@/tunnels/active'
-import { promptTunnelStatus, type PromptTunnelStatus } from '@/typevault/prompt-tunnel'
+import { activeTunnelState, useActiveTunnel } from '@/tunnels/active'
+import { promptTunnelStatus, typevaultPromptTunnel, type PromptTunnelStatus } from '@/typevault/prompt-tunnel'
 import { agentSocketPath, isRoleTier, runtimeConfigRoot } from '@/typevault/vault'
 
 import { vaultRuntime } from './runtime'
@@ -15,8 +15,13 @@ const ErrorSchema = z.object({ error: z.object({ message: z.string() }) })
 
 export type RequestStatus = 'opened' | 'tunnel-missing' | 'tunnel-starting' | 'tunnel-down' | 'failed'
 
-export function promptTunnelUrl(): PromptTunnelStatus {
-  return promptTunnelStatus(getConfig(), activeTunnelState)
+// The secret-page tunnel starts on its first request, so start it and wait
+// for its URL before reading its status. Aborting ends the wait, not the tunnel.
+export async function promptTunnelUrl(signal?: AbortSignal): Promise<PromptTunnelStatus> {
+  const config = getConfig()
+  const tunnel = typevaultPromptTunnel(config)
+  if (tunnel !== undefined) await useActiveTunnel(tunnel.name, signal)
+  return promptTunnelStatus(config, activeTunnelState)
 }
 
 export function createVaultRequestTool(tunnelUrl: typeof promptTunnelUrl = promptTunnelUrl) {
@@ -38,7 +43,8 @@ export function createVaultRequestTool(tunnelUrl: typeof promptTunnelUrl = promp
     execute: async (args, ctx) => {
       const runtime = vaultRuntime()
       if (runtime === undefined) return result('failed', 'TypeVault is not enabled for this agent.')
-      const tunnel = tunnelUrl()
+      const tunnel = await tunnelUrl(ctx.signal)
+      if (ctx.signal?.aborted) return result('failed', 'The request was cancelled before the secret page opened.')
       if (tunnel.status === 'tunnel-missing') {
         return result(
           'tunnel-missing',
@@ -61,6 +67,7 @@ export function createVaultRequestTool(tunnelUrl: typeof promptTunnelUrl = promp
       const response = await fetch('http://typevault/v1/request', {
         unix: agentSocketPath(runtime.agentDir, runtimeConfigRoot(runtime.agentDir)),
         method: 'POST',
+        signal: ctx.signal,
         headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
         body: JSON.stringify({ name: args.name, preset: args.preset, reason: args.reason }),
       })
