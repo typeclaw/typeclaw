@@ -15,6 +15,7 @@ import qaPlugin from '@/bundled-plugins/qa'
 import researcherPlugin from '@/bundled-plugins/researcher'
 import reviewerPlugin from '@/bundled-plugins/reviewer'
 import scoutPlugin from '@/bundled-plugins/scout'
+import secretRedactionPlugin from '@/bundled-plugins/secret-redaction'
 import securityPlugin from '@/bundled-plugins/security'
 import toolResultCapPlugin from '@/bundled-plugins/tool-result-cap'
 import typevaultPlugin from '@/bundled-plugins/typevault'
@@ -58,6 +59,11 @@ import type { ResolvedPlugin } from '@/plugin'
 // secret cut at the cap boundary would no longer match and part of it could
 // survive into the transcript.
 //
+// `secret-redaction` follows `typevault` for the same reason: it scans the full
+// output before `tool-result-cap` truncates it. Its `tool.before` restores
+// placeholders in write/edit arguments only after `security` has inspected the
+// call as the model wrote it.
+//
 // `memory` is registered before `backup` so memory's dreaming commits always
 // land in the same git index window before backup's commit-and-push cycle.
 // They commit disjoint paths today (memory/ vs sessions/ + agent changes),
@@ -66,6 +72,7 @@ import type { ResolvedPlugin } from '@/plugin'
 export const BUNDLED_PLUGINS: ResolvedPlugin[] = [
   { name: 'security', version: undefined, source: '<bundled>', defined: securityPlugin },
   { name: 'typevault', version: undefined, source: '<bundled>', defined: typevaultPlugin },
+  { name: 'secret-redaction', version: undefined, source: '<bundled>', defined: secretRedactionPlugin },
   { name: 'tool-result-cap', version: undefined, source: '<bundled>', defined: toolResultCapPlugin },
   { name: 'guard', version: undefined, source: '<bundled>', defined: guardPlugin },
   { name: 'bun-hygiene', version: undefined, source: '<bundled>', defined: bunHygienePlugin },

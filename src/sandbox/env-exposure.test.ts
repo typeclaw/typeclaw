@@ -36,6 +36,7 @@ describe('resolveExposableEnvNames', () => {
         TYPECLAW_HOSTD_BROKER_TOKEN: 'c',
         TYPECLAW_MODEL_HTTP_ALLOW_INTERNAL_HOSTS: 'service.corp',
         TYPECLAW_MODEL_HTTP_ALLOW_INTERNAL_CIDRS: '10.20.0.0/16',
+        TYPECLAW_REDACT_SECRETS: 'off',
         MY_VAR: 'ok',
       }),
     )

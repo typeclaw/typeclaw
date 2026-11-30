@@ -5,9 +5,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { createClient, parseEntryName } from 'typevault'
+import { createRedactor } from 'typevault/redact'
 
 import { reconcileTypevault } from './lifecycle'
-import { vaultSecretValues } from './redaction'
+import { vaultSecretValues, vaultValueForms } from './redaction'
 import { ensureRoleTiers, typevaultDir, typevaultEnv } from './vault'
 
 const dirs: string[] = []
@@ -44,4 +45,13 @@ test('a secret stays redacted after its entry is overwritten or deleted, and run
   expect(initial).toEqual(['first-password-value'])
   expect([...afterOverwrite].sort()).toEqual(['first-password-value', 'second-password-value'])
   expect([...afterDelete].sort()).toEqual(['first-password-value', 'second-password-value'])
+})
+
+test("every form vaultValueForms returns is one TypeVault's own redactor matches", () => {
+  for (const value of ['plain-secret-value', 'p@ss/word "quoted"+?', '비밀번호-값-1234']) {
+    const redactor = createRedactor([value])
+    for (const form of vaultValueForms(value)) expect(redactor.redact(form)).toBe('[redacted]')
+  }
+  expect(vaultValueForms('')).toEqual([])
+  expect(vaultValueForms('abc')).toEqual([])
 })

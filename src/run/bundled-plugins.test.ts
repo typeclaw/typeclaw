@@ -18,6 +18,7 @@ describe('BUNDLED_PLUGINS', () => {
     expect(BUNDLED_PLUGINS.map((p) => p.name)).toEqual([
       'security',
       'typevault',
+      'secret-redaction',
       'tool-result-cap',
       'guard',
       'bun-hygiene',

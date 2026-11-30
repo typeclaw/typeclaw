@@ -6,9 +6,18 @@ import { TYPECLAW_INTERNAL_BASH_ENV, TYPECLAW_INTERNAL_BASH_REVEAL } from '@/age
 import { getConfig } from '@/config'
 import type { PermissionService } from '@/permissions'
 import { BUILTIN_ROLE_NAMES, CORE_PERMISSIONS } from '@/permissions/builtins'
-import { definePlugin, type Hooks } from '@/plugin'
+import { definePlugin, type Hooks, type ToolAfterEvent } from '@/plugin'
+import {
+  bashWindow,
+  exposedAtCut,
+  replaceWindowPrefix,
+  type Span,
+  windowStarts,
+  withholdClippedGrepLines,
+  withholdResultText,
+} from '@/secrets/window-cut'
 import { isTypevaultLive } from '@/typevault/envelope-store'
-import { vaultSecretValues } from '@/typevault/redaction'
+import { vaultSecretValues, vaultValueForms } from '@/typevault/redaction'
 import { ensureProjectIdentity, ensureRoleTiers, isRoleTier, projectMemberName, vaultAdmin } from '@/typevault/vault'
 
 import { bashVaultAccess, createSessionGrants, GRANT_TTL } from './grants'
@@ -144,9 +153,42 @@ export function vaultRedactHook(
       return
     }
     if (values.length === 0) return
+    clipVaultValuesAtWindowCut(event, values)
+    withholdClippedGrepLines(event)
     const redactor = createRedactor(values)
     for (const part of event.result.content) {
       if (part.type === 'text') part.text = redactor.redact(part.text)
     }
   }
+}
+
+const VAULT_REDACTED = '[redacted]'
+export const VAULT_WINDOW_WITHHELD =
+  '[typevault: output withheld because the cut of its display window could not be checked for vault values. Read the full output file in smaller pieces, or rerun with less output.]'
+
+// Pi shows only the tail of long bash output, so a vault value can straddle the
+// cut and its visible part no longer matches. The wrapper's complete output
+// shows what crossed; that visible part is redacted like a whole value, and is
+// never restorable. A window whose cut cannot be checked (no complete output,
+// or one it is not the tail of) is withheld, on its own and not only when the
+// secret-redaction plugin is enabled.
+function clipVaultValuesAtWindowCut(event: ToolAfterEvent, values: readonly string[]): void {
+  const window = bashWindow(event.result.details)?.content
+  if (event.tool !== 'bash' || window === undefined) return
+  const complete = event.completeOutput
+  const cuts = complete === undefined ? [] : windowStarts(complete, window)
+  if (complete === undefined || cuts.length === 0) {
+    withholdResultText(event, VAULT_WINDOW_WITHHELD)
+    return
+  }
+  const spans: Span[] = []
+  for (const form of values.flatMap(vaultValueForms)) {
+    for (let index = complete.indexOf(form); index !== -1; index = complete.indexOf(form, index + form.length)) {
+      spans.push({ start: index, end: index + form.length })
+    }
+  }
+  const exposed = exposedAtCut(spans, cuts)
+  if (exposed === 0) return
+  if (replaceWindowPrefix(event.result.content, window, exposed, VAULT_REDACTED)) return
+  withholdResultText(event, VAULT_WINDOW_WITHHELD)
 }
