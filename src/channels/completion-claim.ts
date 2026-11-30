@@ -41,6 +41,13 @@ export function isQualifyingWorkResult(input: ToolResultEvidenceInput): boolean 
   }
   if (input.toolName === 'spawn_subagent') return details?.mode === 'sync'
   if (input.toolName === 'subagent_output') return details?.status === 'completed'
+  // A codemode cell succeeds even when every tool call inside it failed, so
+  // it counts only through inner calls that pass this same check.
+  if (input.toolName === 'codemode') {
+    return (
+      details?.toolCalls === 0 || (typeof details?.succeededToolCalls === 'number' && details.succeededToolCalls > 0)
+    )
+  }
   return true
 }
 

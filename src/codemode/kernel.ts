@@ -9,6 +9,7 @@ export type CodemodeResult = {
   readonly restarted: boolean
   readonly toolCalls: number
   readonly failedToolCalls: number
+  readonly succeededToolCalls: number
 }
 
 // Owns one serial, foreground-only process. Preparing again before each cell
@@ -113,6 +114,7 @@ export class CodemodeKernel {
         restarted,
         toolCalls: cell.toolCalls,
         failedToolCalls: cell.failedToolCalls,
+        succeededToolCalls: cell.succeededToolCalls,
       }
     } catch (error) {
       controller.abort(error)
@@ -133,6 +135,7 @@ export class CodemodeKernel {
         restarted,
         toolCalls: cell.toolCalls,
         failedToolCalls: cell.failedToolCalls,
+        succeededToolCalls: cell.succeededToolCalls,
       }
     } finally {
       clearTimeout(timeout)

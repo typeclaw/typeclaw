@@ -121,6 +121,15 @@ describe('isQualifyingWorkResult', () => {
     ).toBe(true)
   })
 
+  test('a codemode cell counts only when an inner call succeeded or it made none', () => {
+    const codemode = (toolCalls: number, succeededToolCalls: number) =>
+      isQualifyingWorkResult({ toolName: 'codemode', isError: false, details: { toolCalls, succeededToolCalls } })
+    expect(codemode(1, 0)).toBe(false)
+    expect(codemode(3, 0)).toBe(false)
+    expect(codemode(2, 1)).toBe(true)
+    expect(codemode(0, 0)).toBe(true)
+  })
+
   test.each(['web_fetch', 'web_search'])('does not count a normally returned %s failure', (toolName) => {
     expect(isQualifyingWorkResult({ toolName, isError: false, details: { error: true } })).toBe(false)
   })

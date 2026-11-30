@@ -88,6 +88,7 @@ export function registerCodemodeTool(options: {
             restarted: result.restarted,
             toolCalls: result.toolCalls,
             failedToolCalls: result.failedToolCalls,
+            succeededToolCalls: result.succeededToolCalls,
           },
         }
       },
