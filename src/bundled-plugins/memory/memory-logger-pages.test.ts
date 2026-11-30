@@ -3,6 +3,17 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+import { Agent } from '@earendil-works/pi-agent-core'
+import {
+  createModels,
+  fauxAssistantMessage,
+  fauxProvider,
+  fauxToolCall,
+  type TranscriptContext,
+} from '@earendil-works/pi-ai'
+
+import { wrapPluginTool } from '@/agent/plugin-tools'
+import { createHookBus } from '@/plugin'
 import { formatLocalDate } from '@/shared'
 
 import { createMemoryLoggerSubagent } from './memory-logger'
@@ -358,5 +369,85 @@ describe('memory logger page completion', () => {
     expect(await readLatestWatermark(streamsDir(f.root), 'parent-1')).not.toBe(issued)
     const events = await readEvents(streamFilePath(f.root, formatLocalDate()))
     expect(events.filter((event) => event.type === 'fragment')).toHaveLength(0)
+  })
+})
+
+describe('memory logger page session', () => {
+  function promptText(context: TranscriptContext): string {
+    return context.messages
+      .flatMap((message) => {
+        if (message.role !== 'user') return []
+        if (typeof message.content === 'string') return [message.content]
+        return message.content.flatMap((part) => (part.type === 'text' ? [part.text] : []))
+      })
+      .join('\n')
+  }
+
+  async function runPage(checkpointFor: (issued: string) => string) {
+    const root = await mkdtemp(join(tmpdir(), 'memory-page-session-'))
+    roots.push(root)
+    const path = join(root, 'source.jsonl')
+    const entry = {
+      type: 'message',
+      id: 'only-entry',
+      message: { role: 'user', content: '배포 전에 항상 승인을 받아.' },
+    }
+    await writeFile(path, `${JSON.stringify(entry)}\n`)
+    const payload = { parentSessionId: 'parent-1', parentTranscriptPath: path, agentDir: root }
+    const worker = subagent()
+    const hooks = createHookBus()
+    const tools = worker.customTools!.map((tool, i) => {
+      const wrapped = wrapPluginTool(tool, {
+        pluginName: 'memory',
+        toolName: `memory_${i}`,
+        agentDir: root,
+        sessionId: 'logger',
+        logger,
+        hooks,
+      })
+      return {
+        ...wrapped,
+        execute: (id: string, params: unknown, signal?: AbortSignal) =>
+          wrapped.execute(id, params, signal, undefined, {} as never),
+      }
+    })
+    const faux = fauxProvider({ provider: 'memory-logger-page-session' })
+    const models = createModels()
+    models.setProvider(faux.provider)
+    let issued: string | undefined
+    faux.setResponses([
+      (context) => {
+        issued = /<memory-page-checkpoint>([^<]+)<\/memory-page-checkpoint>/.exec(promptText(context))![1]!
+        return fauxAssistantMessage(
+          fauxToolCall('memory_3', { source: 'parent-1', latestEntryId: checkpointFor(issued) }),
+          { stopReason: 'toolUse' },
+        )
+      },
+      fauxAssistantMessage('done'),
+    ])
+
+    await worker.handler!({ agentDir: root, payload, userPrompt: '' }, async (override) => {
+      const agent = new Agent({
+        initialState: { model: faux.getModel(), tools },
+        streamFn: models.streamSimple.bind(models),
+      })
+      await agent.prompt(override!.userPrompt!)
+    })
+    return { root, faux, issued: issued! }
+  }
+
+  test('ends the session without another model call once the page checkpoint commits', async () => {
+    const { root, faux, issued } = await runPage((checkpoint) => checkpoint)
+
+    expect(faux.state.callCount).toBe(1)
+    expect(faux.getPendingResponseCount()).toBe(1)
+    expect(await readLatestWatermark(streamsDir(root), 'parent-1')).toBe(issued)
+  })
+
+  test('returns to the model when the checkpoint is rejected', async () => {
+    const { root, faux, issued } = await runPage(() => 'not-the-issued-checkpoint')
+
+    expect(faux.state.callCount).toBe(2)
+    expect(await readLatestWatermark(streamsDir(root), 'parent-1')).not.toBe(issued)
   })
 })

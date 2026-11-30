@@ -196,6 +196,7 @@ export function createAdvanceWatermarkTool(
   options: {
     validateCheckpoint?: (source: string, checkpoint: string) => void
     onAdvanced?: () => void
+    terminate?: () => boolean
   } = {},
 ) {
   return defineTool({
@@ -224,6 +225,7 @@ export function createAdvanceWatermarkTool(
       return {
         content: [{ type: 'text' as const, text: `Advanced memory watermark in ${streamPath}` }],
         details: { path: streamPath, watermarkId: watermark.id },
+        ...(options.terminate?.() === true ? { terminate: true } : {}),
       }
     },
   })
