@@ -1,10 +1,12 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { existsSync } from 'node:fs'
-import { link, mkdir, mkdtemp, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
+import { existsSync, lstatSync } from 'node:fs'
+import * as fsPromises from 'node:fs/promises'
+import { chmod, link, mkdir, readdir, mkdtemp, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { detectMissingDeps, ensureDepsInstalled } from './ensure-deps'
+import { agentManifestsChanged } from './manifest-stamp'
 import { COPYFILE_INSTALL_MARKER, type InstallResult, runBunInstall, runBunUpdate } from './run-bun-install'
 
 let root: string
@@ -20,6 +22,43 @@ afterEach(async () => {
 async function writePackageJson(dir: string, content: Record<string, unknown>): Promise<void> {
   await mkdir(dir, { recursive: true })
   await writeFile(join(dir, 'package.json'), `${JSON.stringify(content, null, 2)}\n`)
+}
+
+// Serves one package the way the npm registry does: its postinstall writes generated.txt and its CLI prints it.
+async function serveScriptedPackage(dir: string, name: string): Promise<{ url: string; stop: () => void }> {
+  const manifest = {
+    name,
+    version: '1.0.0',
+    bin: { [name]: 'cli.js' },
+    scripts: { postinstall: 'echo built > generated.txt' },
+  }
+  await writePackageJson(join(dir, 'package'), manifest)
+  await writeFile(
+    join(dir, 'package', 'cli.js'),
+    "#!/usr/bin/env bun\nconsole.log(require('fs').readFileSync(require('path').join(__dirname, 'generated.txt'), 'utf8'))\n",
+  )
+  const tar = Bun.spawn(['tar', '-czf', join(dir, 'package.tgz'), '-C', dir, 'package'])
+  if ((await tar.exited) !== 0) throw new Error('tar failed')
+  const bytes = new Uint8Array(await Bun.file(join(dir, 'package.tgz')).arrayBuffer())
+  const integrity = `sha512-${new Bun.CryptoHasher('sha512').update(bytes).digest('base64')}`
+  const server = Bun.serve({
+    port: 0,
+    hostname: '127.0.0.1',
+    fetch(request) {
+      const url = new URL(request.url)
+      if (url.pathname === `/${name}`) {
+        const dist = { tarball: `${url.origin}/${name}.tgz`, integrity }
+        return Response.json({
+          name,
+          'dist-tags': { latest: '1.0.0' },
+          versions: { '1.0.0': { ...manifest, hasInstallScript: true, dist } },
+        })
+      }
+      if (url.pathname === `/${name}.tgz`) return new Response(bytes)
+      return new Response('{}', { status: 404 })
+    },
+  })
+  return { url: `http://127.0.0.1:${server.port}/`, stop: () => server.stop(true) }
 }
 
 async function installFakeDep(name: string, content: Record<string, unknown> = {}): Promise<void> {
@@ -258,65 +297,263 @@ describe('ensureDepsInstalled', () => {
     expect(result).toMatchObject({ ok: true, installed: true })
   })
 
-  test('rebuilds a hardlinked legacy tree even when an untrusted marker claims it was migrated', async () => {
-    // given: a pre-copyfile tree hardlinked to an outside cache file, plus a marker the agent wrote
-    const cache = await mkdtemp(join(tmpdir(), 'typeclaw-ensure-deps-forged-'))
-    try {
-      await writePackageJson(root, { name: 'agent', dependencies: { dep: 'file:./dep' } })
-      await mkdir(join(root, 'dep'), { recursive: true })
-      await writeFile(join(root, 'dep', 'package.json'), JSON.stringify({ name: 'dep', version: '1.0.0' }))
-      await writeFile(join(cache, 'index.js'), 'cache copy')
-      await mkdir(join(root, 'node_modules', 'stale'), { recursive: true })
-      await link(join(cache, 'index.js'), join(root, 'node_modules', 'stale', 'index.js'))
-      await writeFile(join(root, 'node_modules', COPYFILE_INSTALL_MARKER), '')
-
-      // when
-      const result = await ensureDepsInstalled({ cwd: root })
-
-      // then: the tree was rebuilt, and the outside file no longer shares its inode
-      expect(result).toMatchObject({ ok: true, installed: true })
-      expect(existsSync(join(root, 'node_modules', 'stale'))).toBe(false)
-      expect(await readFile(join(cache, 'index.js'), 'utf8')).toBe('cache copy')
-      expect((await stat(join(cache, 'index.js'))).nlink).toBe(1)
-    } finally {
-      await rm(cache, { recursive: true, force: true })
-    }
-  })
-
-  test('rebuilds a legacy tree from empty, dropping stale entries and shared inodes, once', async () => {
-    // given: a pre-copyfile tree with a stale package and a file hardlinked to an outside cache copy
+  test('detaches files shared with an outside cache before a refresh, even when an untrusted marker claims a migration', async () => {
+    // given: a pre-copyfile tree hardlinked to outside cache files, plus a marker the agent wrote
     const cache = await mkdtemp(join(tmpdir(), 'typeclaw-ensure-deps-cache-'))
     try {
-      await writePackageJson(root, { name: 'agent', dependencies: { dep: 'file:./dep' } })
-      await mkdir(join(root, 'dep'), { recursive: true })
-      await writeFile(join(root, 'dep', 'package.json'), JSON.stringify({ name: 'dep', version: '1.0.0' }))
+      await writePackageJson(root, { name: 'agent', dependencies: { dep: '1.0.0' } })
+      await installFakeDep('dep')
       await writeFile(join(cache, 'index.js'), 'cache copy')
-      await mkdir(join(root, 'node_modules', 'stale'), { recursive: true })
-      await link(join(cache, 'index.js'), join(root, 'node_modules', 'stale', 'index.js'))
+      await writeFile(join(cache, 'cli'), '#!/bin/sh\n')
+      await chmod(join(cache, 'cli'), 0o755)
+      await link(join(cache, 'index.js'), join(root, 'node_modules', 'dep', 'index.js'))
+      await link(join(cache, 'cli'), join(root, 'node_modules', 'dep', 'cli'))
+      await writeFile(join(root, 'node_modules', COPYFILE_INSTALL_MARKER), '')
+      const cacheLinksAtInstall: number[] = []
 
-      // when: two starts in a row
-      const first = await ensureDepsInstalled({ cwd: root })
-      const second = await ensureDepsInstalled({
+      // when
+      const result = await ensureDepsInstalled({
         cwd: root,
-        install: async () => ({ ok: false, reason: 'unexpected' }),
+        install: async (_cwd, opts) => {
+          await opts?.beforeInstall?.()
+          cacheLinksAtInstall.push((await stat(join(cache, 'index.js'))).nlink)
+          return { ok: true }
+        },
       })
+      await writeFile(join(root, 'node_modules', 'dep', 'index.js'), 'agent edit')
 
-      // then: the tree was rebuilt and verified once, and the outside copy is untouched
-      expect(first).toMatchObject({ ok: true, installed: true })
-      expect(second).toMatchObject({ ok: true, installed: false })
-      expect(existsSync(join(root, 'node_modules', COPYFILE_INSTALL_MARKER))).toBe(true)
-      expect(existsSync(join(root, 'node_modules', 'stale'))).toBe(false)
-      expect(existsSync(join(root, 'node_modules.typeclaw-legacy'))).toBe(false)
+      // then: the start refreshed once, after the files were detached; the copies keep
+      // their bytes and mode, and the cache is untouched
+      expect(cacheLinksAtInstall).toEqual([1])
+      expect(result).toMatchObject({ ok: true, installed: true })
       expect(await readFile(join(cache, 'index.js'), 'utf8')).toBe('cache copy')
       expect((await stat(join(cache, 'index.js'))).nlink).toBe(1)
+      expect((await stat(join(root, 'node_modules', 'dep', 'cli'))).nlink).toBe(1)
+      expect(await readFile(join(root, 'node_modules', 'dep', 'cli'), 'utf8')).toBe('#!/bin/sh\n')
+      // Windows keeps no POSIX mode bits.
+      if (process.platform !== 'win32') {
+        expect((await stat(join(root, 'node_modules', 'dep', 'cli'))).mode & 0o777).toBe(0o755)
+      }
     } finally {
       await rm(cache, { recursive: true, force: true })
     }
   })
 
-  test('puts the legacy tree back when the rebuild installs but a dependency is still missing', async () => {
-    await mkdir(join(root, 'node_modules', 'kept'), { recursive: true })
-    await writeFile(join(root, 'node_modules', 'kept', 'index.js'), 'old')
+  test('detaching never writes through an existing sibling or a link out of the tree', async () => {
+    // given: a shared file whose old staging name and a neighbour are agent-made links to outside files
+    const outside = await mkdtemp(join(tmpdir(), 'typeclaw-ensure-deps-outside-'))
+    try {
+      await writePackageJson(root, { name: 'agent', dependencies: { dep: '1.0.0' } })
+      await installFakeDep('dep')
+      await writeFile(join(outside, 'cache.js'), 'cache copy')
+      await writeFile(join(outside, 'victim'), 'outside file')
+      await link(join(outside, 'cache.js'), join(root, 'node_modules', 'dep', 'index.js'))
+      await symlink(join(outside, 'victim'), join(root, 'node_modules', 'dep', 'index.js.typeclaw-detached'))
+      await writeFile(join(root, 'node_modules', 'dep', 'sibling.js'), 'sibling')
+      const before = (await readdir(join(root, 'node_modules', 'dep'))).sort()
+
+      // when
+      const result = await ensureDepsInstalled({
+        cwd: root,
+        install: async (_cwd, opts) => {
+          await opts?.beforeInstall?.()
+          return { ok: true }
+        },
+      })
+
+      // then: only the shared file changed, into an independent copy
+      expect(result).toMatchObject({ ok: true })
+      expect(await readFile(join(outside, 'victim'), 'utf8')).toBe('outside file')
+      expect(lstatSync(join(root, 'node_modules', 'dep', 'index.js.typeclaw-detached')).isSymbolicLink()).toBe(true)
+      expect(await readFile(join(root, 'node_modules', 'dep', 'sibling.js'), 'utf8')).toBe('sibling')
+      expect((await readdir(join(root, 'node_modules', 'dep'))).sort()).toEqual(before)
+      expect(await readFile(join(root, 'node_modules', 'dep', 'index.js'), 'utf8')).toBe('cache copy')
+      expect((await stat(join(outside, 'cache.js'))).nlink).toBe(1)
+    } finally {
+      await rm(outside, { recursive: true, force: true })
+    }
+  })
+
+  test('a failed detach keeps the original file and leaves no staging file behind', async () => {
+    // given: a shared file, and publishing its copy fails
+    const outside = await mkdtemp(join(tmpdir(), 'typeclaw-ensure-deps-outside-'))
+    const renameSpy = spyOn(fsPromises, 'rename').mockImplementation(async () => {
+      throw new Error('rename failed')
+    })
+    try {
+      await writePackageJson(root, { name: 'agent', dependencies: { dep: '1.0.0' } })
+      await installFakeDep('dep')
+      await writeFile(join(outside, 'cache.js'), 'cache copy')
+      await link(join(outside, 'cache.js'), join(root, 'node_modules', 'dep', 'index.js'))
+      const before = (await readdir(join(root, 'node_modules', 'dep'))).sort()
+
+      // when / then
+      await expect(
+        ensureDepsInstalled({
+          cwd: root,
+          install: async (_cwd, opts) => {
+            await opts?.beforeInstall?.()
+            return { ok: true }
+          },
+        }),
+      ).rejects.toThrow('rename failed')
+      expect((await readdir(join(root, 'node_modules', 'dep'))).sort()).toEqual(before)
+      expect(await readFile(join(root, 'node_modules', 'dep', 'index.js'), 'utf8')).toBe('cache copy')
+    } finally {
+      renameSpy.mockRestore()
+      await rm(outside, { recursive: true, force: true })
+    }
+  })
+
+  test('a refused host install leaves a shared tree untouched', async () => {
+    // given: a shared file, and an installer that refuses before it would start Bun
+    const outside = await mkdtemp(join(tmpdir(), 'typeclaw-ensure-deps-outside-'))
+    try {
+      await writePackageJson(root, { name: 'agent', dependencies: { dep: '1.0.0' } })
+      await installFakeDep('dep')
+      await writeFile(join(outside, 'cache.js'), 'cache copy')
+      await link(join(outside, 'cache.js'), join(root, 'node_modules', 'dep', 'index.js'))
+      const before = (await readdir(join(root, 'node_modules', 'dep'))).sort()
+
+      // when
+      const result = await ensureDepsInstalled({
+        cwd: root,
+        install: async () => ({ ok: false, reason: 'refused by its checks' }),
+      })
+
+      // then: startup never detached on its own, so the file still shares its inode
+      expect(result).toMatchObject({ ok: false, reason: 'refused by its checks' })
+      expect((await readdir(join(root, 'node_modules', 'dep'))).sort()).toEqual(before)
+      expect((await stat(join(outside, 'cache.js'))).nlink).toBe(2)
+    } finally {
+      await rm(outside, { recursive: true, force: true })
+    }
+  })
+
+  test('keeps an unmarked tree that shares no inodes, such as one the agent reinstalled in the container', async () => {
+    // given: the agent wiped and reinstalled node_modules from sandboxed bash, so
+    // the marker is gone but no file is hardlinked, and a postinstall built a binary
+    await writePackageJson(root, { name: 'agent', dependencies: { cli: '1.0.0' } })
+    await installFakeDep('cli')
+    await writeFile(join(root, 'node_modules', 'cli', 'native-binary'), 'built by postinstall')
+    let installed = 0
+
+    // when
+    const result = await ensureDepsInstalled({
+      cwd: root,
+      install: async () => {
+        installed++
+        return { ok: true }
+      },
+    })
+
+    // then: startup leaves the container-built tree alone
+    expect(installed).toBe(0)
+    expect(result).toMatchObject({ ok: true, installed: false })
+    expect(await readFile(join(root, 'node_modules', 'cli', 'native-binary'), 'utf8')).toBe('built by postinstall')
+  })
+
+  test('detaches a local file: dependency from its writable source and keeps its postinstall output', async () => {
+    // given: Bun linked an agent-local file: dependency to its source under workspace/,
+    // which confined roles can write, and its postinstall built a binary
+    await writePackageJson(root, { name: 'agent', dependencies: { cli: 'file:./workspace/cli' } })
+    await writePackageJson(join(root, 'workspace', 'cli'), { name: 'cli', version: '1.0.0' })
+    await writeFile(join(root, 'workspace', 'cli', 'index.js'), 'module.exports = 1\n')
+    await mkdir(join(root, 'node_modules', 'cli'), { recursive: true })
+    await link(join(root, 'workspace', 'cli', 'package.json'), join(root, 'node_modules', 'cli', 'package.json'))
+    await link(join(root, 'workspace', 'cli', 'index.js'), join(root, 'node_modules', 'cli', 'index.js'))
+    await writeFile(join(root, 'node_modules', 'cli', 'native-binary'), 'built by postinstall')
+    let installed = 0
+
+    // when: startup runs, then the source is written in place
+    const result = await ensureDepsInstalled({
+      cwd: root,
+      install: async (_cwd, opts) => {
+        await opts?.beforeInstall?.()
+        installed++
+        return { ok: true }
+      },
+    })
+    await writeFile(join(root, 'workspace', 'cli', 'index.js'), 'module.exports = 2\n')
+
+    // then: the installed copy no longer follows its source, and the refresh kept the postinstall output
+    expect(installed).toBe(1)
+    expect(result).toMatchObject({ ok: true, installed: true })
+    expect(await readFile(join(root, 'node_modules', 'cli', 'index.js'), 'utf8')).toBe('module.exports = 1\n')
+    expect(await readFile(join(root, 'node_modules', 'cli', 'native-binary'), 'utf8')).toBe('built by postinstall')
+  })
+
+  test('repairs a regular file at node_modules through the rebuild instead of aborting', async () => {
+    // given
+    await writePackageJson(root, { name: 'agent' })
+    await writeFile(join(root, 'node_modules'), 'not a directory')
+
+    // when
+    const result = await ensureDepsInstalled({
+      cwd: root,
+      detect: async () => [],
+      install: async () => {
+        await mkdir(join(root, 'node_modules'))
+        return { ok: true }
+      },
+    })
+
+    // then
+    expect(result).toMatchObject({ ok: true, installed: true })
+    expect((await stat(join(root, 'node_modules'))).isDirectory()).toBe(true)
+    expect(existsSync(join(root, 'node_modules.typeclaw-legacy'))).toBe(false)
+  })
+
+  // The agent installs inside the Linux container, so this needs a POSIX shell for the postinstall.
+  test.skipIf(process.platform === 'win32')(
+    'a restart after the agent reinstalled an isolated tree keeps its CLI runnable',
+    async () => {
+      const registry = await serveScriptedPackage(join(root, 'registry'), 'gen-cli')
+      try {
+        // given: the agent wiped node_modules and reinstalled with the isolated linker and
+        // scripts enabled, so the marker and manifest stamp are gone. The container's Bun
+        // cache is on another filesystem than /agent, so its installs copy.
+        const agent = join(root, 'agent')
+        await writePackageJson(agent, {
+          name: 'agent',
+          private: true,
+          workspaces: ['packages/*'],
+          dependencies: { 'gen-cli': '1.0.0' },
+          trustedDependencies: ['gen-cli'],
+        })
+        await writePackageJson(join(agent, 'packages', 'util'), { name: 'util', version: '1.0.0' })
+        await writeFile(join(agent, '.npmrc'), `registry=${registry.url}\n`)
+        const agentInstall = Bun.spawn(['bun', 'install', '--linker=isolated', '--backend=copyfile'], {
+          cwd: agent,
+          env: { ...process.env, BUN_INSTALL_CACHE_DIR: join(root, 'agent-cache') },
+          stdout: 'pipe',
+          stderr: 'pipe',
+        })
+        expect(await agentInstall.exited).toBe(0)
+        expect(lstatSync(join(agent, 'node_modules', 'gen-cli')).isSymbolicLink()).toBe(true)
+
+        // when: the next start takes the same refresh decision as typeclaw start
+        const refresh = await agentManifestsChanged(agent)
+        const result = await ensureDepsInstalled({ cwd: agent, refresh })
+
+        // then: the refresh ran, the layout is still isolated, and the CLI still reads its postinstall output
+        expect(refresh).toBe(true)
+        expect(result).toEqual({ ok: true, installed: true })
+        expect(lstatSync(join(agent, 'node_modules', 'gen-cli')).isSymbolicLink()).toBe(true)
+        const cli = Bun.spawn(['bun', join(agent, 'node_modules', '.bin', 'gen-cli')], {
+          stdout: 'pipe',
+          stderr: 'pipe',
+        })
+        expect(await cli.exited).toBe(0)
+        expect((await new Response(cli.stdout).text()).trim()).toBe('built')
+      } finally {
+        registry.stop()
+      }
+    },
+  )
+
+  test('puts the old entry back when the rebuild installs but a dependency is still missing', async () => {
+    await writeFile(join(root, 'node_modules'), 'old')
 
     const result = await ensureDepsInstalled({
       cwd: root,
@@ -325,15 +562,13 @@ describe('ensureDepsInstalled', () => {
     })
 
     expect(result).toMatchObject({ ok: false, missing: ['zod'] })
-    expect(await readFile(join(root, 'node_modules', 'kept', 'index.js'), 'utf8')).toBe('old')
+    expect(await readFile(join(root, 'node_modules'), 'utf8')).toBe('old')
     expect(existsSync(join(root, 'node_modules.typeclaw-legacy'))).toBe(false)
-    expect(existsSync(join(root, 'node_modules', COPYFILE_INSTALL_MARKER))).toBe(false)
   })
 
   test('restores the backup of an interrupted rebuild before trying again', async () => {
     // given: a rebuild that stopped after Bun created a partial tree beside the backup
-    await mkdir(join(root, 'node_modules.typeclaw-legacy', 'kept'), { recursive: true })
-    await writeFile(join(root, 'node_modules.typeclaw-legacy', 'kept', 'index.js'), 'old')
+    await writeFile(join(root, 'node_modules.typeclaw-legacy'), 'old')
     await mkdir(join(root, 'node_modules', 'partial'), { recursive: true })
 
     // when: the retry also fails
@@ -343,10 +578,9 @@ describe('ensureDepsInstalled', () => {
       install: async () => ({ ok: false, reason: 'registry unreachable' }),
     })
 
-    // then: the last working tree is back, not the partial one
+    // then: the last entry is back, not the partial tree
     expect(result).toMatchObject({ ok: false })
-    expect(await readFile(join(root, 'node_modules', 'kept', 'index.js'), 'utf8')).toBe('old')
-    expect(existsSync(join(root, 'node_modules', 'partial'))).toBe(false)
+    expect(await readFile(join(root, 'node_modules'), 'utf8')).toBe('old')
   })
 
   test.each(['package.json', 'node_modules'])('refuses to install when the root %s is a symlink', async (name) => {
@@ -378,9 +612,8 @@ describe('ensureDepsInstalled', () => {
     expect(result.reason).toContain('Replace it with the file or directory it points to')
   })
 
-  test('puts the legacy tree back when the rebuild install fails', async () => {
-    await mkdir(join(root, 'node_modules', 'kept'), { recursive: true })
-    await writeFile(join(root, 'node_modules', 'kept', 'index.js'), 'old')
+  test('puts the old entry back when the rebuild install fails', async () => {
+    await writeFile(join(root, 'node_modules'), 'old')
 
     const result = await ensureDepsInstalled({
       cwd: root,
@@ -389,7 +622,7 @@ describe('ensureDepsInstalled', () => {
     })
 
     expect(result).toMatchObject({ ok: false, reason: 'registry unreachable' })
-    expect(await readFile(join(root, 'node_modules', 'kept', 'index.js'), 'utf8')).toBe('old')
+    expect(await readFile(join(root, 'node_modules'), 'utf8')).toBe('old')
   })
 
   test('force=false (default) does not pass force to the install runner', async () => {

@@ -28,6 +28,9 @@ export type InstallRunnerOptions = {
   // The host environment the install would otherwise inherit. Test seam; the
   // child only ever receives the hostInstallEnv() subset of it.
   env?: Record<string, string | undefined>
+  // Runs after every check passed and with the config lock held, right before
+  // Bun starts, so a refused or abandoned install never reaches it.
+  beforeInstall?: () => Promise<void>
 }
 
 // Signature for the function `runInit` uses to materialize the agent folder's
@@ -62,8 +65,9 @@ export async function runBunInstall(cwd: string, opts?: InstallRunnerOptions): P
     // the bug are non-trivial. Hoisted is the fallback strategy bun shipped
     // before 1.3 — slightly slower for huge monorepos, indistinguishable
     // for an agent folder, and not affected by the bug.
-    return await withOperatorDotenvHidden(cwd, () =>
-      runTimedBunProcess({
+    return await withOperatorDotenvHidden(cwd, async () => {
+      await opts?.beforeInstall?.()
+      return await runTimedBunProcess({
         cmd: hostBunCommand(['install', ...HOST_INSTALL_FLAGS, ...(opts?.force ? ['--force'] : [])]),
         cwd,
         env: env.env,
@@ -71,8 +75,8 @@ export async function runBunInstall(cwd: string, opts?: InstallRunnerOptions): P
         spawn: opts?.spawn ?? bun.spawn,
         timeoutReason: (seconds) => `bun install timed out after ${seconds}s`,
         failureReason: (code, stderr) => `bun install exited with code ${code}: ${stderr.trim() || 'no stderr'}`,
-      }),
-    )
+      })
+    })
   } catch (error) {
     return { ok: false, reason: error instanceof Error ? error.message : String(error) }
   }

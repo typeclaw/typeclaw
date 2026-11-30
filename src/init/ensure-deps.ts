@@ -1,5 +1,6 @@
-import { existsSync, realpathSync } from 'node:fs'
-import { readFile, rename, rm } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { constants, existsSync, lstatSync, realpathSync } from 'node:fs'
+import { lstat, open, readdir, readFile, rename, rm } from 'node:fs/promises'
 import { dirname, join, parse as parsePath } from 'node:path'
 
 import {
@@ -74,22 +75,27 @@ export async function ensureDepsInstalled(options: EnsureDepsOptions): Promise<E
   // back before anything reads the folder.
   recoverHiddenOperatorDotenv(cwd)
   await recoverInterruptedRebuild(cwd)
-  // A tree installed before the copyfile backend can share inodes with the
-  // host Bun cache, and the agent can write node_modules, so it is rebuilt once
-  // from empty and marked only after the new tree is verified.
-  const rebuild = await needsCopyfileRebuild(cwd)
+  // A rebuilt tree is marked only after it is verified.
+  const rebuild = nodeModulesIsNotDirectory(cwd)
+  const nodeModules = join(cwd, NODE_MODULES)
+  // A shared file is detached only on a start that installs anyway, so a start
+  // with nothing to do writes nothing.
+  const shared = !rebuild && existsSync(nodeModules) && (await sharesInodes(nodeModules))
   const force = options.force ?? false
-  const refresh = options.refresh ?? false
+  const refresh = (options.refresh ?? false) || shared
 
   const missing = force || rebuild ? [] : await detect(cwd)
   if (!force && !rebuild && !refresh && missing.length === 0) return { ok: true, installed: false }
   const buildsFromEmpty = rebuild || !existsSync(join(cwd, NODE_MODULES))
 
+  // The detach runs inside the install, after its checks and lock, so a
+  // refused or abandoned install leaves the tree as it was.
+  const installOpts = { force, ...(shared ? { beforeInstall: () => detachSharedInodes(nodeModules) } : {}) }
   const installAndVerify = async (): Promise<EnsureDepsResult> => {
     const result =
       !force && !rebuild && missing.length === 0
-        ? await queueWarmRefresh(() => install(cwd, { force }), options.maxQueueWaitMs ?? WARM_REFRESH_MAX_WAIT_MS)
-        : await install(cwd, { force })
+        ? await queueWarmRefresh(() => install(cwd, installOpts), options.maxQueueWaitMs ?? WARM_REFRESH_MAX_WAIT_MS)
+        : await install(cwd, installOpts)
     if (!result.ok) return { ok: false, reason: result.reason, missing }
     const verified = await verifyInstalled(cwd, detect)
     if (verified.ok && buildsFromEmpty) await markIndependentInstall(cwd)
@@ -182,14 +188,59 @@ function legacyTreePath(cwd: string): string {
   return join(cwd, `${NODE_MODULES}.typeclaw-legacy`)
 }
 
-// The marker sits in a tree owner and trusted sessions can write, so it is a
-// hint, not proof: a marked tree is also checked for files that still share an
-// inode (a hardlink into the host Bun cache) before startup trusts it.
-async function needsCopyfileRebuild(cwd: string): Promise<boolean> {
-  const nodeModules = join(cwd, NODE_MODULES)
-  if (!existsSync(nodeModules)) return false
-  if (!existsSync(join(nodeModules, COPYFILE_INSTALL_MARKER))) return true
-  return await sharesInodes(nodeModules)
+// A node_modules that is not a directory cannot be installed into, so it is
+// moved aside and rebuilt.
+function nodeModulesIsNotDirectory(cwd: string): boolean {
+  const stats = lstatSync(join(cwd, NODE_MODULES), { throwIfNoEntry: false })
+  return stats !== undefined && !stats.isDirectory()
+}
+
+// A file that shares its inode can be the host Bun cache's copy (a tree
+// installed before the copyfile backend) or a local file: dependency's source,
+// which a confined role may be able to write. node_modules gets its own copy of
+// each, in place: a host rebuild runs without install scripts and would
+// discard the native binaries and postinstall output the agent built in the
+// container. The copy-file marker is not consulted, since owner and trusted
+// sessions can forge it and drop it by reinstalling from sandboxed bash.
+async function detachSharedInodes(dir: string): Promise<void> {
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name)
+    if (entry.isDirectory()) {
+      await detachSharedInodes(path)
+      continue
+    }
+    if (!entry.isFile()) continue
+    const stats = await lstat(path)
+    if (stats.nlink < 2) continue
+    await replaceWithCopy(dir, path, stats.mode)
+  }
+}
+
+// node_modules is agent-writable, so the copy is staged in a file created
+// exclusively under a fresh name (never following or replacing an existing
+// entry) in the same directory, so the rename stays on one filesystem.
+async function replaceWithCopy(dir: string, path: string, mode: number): Promise<void> {
+  const staged = join(dir, `.typeclaw-detach-${randomUUID()}`)
+  const noFollow = constants.O_NOFOLLOW ?? 0
+  const output = await open(staged, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | noFollow, 0o600)
+  let published = false
+  try {
+    try {
+      const input = await open(path, constants.O_RDONLY | noFollow)
+      try {
+        await output.writeFile(await input.readFile())
+      } finally {
+        await input.close()
+      }
+      await output.chmod(mode & 0o7777)
+    } finally {
+      await output.close()
+    }
+    await rename(staged, path)
+    published = true
+  } finally {
+    if (!published) await rm(staged, { force: true })
+  }
 }
 
 export async function detectMissingDeps(cwd: string): Promise<readonly string[]> {
