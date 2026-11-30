@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto'
 
+import { isQualifyingWorkResult } from '@/channels/completion-claim'
+
 import { CellOutput, CODEMODE_LIMITS, CodemodeError, type HostFrame, type KernelFrame } from './protocol'
 import { assertNever } from './wire'
 
@@ -23,6 +25,8 @@ export class CodemodeCell {
   private readonly waiting: Array<(granted: boolean) => void> = []
   private active = 0
   private finished = false
+  private readonly failedCalls: string[] = []
+  private succeededCalls = 0
 
   constructor(
     private readonly dispatch: CodemodeDispatch,
@@ -71,6 +75,29 @@ export class CodemodeCell {
     }
   }
 
+  get toolCalls(): number {
+    return this.ids.size
+  }
+
+  get failedToolCalls(): number {
+    return this.failedCalls.length
+  }
+
+  // Calls that resolved with a result the direct-call completion evidence
+  // check would accept; rejected and failed calls never count.
+  get succeededToolCalls(): number {
+    return this.succeededCalls
+  }
+
+  // Failed tool calls resolve as isError values, so a cell that never checks
+  // them would otherwise report nothing. The notice leads the output so the
+  // tool-result cap, which keeps the head of a long text, cannot drop it.
+  failureNotice(): string {
+    const [first] = this.failedCalls
+    if (first === undefined) return ''
+    return `[codemode: ${this.failedCalls.length} tool call(s) returned isError; first: ${first}]\n`
+  }
+
   private assertActive(cellId: string): void {
     if (this.finished || this.signal.aborted || cellId !== this.id) {
       throw new CodemodeError('protocol', 'codemode frame is outside its active cell')
@@ -92,6 +119,15 @@ export class CodemodeCell {
         },
         this.signal,
       )
+      if (isErrorResult(value)) this.failedCalls.push(`${frame.name}: ${firstLine(value)}`)
+      else if (
+        isQualifyingWorkResult({
+          toolName: frame.name,
+          isError: false,
+          details: typeof value === 'object' && value !== null && 'details' in value ? value.details : undefined,
+        })
+      )
+        this.succeededCalls += 1
       if (!this.signal.aborted) send({ type: 'tool-result', id: frame.id, value })
     } catch (error) {
       if (!this.signal.aborted)
@@ -123,4 +159,14 @@ export class CodemodeCell {
     if (next) next(true)
     else this.active -= 1
   }
+}
+
+function isErrorResult(value: unknown): value is { isError: true; content?: unknown } {
+  return typeof value === 'object' && value !== null && 'isError' in value && value.isError === true
+}
+
+function firstLine(value: { content?: unknown }): string {
+  const part = Array.isArray(value.content) ? (value.content[0] as { text?: unknown } | undefined) : undefined
+  const text = typeof part?.text === 'string' ? part.text : ''
+  return (text.split('\n', 1)[0] ?? '').slice(0, 200)
 }

@@ -178,13 +178,17 @@ describe.skipIf(!bwrapAvailable)('codemode real bwrap boundary', () => {
       const result = await tool.execute(
         'codemode-test',
         {
-          code: 'let denied = false; try { await tool.read({path:".env"}) } catch { denied = true }; const result = await tool.read({path:"public/input.txt"}); print(denied); print(result.content[0].text); await tool.bash({command:"printf shared > /tmp/codemode-bridge"}); print(await Bun.file("/tmp/codemode-bridge").text())',
+          code: 'const denied = (await tool.read({path:".env"})).isError === true; const result = await tool.read({path:"public/input.txt"}); print(denied); print(result.content[0].text); await tool.bash({command:"printf shared > /tmp/codemode-bridge"}); print(await Bun.file("/tmp/codemode-bridge").text())',
         },
         undefined,
         undefined,
         testContext(dir),
       )
-      expect(result.content).toEqual([{ type: 'text', text: 'true\nordinary content\nshared\n' }])
+      const [output] = result.content
+      expect(output?.type === 'text' ? output.text : '').toMatch(
+        /^\[codemode: 1 tool call\(s\) returned isError; first: read: [^\n]*\]\ntrue\nordinary content\nshared\n$/,
+      )
+      expect(result.details).toMatchObject({ toolCalls: 3, failedToolCalls: 1 })
     } finally {
       await runtime.dispose()
     }

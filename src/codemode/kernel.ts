@@ -7,6 +7,9 @@ export type CodemodeResult = {
   readonly isError: boolean
   readonly truncated: boolean
   readonly restarted: boolean
+  readonly toolCalls: number
+  readonly failedToolCalls: number
+  readonly succeededToolCalls: number
 }
 
 // Owns one serial, foreground-only process. Preparing again before each cell
@@ -102,10 +105,16 @@ export class CodemodeKernel {
     try {
       await Promise.race([running, failure])
       return {
-        text: (restarted ? '[codemode kernel restarted; previous bindings lost]\n' : '') + cell.output.render(),
+        text:
+          (restarted ? '[codemode kernel restarted; previous bindings lost]\n' : '') +
+          cell.failureNotice() +
+          cell.output.render(),
         isError: false,
         truncated: cell.output.truncated,
         restarted,
+        toolCalls: cell.toolCalls,
+        failedToolCalls: cell.failedToolCalls,
+        succeededToolCalls: cell.succeededToolCalls,
       }
     } catch (error) {
       controller.abort(error)
@@ -116,6 +125,7 @@ export class CodemodeKernel {
       cell.output.append('\n' + (error instanceof Error ? error.message : String(error)))
       return {
         text:
+          cell.failureNotice() +
           cell.output.render() +
           (cellFailed
             ? '\n[codemode cell failed; kernel and bindings kept]'
@@ -123,6 +133,9 @@ export class CodemodeKernel {
         isError: true,
         truncated: cell.output.truncated,
         restarted,
+        toolCalls: cell.toolCalls,
+        failedToolCalls: cell.failedToolCalls,
+        succeededToolCalls: cell.succeededToolCalls,
       }
     } finally {
       clearTimeout(timeout)
