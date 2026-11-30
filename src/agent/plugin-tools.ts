@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { constants } from 'node:fs'
-import { access, mkdir } from 'node:fs/promises'
-import { relative, sep } from 'node:path'
+import { access, mkdir, realpath } from 'node:fs/promises'
+import { join, relative, resolve, sep } from 'node:path'
 
 import {
   createBashToolDefinition as piCreateBashToolDefinition,
@@ -33,6 +33,7 @@ import {
   repairAndRetryOnce,
 } from '@/operations'
 import type { RemediationRegistry } from '@/operations'
+import { RECOVER_MISSING, realIntendedPath } from '@/path-safety/real-intended-path'
 import type { PermissionService } from '@/permissions/permissions'
 import type {
   BuiltinToolRef,
@@ -49,6 +50,7 @@ import { PI_BUILTIN_TOOL_NAMES, type PiBuiltinToolName } from '@/plugin/core-too
 import {
   commandNeedsRealProc,
   dependencyBinUnavailableHint,
+  canWriteAgentRootInSandbox,
   ensureSessionTmpDir,
   leaseSessionTmp,
   isGitControlPath,
@@ -72,6 +74,7 @@ export {
 } from './bash-sandbox'
 export { buildSandboxEnvPolicy } from './bash-sandbox-env'
 
+import { normalizeFileReference } from './file-reference'
 import type { InternalGuard } from './guard-types'
 import { createLoopGuard, type LoopGuard, type LoopGuardDecision } from './loop-guard'
 import { enforceSubagentBashPolicy, type SubagentBashPolicy } from './reviewer-bash-policy'
@@ -520,6 +523,15 @@ export function wrapSystemTool<TParams extends TSchema, TDetails = unknown, TSta
       })
       signal?.throwIfAborted()
       if (gitControlResult !== undefined) throw new Error(`blocked: ${gitControlResult.reason}`)
+      const manifestResult = await checkAgentManifestWriteGuard({
+        tool: tool.name,
+        args: mutableArgs,
+        agentDir: opts.agentDir,
+        permissions: opts.permissions,
+        origin: liveOrigin,
+      })
+      signal?.throwIfAborted()
+      if (manifestResult !== undefined) throw new Error(`blocked: ${manifestResult.reason}`)
       const loopGate = gateLoopGuard(opts.sessionId, tool.name, mutableArgs, opts.getLoopGuardTurn?.(), opts.agentDir)
       if (loopGate.blockNow) {
         fireLoopAbort(opts.getAbort, 'loop_guard:block', opts.sessionId)
@@ -537,6 +549,11 @@ export function wrapSystemTool<TParams extends TSchema, TDetails = unknown, TSta
         ...(opts.permissions !== undefined
           ? { hidden: resolveHiddenPaths(opts.permissions, liveOrigin, opts.agentDir) }
           : {}),
+        denyOutputPath: await resolveAgentPackageWriteDenial({
+          agentDir: opts.agentDir,
+          permissions: opts.permissions,
+          origin: liveOrigin,
+        }),
         signal,
       })
       let result: Awaited<ReturnType<typeof tool.execute>> | undefined
@@ -632,6 +649,14 @@ export function wrapBuiltinToolDefinition<TParams extends TSchema, TDetails = un
         agentDir: opts.agentDir,
       })
       if (gitControlResult !== undefined) throw new Error(`blocked: ${gitControlResult.reason}`)
+      const manifestResult = await checkAgentManifestWriteGuard({
+        tool: tool.name,
+        args: mutableArgs,
+        agentDir: opts.agentDir,
+        permissions: opts.permissions,
+        origin: liveOrigin,
+      })
+      if (manifestResult !== undefined) throw new Error(`blocked: ${manifestResult.reason}`)
       // Extract and delete before the loop guard serializes args and before
       // the bash tool destructures them, so the overlay never reaches logs,
       // loop-detection state, or pi's execute.
@@ -764,6 +789,11 @@ export function wrapBuiltinToolDefinition<TParams extends TSchema, TDetails = un
                     resolveHiddenPaths(opts.permissions, liveOrigin, opts.agentDir),
                 }
               : {}),
+            denyOutputPath: await resolveAgentPackageWriteDenial({
+              agentDir: opts.agentDir,
+              permissions: opts.permissions,
+              origin: liveOrigin,
+            }),
             signal,
           })
           signal?.throwIfAborted()
@@ -1336,6 +1366,59 @@ async function checkGitControlWriteGuard(options: {
     block: true,
     reason: `Git control path is runtime-protected and cannot be modified with ${options.tool}: ${candidate}`,
   }
+}
+
+// Builtin write/edit run in the main process, outside bwrap, so the agent
+// package (root package.json, bun.lock, and everything under node_modules,
+// which the runtime imports) needs the same role check the sandbox applies to
+// bash: only a role whose bash can write the agent root may change it.
+// Acknowledgements cannot open it. The same denial also runs inside the writer
+// on the pinned destination (enforceAndPinToolFiles' denyOutputPath), so a path
+// swapped after this early check cannot redirect the write.
+async function checkAgentManifestWriteGuard(options: {
+  tool: string
+  args: Record<string, unknown>
+  agentDir: string
+  permissions: PermissionService | undefined
+  origin: SessionOrigin | undefined
+}): Promise<{ block: true; reason: string } | undefined> {
+  if (options.tool !== 'write' && options.tool !== 'edit') return undefined
+  const candidate = options.args.path
+  if (typeof candidate !== 'string') return undefined
+  const deny = await resolveAgentPackageWriteDenial(options)
+  if (deny === undefined) return undefined
+  // The same destination the writer opens: it decodes file: URIs first.
+  const target = resolve(options.agentDir, normalizeFileReference(candidate))
+  const reason = deny(target) ?? deny(await resolveIntended(target))
+  return reason === undefined ? undefined : { block: true, reason }
+}
+
+// The agent-package denial for this session's role, or undefined when its bash
+// can write the agent root. Matches lexical and resolved forms of each path.
+async function resolveAgentPackageWriteDenial(options: {
+  agentDir: string
+  permissions: PermissionService | undefined
+  origin: SessionOrigin | undefined
+}): Promise<((path: string) => string | undefined) | undefined> {
+  if (options.permissions !== undefined && canWriteAgentRootInSandbox(options.permissions, options.origin)) {
+    return undefined
+  }
+  const root = resolve(options.agentDir)
+  const lexical = { files: [join(root, 'package.json'), join(root, 'bun.lock')], dir: join(root, 'node_modules') }
+  const real = {
+    files: await Promise.all(lexical.files.map(resolveIntended)),
+    dir: await resolveIntended(lexical.dir),
+  }
+  const covers = (path: string, zone: { files: string[]; dir: string }) =>
+    zone.files.includes(path) || path === zone.dir || path.startsWith(`${zone.dir}${sep}`)
+  return (path) =>
+    covers(path, lexical) || covers(path, real)
+      ? `The agent package (${lexical.files[0]}, bun.lock, and node_modules) can only be changed by a role that can write the agent root, and this session cannot: ${path}. Ask an owner or trusted session, or the operator, to make the change.`
+      : undefined
+}
+
+async function resolveIntended(absolutePath: string): Promise<string> {
+  return await realIntendedPath(absolutePath, realpath, { recoverable: RECOVER_MISSING, onExhausted: 'throw' })
 }
 
 function withGuardAcknowledgements<TParams extends TSchema>(

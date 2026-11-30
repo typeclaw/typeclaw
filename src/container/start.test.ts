@@ -4661,6 +4661,38 @@ process.exit(0)`,
     expect(await agentManifestsChanged(root)).toBe(true)
   })
 
+  test('refuses a symlinked root package.json before writing through it', async () => {
+    // given: the root manifest links into workspace/
+    await writeDockerfile(root)
+    await mkdir(join(root, 'workspace'), { recursive: true })
+    const target = join(root, 'workspace', 'manifest.json')
+    await writeFile(target, JSON.stringify({ name: 'agent', dependencies: { typeclaw: '^0.3.4' } }))
+    await symlink(target, join(root, 'package.json'))
+    const before = await readFile(target, 'utf8')
+    const { exec } = fakeDockerExec({ imageExists: true, container: { exists: false } })
+    let ensureCalls = 0
+
+    // when
+    const result = await start({
+      cwd: root,
+      preferredHostPort: 8973,
+      exec,
+      allocatePort: deterministicAllocator,
+      ensureDeps: async () => {
+        ensureCalls++
+        return { ok: true, installed: false }
+      },
+      autoUpgrade: noAutoUpgrade,
+      ...bypassVerify,
+    })
+
+    // then: nothing wrote through the link, and the reason names it
+    expect(result.ok).toBe(false)
+    expect(result.ok ? '' : result.reason).toContain('package.json in ')
+    expect(ensureCalls).toBe(0)
+    expect(await readFile(target, 'utf8')).toBe(before)
+  })
+
   test('forceBuild + registry typeclaw dep -> ensureDeps called with force=false', async () => {
     // given: agent is on a published registry version (the normal user case);
     // the force-reinstall would be expensive AND meaningless because bun's

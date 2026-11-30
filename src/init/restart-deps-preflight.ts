@@ -4,6 +4,7 @@ import { isAbsolute, join, relative, resolve } from 'node:path'
 
 import { PACKAGE_FILE } from './packagejson'
 import { PACKAGES_DIR } from './paths'
+import { linkedAgentPackageRefusal } from './run-bun-install'
 
 // The hostd restart path is destroy-then-recreate: stop() archives logs, then
 // non-force-removes the inspected container ID BEFORE `start()` runs `bun install`. A bad agent edit to
@@ -29,6 +30,9 @@ const DEPENDENCY_FIELDS = ['dependencies', 'devDependencies', 'peerDependencies'
 
 export async function validateRestartDeps(options: RestartDepsPreflightOptions): Promise<RestartDepsPreflightResult> {
   const { cwd, plugins } = options
+
+  const linked = linkedAgentPackageRefusal(cwd)
+  if (linked !== undefined) return { ok: false, reason: linked }
 
   const localPluginError = checkLocalPluginPaths(cwd, plugins)
   if (localPluginError) return { ok: false, reason: localPluginError }

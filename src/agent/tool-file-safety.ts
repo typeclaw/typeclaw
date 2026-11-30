@@ -137,6 +137,10 @@ export async function enforceAndPinToolFiles(
     logger?: Pick<ToolLogger, 'warn'>
     signal?: AbortSignal
     toolProvenance?: ToolProvenance
+    // Refuses a write/edit destination by its real path. Checked on the pinned
+    // parent before a file is created and on the opened file before its bytes
+    // change, so a path swapped after an earlier check cannot redirect the write.
+    denyOutputPath?: (realPath: string) => string | undefined
   },
   hooks: EnforceAndPinToolFilesHooks = {},
 ): Promise<PinnedToolFiles> {
@@ -318,6 +322,14 @@ async function removePinnedSnapshot(root: string): Promise<void> {
 // remote MCP server) declaring `nonFile` on an operand cannot make `secrets.json`,
 // `.env`, or `~/.ssh` pass here. Role-derived private directories stay declarable
 // and are enforced separately by the private-surface-read guard.
+function enforceOutputPathDenial(
+  options: { denyOutputPath?: (realPath: string) => string | undefined },
+  realPath: string,
+): void {
+  const reason = options.denyOutputPath?.(realPath)
+  if (reason !== undefined) throw new Error(`blocked: ${reason}`)
+}
+
 export function enforceCanonicalSecretDenial(options: {
   tool: string
   args: Record<string, unknown>
@@ -624,6 +636,7 @@ async function pinOutputTargets(
     args: Record<string, unknown>
     agentDir: string
     signal?: AbortSignal
+    denyOutputPath?: (realPath: string) => string | undefined
   },
   targets: OutputTarget[],
 ): Promise<PinnedToolFiles> {
@@ -645,6 +658,7 @@ async function pinOutputTarget(
     args: Record<string, unknown>
     agentDir: string
     signal?: AbortSignal
+    denyOutputPath?: (realPath: string) => string | undefined
   },
   output: OutputTarget,
 ): Promise<PinnedOutputTarget> {
@@ -676,6 +690,7 @@ async function pinOutputTarget(
       args: { path: path.join(resolvedParent, basename) },
       agentDir: options.agentDir,
     })
+    enforceOutputPathDenial(options, path.join(resolvedParent, basename))
     const anchoredOutput = `${fdRoot}/${directory.fd}/${basename}`
     anchored = anchoredOutput
     if (output.mode === 'exclusive-create') {
@@ -747,6 +762,7 @@ async function pinOutputTarget(
     targetIdentity = authorizedIdentity
     const resolved = await realpath(`${fdRoot}/${targetHandle.fd}`)
     enforceCanonicalSecretDenial({ tool: options.tool, args: { path: resolved }, agentDir: options.agentDir })
+    enforceOutputPathDenial(options, resolved)
     const executionPath = `${fdRoot}/${targetHandle.fd}`
     target.set(executionPath)
     let cleaned = false

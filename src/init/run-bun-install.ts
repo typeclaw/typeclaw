@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { withConfigFileLock, withConfigFileLockSync } from '@/config/config-file-lock'
+import { symlinkedAgentPackageEntries } from '@/sandbox/writable-zones'
 
 import { parseEnvText, readEnvFile, withEnvKey } from './env-file'
 import { credentialStagingDir, ensureOwnerOnlyDir } from './staged-write'
@@ -35,9 +36,19 @@ export type InstallRunnerOptions = {
 // `KakaotalkAuthRunner` in `./index.ts`.
 export type InstallRunner = (cwd: string, opts?: InstallRunnerOptions) => Promise<InstallResult>
 
+// Every host Bun run in the agent folder (startup install, auto-upgrade update)
+// refuses a linked root package entry, whichever caller reaches it first.
+export function linkedAgentPackageRefusal(cwd: string): string | undefined {
+  const linked = symlinkedAgentPackageEntries(cwd)
+  if (linked.length === 0) return undefined
+  return `${linked.join(', ')} in ${cwd} is a symlink. TypeClaw installs and loads the agent package only from real files, because a link can point into a folder that sessions without root write access can change. Replace it with the file or directory it points to, then run typeclaw start again.`
+}
+
 export async function runBunInstall(cwd: string, opts?: InstallRunnerOptions): Promise<InstallResult> {
   const bun = (globalThis as { Bun?: { spawn: typeof Bun.spawn } }).Bun
   if (!bun) return { ok: false, reason: 'bun runtime not available' }
+  const linked = linkedAgentPackageRefusal(cwd)
+  if (linked !== undefined) return { ok: false, reason: linked }
   const env = hostInstallEnv(opts?.env ?? process.env)
   if (!env.ok) return env
   try {
@@ -80,6 +91,8 @@ export type UpdateRunner = (cwd: string, pkg: string, opts?: UpdateRunnerOptions
 export async function runBunUpdate(cwd: string, pkg: string, opts?: UpdateRunnerOptions): Promise<InstallResult> {
   const bun = (globalThis as { Bun?: { spawn: typeof Bun.spawn } }).Bun
   if (!bun) return { ok: false, reason: 'bun runtime not available' }
+  const linked = linkedAgentPackageRefusal(cwd)
+  if (linked !== undefined) return { ok: false, reason: linked }
   const env = hostInstallEnv(opts?.env ?? process.env)
   if (!env.ok) return env
   try {
@@ -206,7 +219,7 @@ function lexists(path: string): boolean {
   }
 }
 
-async function sharesInodes(dir: string): Promise<boolean> {
+export async function sharesInodes(dir: string): Promise<boolean> {
   for (const entry of await readdir(dir, { withFileTypes: true })) {
     const path = join(dir, entry.name)
     if (entry.isDirectory()) {
