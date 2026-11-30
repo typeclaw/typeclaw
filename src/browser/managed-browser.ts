@@ -39,8 +39,26 @@ export type ManagedBrowser = {
   // Same access as `cdpUrl`, but the tabs opened through it close when
   // `endSession` is called for that session.
   sessionCdpUrl: (sessionId: string) => string
+  // See CdpRelay.holdTab: a passkey ceremony holds its tab so no driver's detach clears its authenticator.
+  holdTab: (targetId: string) => () => void
+  // See CdpRelay.driverUsesWebAuthn: the passkey tool leaves an environment a driver uses in place.
+  driverUsesWebAuthn: (targetId: string) => boolean
+  // The runtime's own CDP tools take turns: a fill's detach must not clear a passkey ceremony's authenticator.
+  takeTurn: Turns
   endSession: (sessionId: string) => Promise<void>
   stop: () => Promise<void>
+}
+
+export type Turns = <T>(work: () => Promise<T>) => Promise<T>
+
+// Runs each piece of work only after the previous one settled, whether it succeeded or not.
+export function createTurns(): Turns {
+  let last: Promise<unknown> = Promise.resolve()
+  return (work) => {
+    const run = last.then(work, work)
+    last = run.catch(() => undefined)
+    return run
+  }
 }
 
 // Workspace-relative so roles that can see workspace/ (the same tier that holds
@@ -144,6 +162,9 @@ export async function startManagedBrowser(options: {
     bskRelay: bskRelay === undefined ? undefined : `127.0.0.1:${bskRelay.port}`,
     token,
     sessionCdpUrl: (sessionId) => cdpWebSocketUrl(relay.port, sessions.tokenFor(sessionId)),
+    holdTab: (targetId) => relay.holdTab(targetId),
+    driverUsesWebAuthn: (targetId) => relay.driverUsesWebAuthn(targetId),
+    takeTurn: createTurns(),
     endSession: async (sessionId) => {
       relay.disconnect(sessionId)
       const closed = await sessions.end(sessionId)

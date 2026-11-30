@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from 'bun:test'
 
 import { JSDOM } from 'jsdom'
 
-import { CLEAR_FIELD_FUNCTION, fillSecretIntoFocusedField } from './fill-secret'
+import { CLEAR_FIELD_FUNCTION, FILL_OBJECT_GROUP, fillSecretIntoFocusedField } from './fill-secret'
 
 type Focus = { kind: string; field?: string }
 type FakeOptions = {
@@ -221,6 +221,31 @@ describe('fillSecretIntoFocusedField', () => {
 
     expect(outcome).toMatchObject({ status: 'refused' })
     expect(insertedText(calls)).toEqual([])
+  })
+
+  test('releases the handles it took on every tab it inspected, without detaching, when it refuses', async () => {
+    // given two tabs that both match and both have a focused editable field
+    const targets = [{ url: 'https://a.example/login' }, { url: 'https://a.example/signup' }]
+    const chrome = fakeChrome({ targets, focus: password, navigatesOn: 'never' })
+
+    // when the fill can't tell them apart
+    const outcome = await fillSecretIntoFocusedField({
+      cdpUrl: chrome.cdpUrl,
+      value: 'x',
+      submit: false,
+      url: 'https://a.example',
+    })
+
+    // then each inspected session's handles were released, and no session was detached
+    expect(outcome).toMatchObject({ status: 'refused' })
+    const released = chrome.calls.filter((c) => c.method === 'Runtime.releaseObjectGroup')
+    expect(released.map((c) => [c.sessionId, c.params['objectGroup']])).toEqual([
+      ['S:t0', FILL_OBJECT_GROUP],
+      ['S:t1', FILL_OBJECT_GROUP],
+    ])
+    const handles = chrome.calls.filter((c) => c.method === 'Runtime.evaluate' && c.params['returnByValue'] !== true)
+    expect(handles.every((c) => c.params['objectGroup'] === FILL_OBJECT_GROUP)).toBe(true)
+    expect(chrome.calls.map((c) => c.method)).not.toContain('Target.detachFromTarget')
   })
 
   test('asks for a url when several tabs are open, and uses the one it names', async () => {
