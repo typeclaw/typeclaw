@@ -43,6 +43,7 @@ import {
   type PrVerdictActivityBridge,
   type SubagentCompletionBridge,
 } from '@/channels'
+import { MANAGED_WEBHOOK_ROUTE } from '@/channels/adapters/github/managed-path'
 import { LegacyBackgroundHandoffReader } from '@/channels/background-handoff'
 import { BackgroundObligationStore } from '@/channels/background-obligations'
 import { InboundJournal } from '@/channels/inbound-journal'
@@ -96,7 +97,7 @@ import { createStream, type Stream } from '@/stream'
 import { createTui as createTuiDefault, type TuiOptions } from '@/tui'
 import { createTunnelManager, type TunnelManager, type TunnelManagerOptions } from '@/tunnels'
 import { setActiveTunnelManager } from '@/tunnels/active'
-import { runtimeTunnels } from '@/typevault/prompt-tunnel'
+import { promptTunnelRoutePath, runtimeTunnels } from '@/typevault/prompt-tunnel'
 import { deliverChannelWakes } from '@/watches/channel'
 import { WakeDispatcher, renderWatchReminder } from '@/watches/delivery'
 import { createBundledProbeRegistry, createProbeRunner } from '@/watches/runner'
@@ -496,6 +497,10 @@ async function startAgentRuntime(
     resolveChannelUpstreamPort: (name) => {
       if (name === 'github') return getConfig().channels.github?.webhookPort ?? null
       return null
+    },
+    resolveRoutePath: (tunnel) => {
+      if (tunnel.for.kind === 'channel' && tunnel.for.name === 'github') return MANAGED_WEBHOOK_ROUTE
+      return promptTunnelRoutePath(getConfig(), tunnel)
     },
   })
   setActiveTunnelManager(tunnelManager)

@@ -3,7 +3,7 @@ import { describe, expect, test } from 'bun:test'
 import type { TunnelConfig } from '@/tunnels'
 import type { TunnelState } from '@/tunnels/types'
 
-import { promptTunnelStatus, runtimeTunnels, typevaultPromptTunnel } from './prompt-tunnel'
+import { promptTunnelRoutePath, promptTunnelStatus, runtimeTunnels, typevaultPromptTunnel } from './prompt-tunnel'
 
 const PROMPT_PORT = 9100
 
@@ -155,5 +155,42 @@ describe('typevault prompt tunnel status', () => {
     const disabled = { typevault: { enabled: false, promptPort: PROMPT_PORT }, tunnels: [] }
 
     expect(promptTunnelStatus(disabled, () => null)).toEqual({ status: 'tunnel-missing' })
+  })
+})
+
+describe('promptTunnelRoutePath', () => {
+  const manualApp: TunnelConfig = {
+    name: 'docs',
+    provider: 'cloudflare-quick',
+    for: { kind: 'manual' },
+    upstreamPort: PROMPT_PORT,
+  }
+
+  test('a disabled vault leaves a manual app on the prompt port with its whole host', () => {
+    // given
+    const config = { typevault: { enabled: false, promptPort: PROMPT_PORT }, tunnels: [webhook, manualApp] }
+
+    // when
+    const paths = runtimeTunnels(config).map((tunnel) => promptTunnelRoutePath(config, tunnel))
+
+    // then
+    expect(paths).toEqual([undefined, undefined])
+  })
+
+  test("an enabled vault leaves an operator's manual app on the prompt port with its whole host", () => {
+    // given
+    const config = { typevault: { enabled: true, promptPort: PROMPT_PORT }, tunnels: [webhook, manualApp] }
+
+    // when
+    const paths = runtimeTunnels(config).map((tunnel) => promptTunnelRoutePath(config, tunnel))
+
+    // then
+    expect(paths).toEqual([undefined, undefined])
+  })
+
+  test('an enabled vault narrows only its own secret-page tunnel to the page route', () => {
+    const config = { typevault: { enabled: true, promptPort: PROMPT_PORT }, tunnels: [webhook] }
+
+    expect(runtimeTunnels(config).map((tunnel) => promptTunnelRoutePath(config, tunnel))).toEqual([undefined, '^/r/'])
   })
 })

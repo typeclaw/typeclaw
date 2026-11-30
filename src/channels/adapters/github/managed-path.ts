@@ -8,6 +8,9 @@ import { basename, resolve } from 'node:path'
 // retiring them.
 const MARKER_PREFIX = '/typeclaw/v1/github/'
 
+// Ingress path regex for the webhook on a quick tunnel shared with other services.
+export const MANAGED_WEBHOOK_ROUTE = `^${MARKER_PREFIX}`
+
 export function buildManagedPath(agentId: string): string {
   const safe = sanitizeAgentId(agentId)
   return `${MARKER_PREFIX}${safe}`
