@@ -69,6 +69,8 @@ PAT brokerage deliberately excludes shapes where the destination cannot be enfor
 }
 ```
 
+On start the adapter resolves the App's bot account (`slug[bot]`). That lookup is an unauthenticated GitHub API call, which shares the host IP's limit of 60 per hour with every agent and process on the host. The first successful result is saved in `.typeclaw/github-app/self.json`, a runtime-private directory model tools cannot read or write, and reused on later starts as long as the App ID and slug match. Restarting several agents on one host therefore no longer depends on that limit. If the first start finds the limit exhausted, the adapter retries until the lookup succeeds, and brokered `git`/`gh` stays unavailable in the meantime.
+
 #### App permissions
 
 Set these under **Settings → Developer settings → GitHub Apps → your app → Permissions & events → Repository permissions**. Rows are in the same alphabetical order as that page, and the labels match its wording. Leave everything not listed at **No access**.
