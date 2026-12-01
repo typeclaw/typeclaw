@@ -58,13 +58,13 @@ Topic frontmatter has an optional `kind` field: `belief | procedure | environmen
 
 `createDreamingSubagent` (`src/bundled-plugins/memory/dreaming.ts`) builds the subagent; the `handler` is the orchestrator. The order of operations is load-bearing — each step depends on the previous one's on-disk state.
 
-1. **Collect undreamed fragments.** Load `.dreaming-state.json` (per-day dreamed-id sets), scan every daily stream, subtract the dreamed ids. **If nothing is undreamed, skip entirely** — no LLM call, no cost.
+1. **Collect undreamed fragments.** Load `.dreaming-state.json` (per-day dreamed-id sets), scan every daily stream, subtract the dreamed ids. **If nothing is undreamed, skip entirely** — no LLM call, no cost. Take the oldest-first prefix that fits a 32 KiB inline budget. A fragment over 16 KiB is left out of dreaming: never shown partially, never marked dreamed, so fragment GC never drops it and it stays in the stream and retrieval as written. The rest stays undreamed for the next run.
 2. **Snapshot shards + build the strength table.** `captureShardSnapshot` records byte-exact copies of every shard — this is the rollback anchor. `loadTopicStrengths` builds the per-topic strength table fed to the subagent.
-3. **Run the LLM.** The subagent reads shards + the undreamed tail, consolidates, and writes only changed shards (`write` / `delete_topic_shard`).
+3. **Run the LLM.** The runtime inlines the batch's fragment events into the user prompt, so the subagent never reads stream files (on busy agents they are mostly logger watermarks, and hunting ids through them tripped the loop guard). It reads shards, consolidates, and writes only changed shards (`write` / `delete_topic_shard`).
 4. **Citation-superset check** (see below). On violation, revert and bail.
 5. **Recompute frontmatter.** The runtime — not the LLM — owns `cites` / `days` / `lastReinforced`, re-derived from the body's citations every run. The subagent is told not to bother getting them right.
 6. **Sync vectors.** `syncTopicVectorsFromSnapshotDiff` re-embeds only the changed shards into the vector store (snapshot diff = which files changed); failure is non-fatal ("index will be repaired on next startup").
-7. **Advance dreamed-ids.** Mark every fragment shown this run as dreamed and persist. This is what guarantees a fragment is never re-consolidated.
+7. **Advance dreamed-ids.** Mark every fragment inlined this run as dreamed and persist; deferred fragments stay undreamed. This is what guarantees a fragment is never re-consolidated.
 8. **Compact streams + GC fragments** (see below).
 9. **Commit.** `commitMemorySnapshot` force-adds the gitignored `memory/` artifacts and commits with an auto-generated `dream: <summary> <emoji>` message, then sets `skip-worktree` so the human's `git status` stays clean.
 
