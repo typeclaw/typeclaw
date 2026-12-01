@@ -1,10 +1,15 @@
 const SLACK_API_BASE = 'https://slack.com/api'
 
-// Declaring a Slack app as an agent (manifest `features.agent_view`) grants
-// this scope; it is what makes Slack label the bot AGENT instead of APP.
+// Both Agent View and legacy Assistant View use this scope.
 export const SLACK_AGENT_SCOPE = 'assistant:write'
 
 export type SlackAgentSessionStatus = 'processing' | 'active'
+
+export class SlackStatusApiError extends Error {
+  constructor(readonly code: string) {
+    super(code)
+  }
+}
 
 // Status calls sit on the typing FIFO that outbound sends await, and the probe
 // sits on adapter start, so a stalled Slack request must not hold either. The
@@ -69,5 +74,8 @@ async function postSlackStatus(
     body: new URLSearchParams({ channel_id: args.chat, thread_ts: args.threadTs, status: args.status }).toString(),
   })
   const raw = (await response.json().catch(() => ({}))) as { ok?: boolean; error?: string }
-  if (raw.ok !== true) throw new Error(raw.error ?? `${method} HTTP ${response.status}`)
+  if (raw.ok !== true) {
+    if (typeof raw.error === 'string') throw new SlackStatusApiError(raw.error)
+    throw new Error(`${method} HTTP ${response.status}`)
+  }
 }

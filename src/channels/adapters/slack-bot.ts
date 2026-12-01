@@ -58,6 +58,8 @@ import {
   fetchSlackAgentMode,
   setSlackAgentSessionStatus,
   setSlackAssistantStatus,
+  SLACK_AGENT_REQUEST_TIMEOUT_MS,
+  SlackStatusApiError,
   type SlackAgentSessionStatus,
 } from './slack-bot-agent-session'
 import { createSlackAuthorResolver, type SlackAuthorResolver } from './slack-bot-author-resolver'
@@ -476,21 +478,50 @@ export type SlackTypingTracker = {
 // its own bounded call so agent mode never waits on the SDK's unbounded one.
 export type SlackAgentSessionStatusSetter = {
   enabled: () => boolean
+  downgraded?: () => boolean
   setStatus: (chat: string, threadTs: string, status: SlackAgentSessionStatus) => Promise<void>
   fallback: (chat: string, threadTs: string, status: string) => Promise<void>
+  handleNotAuthorized?: (chat: string) => Promise<boolean>
 }
 
 export function createSlackTypingTracker(deps: {
   client: Pick<SlackBotClient, 'setAssistantStatus'>
   logger: SlackBotAdapterLogger
   agentSession?: SlackAgentSessionStatusSetter
-}): SlackTypingTracker {
+}): SlackTypingTracker & { isAgentProcessing: (chat: string, threadTs: string) => boolean } {
   const { client, logger, agentSession } = deps
+  const processing = new Set<string>()
+  const threadKey = (chat: string, threadTs: string) => `${chat}\x00${threadTs}`
   const send = async (chat: string, threadTs: string, status: string): Promise<void> => {
+    const key = threadKey(chat, threadTs)
+    if (agentSession?.downgraded?.()) {
+      if (!processing.has(key)) {
+        await agentSession.fallback(chat, threadTs, status)
+      } else if (status === '') {
+        // Slack won't clear a previously accepted processing status when we
+        // switch APIs. Finish it without starting or refreshing sessions.
+        try {
+          await agentSession.setStatus(chat, threadTs, 'active')
+        } finally {
+          processing.delete(key)
+        }
+      }
+      return
+    }
     if (agentSession?.enabled()) {
+      if (status === '') processing.delete(key)
       try {
         await agentSession.setStatus(chat, threadTs, status === '' ? 'active' : 'processing')
+        if (status !== '') processing.add(key)
       } catch (err) {
+        if (
+          err instanceof SlackStatusApiError &&
+          err.code === 'not_authorized' &&
+          (await agentSession.handleNotAuthorized?.(chat))
+        ) {
+          await agentSession.fallback(chat, threadTs, status)
+          return
+        }
         // In Agent View, `assistant.threads.setStatus` opens the thread it
         // targets. A flat DM's status is anchored on the inbound message while
         // the reply posts top-level, so the fallback would open a thread the
@@ -513,7 +544,7 @@ export function createSlackTypingTracker(deps: {
   let nextCallId = 0
 
   const enqueue = (chat: string, threadTs: string, status: string): Promise<void> => {
-    const key = `${chat}\x00${threadTs}`
+    const key = threadKey(chat, threadTs)
     const callId = nextCallId++
     // queue depth BEFORE this call is added — tells us whether the FIFO is
     // back-pressuring (depth>0) or this call gets to fly straight to Slack.
@@ -544,6 +575,7 @@ export function createSlackTypingTracker(deps: {
   }
 
   return {
+    isAgentProcessing: (chat, threadTs) => processing.has(threadKey(chat, threadTs)),
     setStatus: (chat, threadTs, status) => enqueue(chat, threadTs, status),
     clearAfterSend: async (chat, threadTs) => {
       if (threadTs === null || threadTs === undefined || threadTs === '') return
@@ -617,7 +649,7 @@ type SlackHistoryResponse = {
 type SlackConversationInfoResponse = {
   ok: boolean
   error?: string
-  channel?: { num_members?: number }
+  channel?: { num_members?: number; is_member?: boolean }
 }
 
 type SlackConversationsListChannel = {
@@ -786,6 +818,7 @@ async function slackApi<T>(
   token: string,
   method: string,
   fields: Record<string, string>,
+  signal?: AbortSignal,
 ): Promise<SlackApiResult<T>> {
   const body = new URLSearchParams(fields)
   let raw: { ok?: boolean; error?: string }
@@ -794,6 +827,7 @@ async function slackApi<T>(
       method: 'POST',
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/x-www-form-urlencoded; charset=utf-8' },
       body: body.toString(),
+      signal,
     })
     raw = (await response.json()) as { ok?: boolean; error?: string }
   } catch (err) {
@@ -1493,7 +1527,8 @@ export function createSlackBotAdapter(options: SlackBotAdapterOptions): SlackBot
   let listener: SlackBotListener | null = null
   let botUserId: string | null = null
   let teamId: string | null = null
-  let agentMode = false
+  let agentMode: 'off' | 'candidate' | 'unavailable' = 'off'
+  const agentModeUnavailable = () => agentMode === 'unavailable'
   let socketConnected = false
   let started = false
   let inflightInbounds = 0
@@ -1520,11 +1555,34 @@ export function createSlackBotAdapter(options: SlackBotAdapterOptions): SlackBot
     client,
     logger,
     agentSession: {
-      enabled: () => agentMode,
+      enabled: () => agentMode === 'candidate',
+      downgraded: agentModeUnavailable,
       setStatus: (chat, threadTs, status) =>
         setSlackAgentSessionStatus(options.token, fetchImpl, { chat, threadTs, status }),
       fallback: (chat, threadTs, status) =>
         setSlackAssistantStatus(options.token, fetchImpl, { chat, threadTs, status }),
+      handleNotAuthorized: async (chat) => {
+        if (agentModeUnavailable()) return true
+        // Slack uses the same error when the bot hasn't joined a channel.
+        // A denial in a DM or a confirmed joined channel rules that out.
+        if (!chat.startsWith('D')) {
+          const info = await slackApi<SlackConversationInfoResponse>(
+            fetchImpl,
+            options.token,
+            'conversations.info',
+            { channel: chat },
+            AbortSignal.timeout(SLACK_AGENT_REQUEST_TIMEOUT_MS),
+          )
+          if (agentModeUnavailable()) return true
+          if (agentMode !== 'candidate') return false
+          if (!info.ok || info.value.channel?.is_member !== true) return false
+        }
+        agentMode = 'unavailable'
+        logger.warn(
+          '[slack-bot] agent mode off: Slack rejected agent sessions (not_authorized); using assistant status',
+        )
+        return true
+      },
     },
   })
 
@@ -1805,11 +1863,14 @@ export function createSlackBotAdapter(options: SlackBotAdapterOptions): SlackBot
       }
       // A failed probe keeps the plain-app behavior rather than failing start:
       // agent mode only adds UX on top of a working adapter.
-      agentMode = await fetchSlackAgentMode(options.token, fetchImpl).catch((err: unknown) => {
-        logger.warn(`[slack-bot] agent mode probe failed; running as a plain app: ${describeError(err)}`)
-        return false
-      })
-      logger.info(`[slack-bot] agent mode ${agentMode ? 'on' : 'off'}`)
+      if (!agentModeUnavailable()) {
+        const hasScope = await fetchSlackAgentMode(options.token, fetchImpl).catch((err: unknown) => {
+          logger.warn(`[slack-bot] agent mode probe failed; running as a plain app: ${describeError(err)}`)
+          return false
+        })
+        agentMode = hasScope ? 'candidate' : 'off'
+        logger.info(`[slack-bot] agent mode ${hasScope ? 'unverified (assistant:write granted)' : 'off'}`)
+      }
 
       listener =
         options.createListener?.(client, options.appToken) ??
@@ -1887,6 +1948,11 @@ export function createSlackBotAdapter(options: SlackBotAdapterOptions): SlackBot
       listener.on('slack_event', (args) => {
         if (!isAgentSessionStopped(args)) return
         args.ack()
+        if (agentMode !== 'candidate') {
+          const chat = stringField(args.event, 'channel')
+          const threadTs = stringField(args.event, 'thread_ts')
+          if (chat === null || threadTs === null || !typingTracker.isAgentProcessing(chat, threadTs)) return
+        }
         inflightInbounds++
         const eventId = typeof args.body?.event_id === 'string' ? args.body.event_id : undefined
         void handleAgentSessionStopped(args.event, eventId).finally(() => {

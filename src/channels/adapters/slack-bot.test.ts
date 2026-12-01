@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -166,11 +166,32 @@ describe('createSlackBotAdapter', () => {
     expect(adapter.isConnected()).toBe(false)
   })
 
-  test('an agent-enabled token drives typing through agent sessions', async () => {
-    // given a token whose auth.test reports assistant:write
+  test.each([
+    { scenario: 'supported', chat: 'D0DM', reject: false, member: false, disabled: false },
+    { scenario: 'DM denial', chat: 'D0DM', reject: true, member: false, disabled: true },
+    { scenario: 'joined channel denial', chat: 'C0CHANNEL', reject: true, member: true, disabled: true },
+    { scenario: 'unjoined channel denial', chat: 'C0CHANNEL', reject: true, member: false, disabled: false },
+    {
+      scenario: 'DM denial while another thread is processing',
+      chat: 'D0DM',
+      reject: true,
+      member: false,
+      disabled: true,
+      overlap: true,
+    },
+  ])('routes later typing and native Stop after $scenario', async ({ chat, reject, member, disabled, overlap }) => {
     const listener = new FakeSlackBotListener()
-    const calls: Array<{ url: string; body: string }> = []
+    const sessionCalls: Array<{ chat: string | null; thread: string | null; status: string | null }> = []
+    const assistantCalls: Array<string | null> = []
+    let sdkStatusCalls = 0
+    let statusTimedOut = false
+    const warnings: string[] = []
     const router = lifecycleRouter()
+    const stopped: string[] = []
+    router.executeCommand = async (key, command) => {
+      stopped.push(key.thread ?? key.chat)
+      return { kind: 'unknown-command', name: command }
+    }
     let typing: TypingCallback | undefined
     router.registerTyping = (_adapter, callback) => {
       typing = callback
@@ -180,41 +201,122 @@ describe('createSlackBotAdapter', () => {
       configRef: () => channelsSchema.parse({ 'slack-bot': {} })['slack-bot']!,
       token: 'xoxb-test',
       appToken: 'xapp-test',
-      logger: { info: () => {}, warn: () => {}, error: () => {} },
+      logger: { info: () => {}, warn: (message) => warnings.push(message), error: () => {} },
       fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
-        calls.push({ url: String(url), body: String(init?.body ?? '') })
-        return new Response('{"ok":true}', { headers: { 'x-oauth-scopes': 'assistant:write,chat:write' } })
+        const method = new URL(String(url)).pathname
+        const body = new URLSearchParams(String(init?.body ?? ''))
+        if (method === '/api/auth.test') {
+          return new Response('{"ok":true}', { headers: { 'x-oauth-scopes': 'assistant:write,chat:write' } })
+        }
+        if (method === '/api/agents.sessions.setStatus') {
+          sessionCalls.push({ chat: body.get('channel_id'), thread: body.get('thread_ts'), status: body.get('status') })
+          return Response.json(
+            reject && body.get('thread_ts') === '1.000100' ? { ok: false, error: 'not_authorized' } : { ok: true },
+          )
+        }
+        if (method === '/api/conversations.info') {
+          return Response.json({ ok: true, channel: { is_member: member } })
+        }
+        if (method === '/api/assistant.threads.setStatus') {
+          assistantCalls.push(body.get('status'))
+          if (disabled && body.get('thread_ts') === '2.000100' && body.get('status') === 'is typing...') {
+            const signal = init?.signal
+            if (!signal) throw new Error('Downgraded status had no deadline')
+            return await new Promise<Response>((_resolve, reject) => {
+              signal.addEventListener(
+                'abort',
+                () => {
+                  statusTimedOut = signal.reason?.name === 'TimeoutError'
+                  reject(signal.reason)
+                },
+                { once: true },
+              )
+            })
+          }
+        }
+        return Response.json({ ok: true })
       }) as unknown as typeof fetch,
       createClient: () =>
         ({
           login: async () => {},
           testAuth: async () => ({ user_id: 'U0123456789', team_id: 'T0123456789' }),
           setAssistantStatus: async () => {
-            throw new Error('legacy status must not be used in agent mode')
+            sdkStatusCalls++
           },
         }) as unknown as SlackBotClient,
       createListener: () => listener as unknown as SlackBotListener,
     })
     await adapter.start()
 
-    // when a DM turn ticks
-    await typing!({
+    if (!typing) throw new Error('Slack typing callback not registered')
+    const processing = {
+      adapter: 'slack-bot',
+      workspace: 'T0123456789',
+      chat: 'C0BUSY',
+      thread: '3.000100',
+    } as const
+    if (overlap) await typing({ ...processing, phase: 'tick' })
+    await typing({
+      adapter: 'slack-bot',
+      workspace: chat === 'D0DM' ? '@dm' : 'T0123456789',
+      chat,
+      thread: chat === 'D0DM' ? null : '1.000100',
+      typingThread: '1.000100',
+      phase: 'tick',
+    })
+    const later = {
       adapter: 'slack-bot',
       workspace: '@dm',
       chat: 'D0DM',
       thread: null,
-      typingThread: '1.000100',
-      phase: 'tick',
-    })
-
-    // then the session goes processing on the inbound message
-    const status = calls.find((c) => c.url.endsWith('/agents.sessions.setStatus'))
-    expect(Object.fromEntries(new URLSearchParams(status!.body))).toEqual({
-      channel_id: 'D0DM',
-      thread_ts: '1.000100',
-      status: 'processing',
-    })
+      typingThread: '2.000100',
+    } as const
+    let acks = 0
+    const clickStop = (chat: string, thread: string, eventId: string) =>
+      listener.emit('slack_event', {
+        ack: () => acks++,
+        body: { event_id: eventId },
+        event: { type: 'agent_session_stopped', channel: chat, thread_ts: thread, user: 'U0TEST' },
+      })
+    if (overlap) {
+      await typing({ ...processing, phase: 'tick' })
+      clickStop(processing.chat, processing.thread, 'EvProcessing')
+      await typing({ ...processing, phase: 'stop' })
+      clickStop(processing.chat, processing.thread, 'EvAfterClear')
+    }
+    if (disabled) {
+      const realTimeout = AbortSignal.timeout
+      const deadline = spyOn(AbortSignal, 'timeout').mockImplementationOnce(() => realTimeout(0))
+      try {
+        await Promise.all([typing({ ...later, phase: 'tick' }), typing({ ...later, phase: 'stop' })])
+      } finally {
+        deadline.mockRestore()
+      }
+      clickStop(later.chat, later.typingThread, 'EvLater')
+    } else {
+      await typing({ ...later, phase: 'tick' })
+      clickStop(later.chat, later.typingThread, 'EvLater')
+      await typing({ ...later, phase: 'stop' })
+    }
     await adapter.stop()
+
+    expect(sessionCalls).toEqual([
+      ...(overlap ? [{ chat: processing.chat, thread: processing.thread, status: 'processing' }] : []),
+      { chat, thread: '1.000100', status: 'processing' },
+      ...(overlap ? [{ chat: processing.chat, thread: processing.thread, status: 'active' }] : []),
+      ...(disabled
+        ? []
+        : [
+            { chat: later.chat, thread: later.typingThread, status: 'processing' },
+            { chat: later.chat, thread: later.typingThread, status: 'active' },
+          ]),
+    ])
+    expect(assistantCalls).toEqual(disabled ? ['is typing...', 'is typing...', ''] : reject ? ['is typing...'] : [])
+    expect(sdkStatusCalls).toBe(0)
+    expect(statusTimedOut).toBe(disabled)
+    expect(warnings.filter((message) => message.includes('not_authorized'))).toHaveLength(reject ? 1 : 0)
+    expect(stopped).toEqual(overlap ? [processing.thread] : disabled ? [] : [later.chat])
+    expect(acks).toBe(overlap ? 3 : 1)
   })
 
   test('a failed agent-mode probe still starts the adapter as a plain app', async () => {
@@ -3351,7 +3453,10 @@ describe('createAgentSessionStoppedHandler', () => {
       token: 'xoxb-test',
       appToken: 'xapp-test',
       logger: { info: () => {}, warn: () => {}, error: () => {} },
-      fetchImpl: (async () => new Response('{"ok":true}')) as unknown as typeof fetch,
+      fetchImpl: Object.assign(
+        async () => Response.json({ ok: true }, { headers: { 'x-oauth-scopes': 'assistant:write,chat:write' } }),
+        { preconnect: fetch.preconnect },
+      ),
       createClient: () =>
         ({
           login: async () => {},
