@@ -5,9 +5,12 @@ import { join } from 'node:path'
 
 import { install } from '@sinonjs/fake-timers'
 
+import { createDiscordMissedInboundCallback } from './adapters/discord-bot'
+import { createSlackMissedInboundCallback } from './adapters/slack-bot'
 import { CATCH_UP_HEARTBEAT_MS, CHAT_CATCH_UP_MAX_AGE_MS, createInboundCatchUp } from './catch-up'
 import { readLastAlive, writeLastAlive } from './last-alive'
-import type { InboundMessage } from './types'
+import { channelsSchema } from './schema'
+import type { ChannelKey, InboundMessage } from './types'
 
 const dirs: string[] = []
 afterEach(async () => {
@@ -39,6 +42,92 @@ function inbound(id: string, ts = at - 1000): InboundMessage {
   }
 }
 const logger = { info: (_message: string) => {}, warn: (_message: string) => {} }
+
+test.each([
+  { adapter: 'discord-bot', status: 403, code: 50001, retry: false },
+  { adapter: 'discord-bot', status: 404, code: 10003, retry: false },
+  { adapter: 'discord-bot', status: 429, retry: true },
+  { adapter: 'discord-bot', status: 503, retry: true },
+  { adapter: 'discord-bot', status: 0, retry: true },
+  { adapter: 'slack-bot', status: 200, code: 'not_in_channel', retry: false },
+  { adapter: 'slack-bot', status: 200, code: 'channel_not_found', retry: false },
+  { adapter: 'slack-bot', status: 200, code: 'thread_not_found', retry: false },
+  { adapter: 'slack-bot', status: 200, code: 'channel_is_limited_access', retry: false },
+  { adapter: 'slack-bot', status: 429, code: 'ratelimited', retry: true },
+  { adapter: 'slack-bot', status: 503, code: 'channel_not_found', retry: true },
+  { adapter: 'slack-bot', status: 0, retry: true },
+] as const)('catch-up retries only retryable history failures: %j', async (failure) => {
+  const dir = await directory()
+  const { adapter, status, retry } = failure
+  const code = 'code' in failure ? failure.code : undefined
+  const config = channelsSchema.parse({ 'discord-bot': {}, 'slack-bot': {} })[adapter]
+  if (!config) throw new Error('missing test adapter config')
+  const thread = code === 'thread_not_found' ? '1.000001' : null
+  const target: ChannelKey = { adapter, workspace: 'workspace', chat: 'unavailable', thread }
+  const warnings: string[] = []
+  const log = { ...logger, warn: (message: string) => warnings.push(message), error: logger.warn }
+  let requests = 0
+  let readableRequests = 0
+  let botUserId = 'bot'
+  const fetchImpl = Object.assign(
+    async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input).endsWith('conversations.list'))
+        return Response.json({ ok: true, channels: thread === null ? [{ id: target.chat, is_member: true }] : [] })
+      if (new URLSearchParams(String(init?.body)).get('channel') === 'readable') {
+        readableRequests++
+        return Response.json({ ok: true, messages: [] })
+      }
+      requests++
+      if (status === 0) throw new Error('connection reset')
+      return Response.json(adapter === 'discord-bot' ? { code } : { ok: false, error: code }, { status })
+    },
+    { preconnect: fetch.preconnect },
+  )
+  const deps = {
+    token: 'test-token',
+    logger: log,
+    configRef: () => config,
+    targets: async () => (code === 'channel_is_limited_access' ? [target, { ...target, chat: 'readable' }] : [target]),
+    fetchImpl,
+  }
+  const callback =
+    adapter === 'discord-bot'
+      ? createDiscordMissedInboundCallback({ ...deps, botUserIdRef: () => botUserId, room: async () => undefined })
+      : createSlackMissedInboundCallback({
+          ...deps,
+          identity: () => ({ teamId: 'workspace', botUserId }),
+          selfAliases: () => [],
+        })
+  const start = () => {
+    const catchUp = createInboundCatchUp({ agentDir: dir, route: async () => ({ kind: 'observed' }), logger: log })
+    catchUp.register(adapter, callback)
+    return catchUp
+  }
+  const first = start()
+  try {
+    await first.run(adapter)
+    expect(requests).toBe(1)
+    if (code === 'channel_is_limited_access') expect(readableRequests).toBe(1)
+    first.disconnect(adapter)
+    await first.run(adapter)
+    expect(requests).toBe(retry ? 2 : 1)
+  } finally {
+    await first.stop()
+  }
+  const restarted = start()
+  try {
+    await restarted.run(adapter)
+    expect(requests).toBe(retry ? 3 : 1)
+    if (!retry) expect(warnings).toHaveLength(1)
+    if (!retry) {
+      botUserId = 'replacement-bot'
+      await restarted.run(adapter)
+      expect(requests).toBe(2)
+    }
+  } finally {
+    await restarted.stop()
+  }
+})
 
 describe('missed inbound catch-up', () => {
   test('composes watermark, listing, filtering and the unchanged inbound route', async () => {

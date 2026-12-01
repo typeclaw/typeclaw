@@ -1723,6 +1723,72 @@ test('catch-up reuses durable live admission and leaves ambient chatter observed
   }
 })
 
+test('live inbound restores an excluded catch-up target without replacing its session', async () => {
+  const agentDir = await tempDir()
+  const { router, sessions } = makeRouter(agentDir, { nowRef: { value: FIXED_INBOUND_TS + 1000 } })
+  let readable = false
+  const attempts: string[] = []
+  router.registerMissedInbound('discord-bot', async (_since, forAccount) => {
+    const scope = forAccount('proof-account')
+    for (const key of await router.catchUpTargets('discord-bot')) {
+      if (scope.isExcluded(key)) continue
+      attempts.push(key.chat)
+      if (!readable) await scope.beginRead(key)('http 403')
+    }
+    return []
+  })
+  try {
+    expect((await router.route(inbound())).kind).toBe('accepted')
+    await router.catchUp('discord-bot')
+    await router.catchUp('discord-bot')
+    expect(attempts).toEqual(['c1'])
+
+    readable = true
+    expect((await router.route(inbound())).kind).toBe('accepted')
+    await router.catchUp('discord-bot')
+    expect(attempts).toEqual(['c1', 'c1'])
+    expect(sessions).toHaveLength(1)
+  } finally {
+    await router.stop()
+    await rm(agentDir, { recursive: true, force: true })
+  }
+})
+
+test('live inbound keeps catch-up eligible when a pending history read returns an older denial', async () => {
+  const agentDir = await tempDir()
+  const { router } = makeRouter(agentDir, { nowRef: { value: FIXED_INBOUND_TS + 1000 } })
+  const entered = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  let attempts = 0
+  router.registerMissedInbound('discord-bot', async (_since, forAccount) => {
+    const scope = forAccount('proof-account')
+    for (const key of await router.catchUpTargets('discord-bot')) {
+      if (scope.isExcluded(key)) continue
+      if (++attempts === 1) {
+        const exclude = scope.beginRead(key)
+        entered.resolve()
+        await release.promise
+        await exclude('http 403')
+      }
+    }
+    return []
+  })
+  try {
+    await router.route(inbound())
+    const pending = router.catchUp('discord-bot')
+    await entered.promise
+    expect((await router.route(inbound())).kind).toBe('accepted')
+    release.resolve()
+    await pending
+    await router.catchUp('discord-bot')
+    expect(attempts).toBe(2)
+  } finally {
+    release.resolve()
+    await router.stop()
+    await rm(agentDir, { recursive: true, force: true })
+  }
+})
+
 // Returns the notice's own fence offsets so a caller rendering two notices can
 // assert they are disjoint. Without that, a single `---` shared between adjacent
 // notices satisfies both as closer and opener, and each looks complete on its

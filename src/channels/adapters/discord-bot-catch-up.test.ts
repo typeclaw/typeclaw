@@ -6,6 +6,7 @@ import { createDiscordMissedInboundCallback } from './discord-bot'
 
 const logger = { info: (_message: string) => {}, warn: (_message: string) => {}, error: (_message: string) => {} }
 const config = channelsSchema.parse({ 'discord-bot': {} })['discord-bot']!
+const scope = () => ({ isExcluded: () => false, beginRead: () => async () => {} })
 
 test('Discord catch-up reads watched thread history with live classification and later self activity', async () => {
   const calls: string[] = []
@@ -37,7 +38,7 @@ test('Discord catch-up reads watched thread history with live classification and
       ])
     }) as typeof fetch,
   })
-  const items = await callback(Date.parse('2026-10-15T12:00:00Z'))
+  const items = await callback(Date.parse('2026-10-15T12:00:00Z'), scope)
   expect(calls).toEqual(['https://discord.com/api/v10/channels/thread/messages?limit=100'])
   expect(items).toHaveLength(1)
   expect(items[0]?.message).toMatchObject({
@@ -75,6 +76,6 @@ test('Discord catch-up bounds calls and does not enumerate unwatched channels', 
       { preconnect: fetch.preconnect },
     ),
   })
-  expect(await callback(0)).toEqual([])
+  expect(await callback(0, scope)).toEqual([])
   expect(calls).toBe(CATCH_UP_CONVERSATION_LIMIT)
 })

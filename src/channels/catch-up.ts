@@ -1,7 +1,7 @@
 import { describeError } from './describe-error'
-import { readLastAlive, writeLastAlive } from './last-alive'
+import { readCatchUpExclusions, readLastAlive, writeCatchUpExclusions, writeLastAlive } from './last-alive'
 import type { AdapterId } from './schema'
-import type { InboundMessage, RouteReceipt } from './types'
+import { channelKeyId, type ChannelKey, type InboundMessage, type RouteReceipt } from './types'
 
 export const CHAT_CATCH_UP_MAX_AGE_MS = 15 * 60 * 1000
 export const CATCH_UP_HEARTBEAT_MS = 30 * 1000
@@ -13,7 +13,18 @@ export type MissedInbound = {
   // classification drops. Slack's reply-routing anchor is NOT this scope.
   readonly latestTs: number
 }
-export type ListMissedInbound = (since: number) => Promise<readonly MissedInbound[]>
+export type CatchUpScope = {
+  readonly isExcluded: (key: ChannelKey) => boolean
+  readonly beginRead: (key: ChannelKey) => (reason: string) => Promise<void>
+}
+export type ListMissedInbound = (
+  since: number,
+  forAccount: (accountIdentity: string) => CatchUpScope,
+) => Promise<readonly MissedInbound[]>
+
+function exclusionId(accountIdentity: string, key: ChannelKey): string {
+  return JSON.stringify([accountIdentity, channelKeyId(key)])
+}
 
 export function createInboundCatchUp(options: {
   agentDir: string
@@ -22,6 +33,44 @@ export function createInboundCatchUp(options: {
   now?: () => number
 }) {
   const now = options.now ?? Date.now
+  // Catch-up exclusions are independent of session mappings and the replay watermark.
+  // Serialize file updates, not history requests, so live routing never waits on the API.
+  const createExclusions = (adapter: AdapterId) => {
+    let keys: Set<string> | undefined
+    let lane = Promise.resolve()
+    const update = (change: (keys: Set<string>) => boolean): Promise<void> => {
+      const task = lane.then(async () => {
+        keys ??= await readCatchUpExclusions(options.agentDir, adapter)
+        const next = new Set(keys)
+        if (!change(next)) return
+        await writeCatchUpExclusions(options.agentDir, adapter, next)
+        keys = next
+      })
+      lane = task.catch(() => undefined)
+      return task
+    }
+    return {
+      load: () => (keys === undefined ? update(() => false) : lane),
+      has: (id: string) => keys?.has(id) ?? false,
+      add: async (id: string, reason: string, current: () => boolean) => {
+        let added = false
+        await update((next) => {
+          if (!current() || next.has(id)) return false
+          next.add(id)
+          added = true
+          return true
+        })
+        if (added) options.logger.warn(`[channels] catch-up excluded ${id}: ${reason}; resumes on live inbound`)
+      },
+      remove: (ids: readonly string[]) =>
+        update((next) => {
+          let removed = false
+          for (const id of ids) if (next.delete(id)) removed = true
+          return removed
+        }),
+    }
+  }
+  const exclusions = new Map<AdapterId, ReturnType<typeof createExclusions>>()
   // Admission dedup is durable in the router journal. Observation has no
   // journal row, so retain those live receipts for the chat replay window.
   const observed = new Map<string, number>()
@@ -45,6 +94,7 @@ export function createInboundCatchUp(options: {
       healthy: boolean
       since: Promise<number | null>
       lane: Promise<void>
+      pendingReads?: Map<string, object>
     }
   >()
 
@@ -58,7 +108,25 @@ export function createInboundCatchUp(options: {
       if (!active()) return
       const at = now()
       const since = (await state.since) ?? at
-      const items = await state.callback(Math.max(since, at - CHAT_CATCH_UP_MAX_AGE_MS))
+      const excluded = getExclusions(adapter)
+      await excluded.load()
+      if (!active()) return
+      const pendingReads = new Map<string, object>()
+      state.pendingReads = pendingReads
+      let items: readonly MissedInbound[]
+      try {
+        items = await state.callback(Math.max(since, at - CHAT_CATCH_UP_MAX_AGE_MS), (accountIdentity) => ({
+          isExcluded: (key) => excluded.has(exclusionId(accountIdentity, key)),
+          beginRead: (key) => {
+            const id = exclusionId(accountIdentity, key)
+            const read = {}
+            pendingReads.set(id, read)
+            return (reason) => excluded.add(id, reason, () => active() && pendingReads.get(id) === read)
+          },
+        }))
+      } finally {
+        delete state.pendingReads
+      }
       for (const { message, latestTs } of items) {
         if (!active()) return
         if (message.adapter !== adapter) throw new Error('Catch-up adapter identity mismatch')
@@ -105,7 +173,31 @@ export function createInboundCatchUp(options: {
   }, CATCH_UP_HEARTBEAT_MS)
   heartbeat.unref?.()
 
+  const getExclusions = (adapter: AdapterId) => {
+    let store = exclusions.get(adapter)
+    if (store === undefined) {
+      store = createExclusions(adapter)
+      exclusions.set(adapter, store)
+    }
+    return store
+  }
   return {
+    async noteLiveInbound(message: InboundMessage): Promise<void> {
+      const state = states.get(message.adapter)
+      const accountIdentity = message.accountIdentity
+      if (!state || accountIdentity === undefined) return
+      const ids = [exclusionId(accountIdentity, message)]
+      // A live thread message also proves receipt from the parent Slack channel.
+      if (message.adapter === 'slack-bot' && message.thread !== null) {
+        ids.push(exclusionId(accountIdentity, { ...message, thread: null }))
+      }
+      for (const id of ids) state.pendingReads?.delete(id)
+      await getExclusions(message.adapter)
+        .remove(ids)
+        .catch((error: unknown) => {
+          options.logger.warn(`[channels] catch-up restore ${message.adapter} failed: ${describeError(error)}`)
+        })
+    },
     noteObserved(message: InboundMessage): void {
       const at = now()
       for (const [key, expires] of observed) if (expires <= at) observed.delete(key)
