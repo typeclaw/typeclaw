@@ -42,6 +42,8 @@ export type RunSession = (override?: {
   userPrompt?: string
   // Trusted handler only. Never resolved from model-authored payload fields.
   systemPrompt?: string
+  /** Bounds creation of this session, not its model turn or teardown. */
+  startupTimeoutMs?: number
   onFinalMessage?: (message: string | null) => void
 }) => Promise<void>
 
@@ -282,6 +284,46 @@ function normalizeSubagentSession(result: AgentSession | CreateSessionForSubagen
   }
 }
 
+class SubagentStartupTimeoutError extends Error {
+  constructor(name: string, timeoutMs: number) {
+    super(`subagent ${name} session startup timed out after ${timeoutMs}ms`)
+    this.name = 'SubagentStartupTimeoutError'
+  }
+}
+
+async function awaitSubagentSessionStartup(
+  creation: Promise<AgentSession | CreateSessionForSubagentResult>,
+  name: string,
+  timeoutMs: number | undefined,
+): Promise<NormalizedSubagentSession> {
+  if (timeoutMs === undefined) return normalizeSubagentSession(await creation)
+
+  let expired = false
+  const { promise: deadline, reject } = Promise.withResolvers<never>()
+  const timer = setTimeout(() => {
+    expired = true
+    reject(new SubagentStartupTimeoutError(name, timeoutMs))
+  }, timeoutMs)
+  const ready = creation.then(async (result) => {
+    const normalized = normalizeSubagentSession(result)
+    if (expired) {
+      // The factory may not support cancellation. A late session is disposed
+      // here, never handed back to the runner to prompt or execute tools.
+      try {
+        normalized.session.dispose()
+      } finally {
+        await normalized.dispose()
+      }
+    }
+    return normalized
+  })
+  try {
+    return await Promise.race([ready, deadline])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 export type InvokeSubagentOptions = {
   registry: SubagentRegistry
   createSessionForSubagent?: CreateSessionForSubagent
@@ -327,13 +369,15 @@ export async function invokeSubagent(name: string, options: InvokeSubagentOption
 
   const runSession: RunSession = async (override) => {
     const { session, dispose, hooks, sessionId, agentDir, origin, getTranscriptPath, backgroundDrain } =
-      normalizeSubagentSession(
-        await createSessionForSubagent(
+      await awaitSubagentSessionStartup(
+        createSessionForSubagent(
           subagent,
           override?.systemPrompt === undefined
             ? sessionOptions
             : { ...sessionOptions, systemPromptOverride: override.systemPrompt },
         ),
+        name,
+        override?.startupTimeoutMs,
       )
     let aborted = false
     let activeModelRef = resolveFallbackChain(

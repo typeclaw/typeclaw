@@ -65,6 +65,8 @@ export type RunSession = (override?: {
   // Trusted plugin handler override for this fresh session's system prompt.
   // Payload fields are never forwarded here by the runtime.
   systemPrompt?: string
+  /** Bounds creation of this session, not its model turn or teardown. */
+  startupTimeoutMs?: number
   // Called after a completed run with the terminal assistant text, or null
   // after an empty terminal response or provider failure. No block projection.
   onFinalMessage?: (message: string | null) => void

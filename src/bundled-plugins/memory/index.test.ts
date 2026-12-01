@@ -8,9 +8,11 @@ import * as FakeTimers from '@sinonjs/fake-timers'
 
 type Clock = FakeTimers.Clock
 
+import type { AgentSession } from '@/agent'
+import { invokeSubagent, type CreateSessionForSubagent, type CreateSessionForSubagentResult } from '@/agent/subagents'
 import { noopPermissionService } from '@/permissions'
 import type { PluginContext, PluginExports, PluginLogger, SessionEndEvent, SessionIdleEvent } from '@/plugin'
-import { createPluginContext, createPluginLogger } from '@/plugin/context'
+import { createPluginContext, createPluginLogger, type SpawnSubagentFn } from '@/plugin/context'
 import { formatLocalDate } from '@/shared'
 import { rmTempDir } from '@/test-helpers/rm-temp-dir'
 
@@ -31,7 +33,7 @@ function installFakeClock(): void {
 
 async function uninstallFakeClock(): Promise<void> {
   // Drain any in-flight spawn-chain microtasks AND advance any leftover fake
-  // timers (e.g. raceSpawn's spawnTimeoutMs timer that the plugin clears in a
+  // timers (e.g. the session startup timer the runtime clears in a
   // `finally` block) so they settle before the clock is uninstalled. Without
   // this, a pending fake-timer outlives the install and resumes against real
   // time in the next test, intermittently corrupting per-test assertions.
@@ -110,7 +112,7 @@ function makeCapturingLogger(): { logger: PluginLogger; logs: CapturedLogs } {
 async function bootMemoryPlugin(
   agentDir: string,
   rawConfig: unknown,
-  options: { logger?: PluginLogger; spawnDelayMs?: number } = {},
+  options: { logger?: PluginLogger; spawnDelayMs?: number; spawnSubagent?: SpawnSubagentFn } = {},
 ): Promise<{
   exports: PluginExports
   spawned: SpawnCall[]
@@ -136,6 +138,7 @@ async function bootMemoryPlugin(
     spawnSubagent: async (name, payload, spawnOptions) => {
       started.push({ name, payload, options: spawnOptions })
       const startedAt = Date.now()
+      await options.spawnSubagent?.(name, payload, spawnOptions)
       if (spawnDelayMs > 0) await new Promise((r) => setTimeout(r, spawnDelayMs))
       const finishedAt = Date.now()
       spawned.push({ name, payload, options: spawnOptions, startedAt, finishedAt })
@@ -490,11 +493,16 @@ describe('session.idle hook (buffer-bytes ceiling)', () => {
     expect(spawned).toHaveLength(0)
   })
 
-  test('fires synchronously when growth since last run reaches bufferBytes', async () => {
+  test('queues extraction as soon as growth reaches bufferBytes without waiting for it to finish', async () => {
     const transcript = join(agentDir, 'transcript.jsonl')
     await writeFile(transcript, 'x'.repeat(1000))
 
-    const { exports, spawned } = await bootMemoryPlugin(agentDir, { idleMs: 60_000, bufferBytes: 10_000 })
+    const finish = Promise.withResolvers<void>()
+    const { exports, started, spawned } = await bootMemoryPlugin(
+      agentDir,
+      { idleMs: 60_000, bufferBytes: 10_000 },
+      { spawnSubagent: () => finish.promise },
+    )
     const ctx = { agentDir, pluginName: 'memory', logger: createPluginLogger('m') }
     const event: SessionIdleEvent = { sessionId: 'ses_a', parentTranscriptPath: transcript, idleMs: 0 }
 
@@ -504,11 +512,15 @@ describe('session.idle hook (buffer-bytes ceiling)', () => {
 
     // when: transcript grows by 10_000 bytes and another idle fires
     await appendFile(transcript, 'y'.repeat(10_000))
-    await exports.hooks!['session.idle']!(event, ctx)
-
-    // then: memory-logger spawns synchronously, before idleMs elapses
-    expect(spawned).toHaveLength(1)
-    expect(spawned[0]!.name).toBe('memory-logger')
+    try {
+      await exports.hooks!['session.idle']!(event, ctx)
+      await waitFor(() => started.length === 1, 'buffer trip starts without a debounce')
+      expect(spawned).toHaveLength(0)
+      expect(started[0]?.name).toBe('memory-logger')
+    } finally {
+      finish.resolve()
+      await waitFor(() => spawned.length === 1, 'buffer trip completes')
+    }
   })
 
   test('does NOT fire when growth is below bufferBytes', async () => {
@@ -541,6 +553,7 @@ describe('session.idle hook (buffer-bytes ceiling)', () => {
     // when: 10_000 bytes appended → first trip
     await appendFile(transcript, 'a'.repeat(10_000))
     await exports.hooks!['session.idle']!(event, ctx)
+    await waitFor(() => spawned.length === 1, 'first buffer trip')
     expect(spawned).toHaveLength(1)
 
     // and: only 5_000 more bytes appended → no second trip
@@ -551,6 +564,7 @@ describe('session.idle hook (buffer-bytes ceiling)', () => {
     // and: another 5_000 bytes (10_000 since last spawn) → second trip
     await appendFile(transcript, 'c'.repeat(5_000))
     await exports.hooks!['session.idle']!(event, ctx)
+    await waitFor(() => spawned.length === 2, 'second buffer trip')
     expect(spawned).toHaveLength(2)
   })
 
@@ -603,6 +617,7 @@ describe('session.idle hook (buffer-bytes ceiling)', () => {
     await exports.hooks!['session.idle']!({ sessionId: 'ses_b', parentTranscriptPath: transcriptB, idleMs: 0 }, ctx)
 
     // then: only A's session triggered a spawn
+    await waitFor(() => spawned.length === 1, 'session A buffer trip')
     expect(spawned).toHaveLength(1)
     expect((spawned[0]!.payload as { parentSessionId: string }).parentSessionId).toBe('ses_a')
   })
@@ -764,7 +779,8 @@ describe('session.idle min-delta gate', () => {
     // when: byte growth crosses bufferBytes (only 2 lines added, well below 1000-line gate)
     await appendFile(transcript, 'b'.repeat(11_000))
     await exports.hooks!['session.idle']!(event, ctx)
-    // then: buffer-trip fires synchronously despite the gate
+    // then: buffer-trip fires despite the gate
+    await waitFor(() => spawned.length === 1, 'buffer trip bypasses the idle line gate')
     expect(spawned).toHaveLength(1)
   })
 })
@@ -818,6 +834,7 @@ describe('session.end byte-equality skip', () => {
     await exports.hooks!['session.idle']!(event, ctx)
     await appendFile(transcript, `${JSON.stringify({ id: 'b', message: { text: 'b'.repeat(11_000) } })}\n`)
     await exports.hooks!['session.idle']!(event, ctx)
+    await waitFor(() => spawned.length === 1, 'initial buffer trip')
     expect(spawned).toHaveLength(1)
     if (checkpoint !== null) {
       await advanceWatermarkTool.execute(
@@ -1118,73 +1135,171 @@ describe('per-agent spawn serialization', () => {
     expect(spawned).toHaveLength(1)
     expect((spawned[0]!.payload as { parentSessionId: string }).parentSessionId).toBe('ses_b')
   })
+})
 
-  test('a hanging spawn does not wedge the chain; subsequent fires recover after the timeout', async () => {
-    // given a config where spawnTimeoutMs is short enough to fire in the
-    // test window. without the spawn-side timeout, a non-settling
-    // spawnSubagent would wedge spawnChain forever and every subsequent
-    // session.end would block on the dead chain — silently coalescing all
-    // future cron fires per the production failure mode.
-    const spawned: SpawnCall[] = []
-    const parsed = memoryPlugin.configSchema!.safeParse({
-      idleMs: 60_000,
-      bufferBytes: 0,
-      spawnTimeoutMs: 30,
-    })
-    if (!parsed.success) throw new Error('config invalid')
-    const { logger, logs } = makeCapturingLogger()
-    let firstCall = true
-    const ctx = createPluginContext({
-      name: 'memory',
-      version: undefined,
+describe('logger completion and startup deadlines', () => {
+  beforeEach(installFakeClock)
+  afterEach(uninstallFakeClock)
+
+  test('a final sweep uses the cursor from a run that finishes after session end', async () => {
+    const finish = Promise.withResolvers<void>()
+    const streamPath = streamFilePath(agentDir, formatLocalDate())
+    await mkdir(join(agentDir, 'memory', 'streams'), { recursive: true })
+    const { exports, started, spawned } = await bootMemoryPlugin(
       agentDir,
-      config: parsed.data,
-      logger,
-      permissions: noopPermissionService,
-      spawnSubagent: async (name, payload) => {
-        const startedAt = Date.now()
-        if (firstCall) {
-          firstCall = false
-          await new Promise<void>(() => {})
-          return
-        }
-        spawned.push({ name, payload, options: undefined, startedAt, finishedAt: Date.now() })
+      { idleMs: 1000, bufferBytes: 0, minIdleDeltaLines: 0 },
+      {
+        spawnSubagent: async () => {
+          if (started.length !== 1) return
+          await finish.promise
+          await writeFile(streamPath, '{"kind":"fragment"}\n{"kind":"watermark"}\n')
+        },
       },
-      isBooted: () => true,
+    )
+    const ctx = { agentDir, pluginName: 'memory', logger: createPluginLogger('m') }
+    const sessionId = 'ses_a'
+    await exports.hooks!['session.idle']!(
+      { sessionId, parentTranscriptPath: join(agentDir, 'transcript.jsonl'), idleMs: 0 },
+      ctx,
+    )
+    try {
+      await tickMs(1000)
+      await waitFor(() => started.length === 1, 'first logger starts before session end')
+      await exports.hooks!['session.end']!({ sessionId }, ctx)
+      expect(spawned).toHaveLength(0)
+    } finally {
+      finish.resolve()
+    }
+    await waitFor(() => spawned.length === 2, 'final sweep completes')
+    expect(spawned[1]?.payload).toMatchObject({ parentSessionId: sessionId, streamLineCursor: 2 })
+  })
+
+  async function runLogger(
+    exports: PluginExports,
+    name: string,
+    payload: unknown,
+    createSessionForSubagent: CreateSessionForSubagent,
+  ): Promise<void> {
+    const declaration = exports.subagents?.[name]
+    if (!declaration) throw new Error(`Missing subagent: ${name}`)
+    const { tools: _tools, customTools: _customTools, ...subagent } = declaration
+    await invokeSubagent(name, {
+      registry: { [name]: subagent },
+      agentDir,
+      userPrompt: '',
+      payload,
+      createSessionForSubagent,
     })
-    const exports = await memoryPlugin.plugin(ctx)
-    const hookCtx = { agentDir, pluginName: 'memory', logger }
+  }
 
-    // when two sessions fire end-to-end while the first spawn hangs forever
-    await exports.hooks!['session.idle']!(
-      { sessionId: 'ses_a', parentTranscriptPath: '/tmp/a.jsonl', idleMs: 0 },
-      hookCtx,
-    )
-    await exports.hooks!['session.idle']!(
-      { sessionId: 'ses_b', parentTranscriptPath: '/tmp/b.jsonl', idleMs: 0 },
-      hookCtx,
-    )
+  // The controlled model turn only needs the prompt and disposal surfaces.
+  function modelSession(session: Pick<AgentSession, 'prompt' | 'dispose'>): AgentSession {
+    return session as AgentSession
+  }
 
-    const start = Date.now()
-    await exports.hooks!['session.end']!({ sessionId: 'ses_a' } as SessionEndEvent, hookCtx)
-    await exports.hooks!['session.end']!({ sessionId: 'ses_b' } as SessionEndEvent, hookCtx)
-    const elapsed = Date.now() - start
-
-    // The hook calls themselves return immediately (session.end is now
-    // detached from the spawn chain), so the hung spawn must time out and
-    // the second spawn must complete via the chain settling.
-    await waitFor(() => spawned.length >= 1, 'second spawn after timeout')
-    await waitFor(
-      () => logs.error.some((m) => m.includes('memory-logger spawn failed') && m.includes('timed out after 30ms')),
-      'timeout error log',
+  test('a healthy run past the startup deadline holds the queue without logging a failure', async () => {
+    const started = Promise.withResolvers<void>()
+    const finish = Promise.withResolvers<void>()
+    const { logger, logs } = makeCapturingLogger()
+    const { exports, spawned } = await bootMemoryPlugin(
+      agentDir,
+      { idleMs: 60_000, bufferBytes: 0, spawnTimeoutMs: 50_000 },
+      {
+        logger,
+        spawnSubagent: async (name, payload) => {
+          if ((payload as { parentSessionId: string }).parentSessionId === 'ses_a') {
+            await runLogger(exports, name, payload, async () =>
+              modelSession({
+                prompt: async () => {
+                  started.resolve()
+                  await finish.promise
+                },
+                dispose: () => {},
+              }),
+            )
+          }
+        },
+      },
     )
+    const ctx = { agentDir, pluginName: 'memory', logger }
+    for (const sessionId of ['ses_a', 'ses_b']) {
+      await exports.hooks!['session.idle']!(
+        { sessionId, parentTranscriptPath: join(agentDir, `${sessionId}.jsonl`), idleMs: 0 },
+        ctx,
+      )
+      await exports.hooks!['session.end']!({ sessionId }, ctx)
+    }
+    try {
+      await started.promise
+      await clock?.tickAsync(70_000)
+      expect(logs.error).toEqual([])
+      expect(spawned).toHaveLength(0)
+    } finally {
+      finish.resolve()
+      await waitFor(() => spawned.length === 2, 'both logger runs completed')
+    }
+    expect(spawned.map((run) => run.payload)).toEqual([
+      expect.objectContaining({ parentSessionId: 'ses_a' }),
+      expect.objectContaining({ parentSessionId: 'ses_b' }),
+    ])
+    expect(logs.info).toContainEqual(expect.stringContaining('[memory-logger] ses_a done fragments_written=0'))
+    expect(logs.error).toEqual([])
+  })
 
-    expect(elapsed).toBeLessThan(2000)
-    expect(spawned).toHaveLength(1)
-    expect((spawned[0]!.payload as { parentSessionId: string }).parentSessionId).toBe('ses_b')
-    expect(logs.error.some((m) => m.includes('memory-logger spawn failed') && m.includes('timed out after 30ms'))).toBe(
-      true,
+  test('a stuck session startup releases the queue and a late session is disposed without prompting', async () => {
+    const creating = Promise.withResolvers<void>()
+    const lateSession = Promise.withResolvers<CreateSessionForSubagentResult>()
+    const cleaned = Promise.withResolvers<void>()
+    let prompted = false
+    let disposed = false
+    const { logger, logs } = makeCapturingLogger()
+    const { exports, spawned } = await bootMemoryPlugin(
+      agentDir,
+      { idleMs: 60_000, bufferBytes: 0, spawnTimeoutMs: 50_000 },
+      {
+        logger,
+        spawnSubagent: async (name, payload) => {
+          if ((payload as { parentSessionId: string }).parentSessionId !== 'ses_a') return
+          await runLogger(exports, name, payload, () => {
+            creating.resolve()
+            return lateSession.promise
+          })
+        },
+      },
     )
+    const ctx = { agentDir, pluginName: 'memory', logger }
+    for (const sessionId of ['ses_a', 'ses_b']) {
+      await exports.hooks!['session.idle']!(
+        { sessionId, parentTranscriptPath: join(agentDir, `${sessionId}.jsonl`), idleMs: 0 },
+        ctx,
+      )
+      await exports.hooks!['session.end']!({ sessionId }, ctx)
+    }
+    try {
+      await creating.promise
+      await clock?.tickAsync(49_999)
+      expect(logs.error).toEqual([])
+      expect(spawned).toHaveLength(0)
+      await clock?.tickAsync(1)
+      await waitFor(() => spawned.length === 1, 'next logger run after timed-out startup')
+      expect(spawned[0]?.payload).toMatchObject({ parentSessionId: 'ses_b' })
+      expect(logs.error).toEqual([expect.stringContaining('session startup timed out after 50000ms')])
+    } finally {
+      lateSession.resolve({
+        session: modelSession({
+          prompt: async () => {
+            prompted = true
+          },
+          dispose: () => {
+            disposed = true
+          },
+        }),
+        dispose: async () => cleaned.resolve(),
+      })
+    }
+    await cleaned.promise
+    expect(disposed).toBe(true)
+    expect(prompted).toBe(false)
   })
 })
 
@@ -1229,13 +1344,14 @@ describe('lifecycle logging', () => {
     await writeFile(transcript, '')
 
     const { logger, logs } = makeCapturingLogger()
-    const { exports } = await bootMemoryPlugin(agentDir, { idleMs: 60_000, bufferBytes: 10_000 }, { logger })
+    const { exports, spawned } = await bootMemoryPlugin(agentDir, { idleMs: 60_000, bufferBytes: 10_000 }, { logger })
     const ctx = { agentDir, pluginName: 'memory', logger }
     const event: SessionIdleEvent = { sessionId: 'ses_a', parentTranscriptPath: transcript, idleMs: 0 }
 
     await exports.hooks!['session.idle']!(event, ctx)
     await appendFile(transcript, 'x'.repeat(10_000))
     await exports.hooks!['session.idle']!(event, ctx)
+    await waitFor(() => spawned.length === 1, 'logged buffer-trip spawn')
 
     expect(logs.info.some((m) => m.includes('buffer-ceiling trip ses_a') && m.includes('bufferBytes=10000'))).toBe(true)
     expect(logs.info.some((m) => m.includes('memory-logger spawn ses_a') && m.includes('reason=buffer-trip'))).toBe(

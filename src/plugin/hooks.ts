@@ -28,9 +28,8 @@ export const IDLE_HANDLER_TIMEOUT_MS = 25_000
 // subagent runner both await session.hooks.runSessionEnd inside their
 // finally blocks — a hung handler wedges inFlight forever, so the next
 // scheduler fire is silently coalesced and the cron job appears dead.
-// The memory plugin's session.end awaits a serialized memory-logger chain
-// that can stall on a half-open LLM stream; 60s is generous headroom for
-// legitimate transcript flush while still bounding the failure mode.
+// 60s leaves headroom for legitimate transcript flush. Memory extraction is
+// queued separately and does not hold this hook open.
 export const END_HANDLER_TIMEOUT_MS = 60_000
 
 // Per-handler ceiling for session.prompt. session.prompt fires

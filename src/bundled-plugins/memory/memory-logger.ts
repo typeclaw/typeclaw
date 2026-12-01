@@ -343,6 +343,7 @@ const consoleLogger: MemoryLoggerLogger = {
 }
 
 export type CreateMemoryLoggerSubagentOptions = {
+  startupTimeoutMs?: number
   logger?: MemoryLoggerLogger
   onFragmentsAppended?: FragmentsAppendedHook
   onReferenceStored?: ReferenceStoredHook
@@ -458,8 +459,7 @@ export function createMemoryLoggerSubagent(
     // Logging is "read transcript past the watermark, decide 0-N fragments,
     // append" — mechanical extraction, no deep reasoning. Without this it fell
     // back to `default`, sharing the slow reasoning model that a concurrent
-    // `researcher` pass saturates, which made the 50s spawn timeout fire under
-    // load. `fast` matches this I/O-bound extraction shape and falls back to
+    // `researcher` pass saturates. `fast` matches this extraction and falls back to
     // `default` with a one-time warning when unconfigured.
     profile: 'fast',
     tools: [readTool],
@@ -562,7 +562,10 @@ export function createMemoryLoggerSubagent(
             page = undefined
           }
           try {
-            await runSession({ userPrompt: buildInitialPrompt(ctx.payload, streamFile, watermark, preload) })
+            await runSession({
+              userPrompt: buildInitialPrompt(ctx.payload, streamFile, watermark, preload),
+              ...(options.startupTimeoutMs !== undefined ? { startupTimeoutMs: options.startupTimeoutMs } : {}),
+            })
           } finally {
             if (page !== undefined) page.closed = true
           }
