@@ -10180,7 +10180,14 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     )
   }
 
-  const handoff = createSessionHandoff({ sessions: liveSessions, permissions, route, logger, now })
+  const handoff = createSessionHandoff({
+    sessions: liveSessions,
+    permissions,
+    route,
+    logger,
+    now,
+    configForAdapter: options.configForAdapter,
+  })
   const searchSessions = createSessionSearch({
     sessions: liveSessions,
     permissions,
