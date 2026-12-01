@@ -24,7 +24,7 @@ Open **[api.slack.com/apps](https://api.slack.com/apps)** → your app → **App
 
 If the manifest has `features.agent_view` but not `agent_session_stopped` (an app created from an earlier version of the TypeClaw manifest), add only that event under **Event Subscriptions → Subscribe to bot events** and save; no reinstall is needed. Otherwise, follow the steps below.
 
-The adapter's startup log line (`typeclaw logs | grep 'agent mode'`) is not a reliable shortcut here. It reports only whether the bot token holds `assistant:write`, and an app on Slack's older Assistant view holds that scope too, so it can log `agent mode on` while still needing the manifest change. Use the log in [Verify](#verify) instead.
+The adapter's startup log (`typeclaw logs | grep 'agent mode'`) checks only the bot token's scopes. An app on Slack's older Assistant view can also log `agent mode unverified`, so check the manifest and follow [Verify](#verify).
 
 ## Upgrade the app
 
@@ -107,7 +107,7 @@ The adapter checks the bot token's scopes only at start, so the change needs a r
 
 ## Verify
 
-- `typeclaw logs | grep 'agent mode'` shows `[slack-bot] agent mode on` from the latest start, meaning the active bot token holds `assistant:write`.
+- `typeclaw logs | grep 'agent mode'` shows `[slack-bot] agent mode unverified` from the latest start, meaning the active bot token holds `assistant:write`.
 - The bot's profile in Slack shows AGENT instead of APP.
 - Send the agent a message in a DM, or in a thread of a channel the bot has joined. While it works on the turn, Slack shows "Working…" with a stop button. Clicking it stops the turn if you're allowed to use `/stop` there.
 
@@ -117,7 +117,7 @@ Slack only shows the session status in channels the bot is a member of. TypeClaw
 
 **Still `agent mode off` after a restart.** First look in the latest startup logs for `agent mode probe failed`. That warning means the adapter couldn't reach Slack to read the token's scopes, for example on a network error or timeout, and it runs as a plain app until the next start. Fix the error it names and restart; reinstalling won't help. Without that warning, the active bot token lacks the scope: check **OAuth & Permissions → Bot Token Scopes** for `assistant:write`, reinstall, store a new token with `typeclaw channel set slack-bot` if Slack issued one, and restart.
 
-**No Working status.** Make sure you're testing in a DM or in a channel the bot has joined; Slack shows the status only where the bot is a member. If the logs also show `agent session status failed`, Slack refused the agent status call. In channel threads the adapter falls back to the plain typing status; in a DM it shows no status, because in Slack's agent view the plain status would open a thread the reply isn't posted in. Check that the manifest has `agent_view` rather than `assistant_view`. Slack may also require a paid plan for some agent features.
+**No Working status.** Make sure you're testing in a DM or in a channel the bot has joined. If the logs show `agent mode off` with `not_authorized`, TypeClaw switched to plain typing for the rest of the adapter's lifetime. Check that the manifest has `agent_view` rather than `assistant_view`, then restart TypeClaw after correcting the settings. Slack may also require a paid plan for some agent features.
 
 **Status shows but there's no stop button.** The manifest is missing the `agent_session_stopped` bot event. Add it under **Event Subscriptions → Subscribe to bot events** and save.
 
