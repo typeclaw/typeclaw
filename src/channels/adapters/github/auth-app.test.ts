@@ -1,6 +1,11 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'bun:test'
+import { execFileSync } from 'node:child_process'
 import { createVerify, generateKeyPairSync } from 'node:crypto'
+import { link, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
+import { createGithubAppSelfStore, githubAppSelfPath } from './app-self-store'
 import { AppAuthStrategy } from './auth-app'
 
 const fixedNow = Date.parse('2026-05-18T12:00:00Z')
@@ -313,6 +318,145 @@ describe('AppAuthStrategy', () => {
     })
 
     await expect(strategy.getSelf()).rejects.toThrow(/bot user lookup failed: 401/i)
+  })
+
+  describe('with a stored bot account', () => {
+    let agentDir = ''
+    const warnings: string[] = []
+    const logger = { warn: (message: string) => warnings.push(message) }
+
+    beforeEach(async () => {
+      agentDir = await mkdtemp(join(tmpdir(), 'typeclaw-app-self-'))
+      warnings.length = 0
+    })
+
+    afterEach(async () => {
+      await rm(agentDir, { recursive: true, force: true })
+    })
+
+    const startWith = (slug: string, users: () => Response, calls: string[] = []) =>
+      new AppAuthStrategy({
+        appId: 7,
+        privateKey: { value: privateKeyPem },
+        selfStore: createGithubAppSelfStore(agentDir, logger),
+        fetchImpl: fakeFetch(async (url) => {
+          calls.push(String(url))
+          if (String(url).endsWith('/app')) return Response.json({ slug })
+          return users()
+        }),
+      })
+
+    it('starts after a restart even when the public lookup is rate limited', async () => {
+      // Given: an earlier start resolved the bot account.
+      await startWith('typeclaw', () => Response.json({ id: 42, login: 'typeclaw[bot]' })).getSelf()
+      const calls: string[] = []
+      // When: the next start finds the host's unauthenticated limit exhausted.
+      const restarted = startWith('typeclaw', () => new Response('rate limited', { status: 403 }), calls)
+      // Then
+      await expect(restarted.getSelf()).resolves.toEqual({ id: 42, login: 'typeclaw[bot]' })
+      expect(calls).toEqual(['https://api.github.com/app'])
+    })
+
+    it('looks the account up again when the App slug changed', async () => {
+      // Given
+      await startWith('old-name', () => Response.json({ id: 42, login: 'old-name[bot]' })).getSelf()
+      const calls: string[] = []
+      // When
+      const renamed = startWith('new-name', () => Response.json({ id: 42, login: 'new-name[bot]' }), calls)
+      // Then
+      await expect(renamed.getSelf()).resolves.toEqual({ id: 42, login: 'new-name[bot]' })
+      expect(calls).toEqual(['https://api.github.com/app', 'https://api.github.com/users/new-name%5Bbot%5D'])
+      expect(JSON.parse(await readFile(githubAppSelfPath(agentDir), 'utf8'))).toMatchObject({ slug: 'new-name' })
+    })
+
+    it('still fails a first start whose lookup is rate limited', async () => {
+      const firstStart = startWith('typeclaw', () => new Response('rate limited', { status: 403 }))
+      await expect(firstStart.getSelf()).rejects.toThrow(/bot user lookup failed: 403/i)
+    })
+
+    it('ignores a record stored for another App', async () => {
+      // Given
+      await createGithubAppSelfStore(agentDir, logger).save(99, 'typeclaw', { id: 1, login: 'typeclaw[bot]' })
+      // When
+      const strategy = startWith('typeclaw', () => Response.json({ id: 42, login: 'typeclaw[bot]' }))
+      // Then
+      await expect(strategy.getSelf()).resolves.toEqual({ id: 42, login: 'typeclaw[bot]' })
+    })
+
+    for (const linked of ['record', 'directory'] as const) {
+      it.skipIf(process.platform === 'win32')(`ignores a linked ${linked} and looks the account up`, async () => {
+        // Given: a model-writable location holds a forged account.
+        const forged = join(agentDir, 'workspace')
+        await mkdir(forged, { recursive: true })
+        await writeFile(
+          join(forged, 'self.json'),
+          JSON.stringify({ appId: 7, slug: 'typeclaw', id: 1, login: 'typeclaw[bot]' }),
+        )
+        const recordDir = join(agentDir, '.typeclaw', 'github-app')
+        if (linked === 'record') {
+          await mkdir(recordDir, { recursive: true })
+          await symlink(join(forged, 'self.json'), join(recordDir, 'self.json'))
+        } else {
+          await mkdir(join(agentDir, '.typeclaw'), { recursive: true })
+          await symlink(forged, recordDir)
+        }
+        const calls: string[] = []
+        // When
+        const strategy = startWith('typeclaw', () => Response.json({ id: 42, login: 'typeclaw[bot]' }), calls)
+        // Then
+        await expect(strategy.getSelf()).resolves.toEqual({ id: 42, login: 'typeclaw[bot]' })
+        expect(calls).toContain('https://api.github.com/users/typeclaw%5Bbot%5D')
+        expect(warnings.length).toBeGreaterThan(0)
+      })
+    }
+
+    it.skipIf(process.platform === 'win32')('ignores a hardlinked record and looks the account up', async () => {
+      // Given: the record shares its inode with a model-writable name.
+      const forged = join(agentDir, 'workspace', 'self.json')
+      await mkdir(join(agentDir, 'workspace'), { recursive: true })
+      await writeFile(forged, JSON.stringify({ appId: 7, slug: 'typeclaw', id: 1, login: 'typeclaw[bot]' }))
+      const recordDir = join(agentDir, '.typeclaw', 'github-app')
+      await mkdir(recordDir, { recursive: true })
+      await link(forged, join(recordDir, 'self.json'))
+      // When
+      const strategy = startWith('typeclaw', () => Response.json({ id: 42, login: 'typeclaw[bot]' }))
+      // Then
+      await expect(strategy.getSelf()).resolves.toEqual({ id: 42, login: 'typeclaw[bot]' })
+    })
+
+    it('removes the staging file when the record cannot be replaced', async () => {
+      // Given: a directory sits where the record belongs.
+      const recordDir = join(agentDir, '.typeclaw', 'github-app')
+      await mkdir(join(recordDir, 'self.json'), { recursive: true })
+      // When
+      await startWith('typeclaw', () => Response.json({ id: 42, login: 'typeclaw[bot]' })).getSelf()
+      // Then
+      expect(await readdir(recordDir)).toEqual(['self.json'])
+      expect(warnings.some((message) => message.includes('could not store'))).toBe(true)
+    })
+
+    it.skipIf(process.platform === 'win32')('treats a FIFO record as a miss instead of hanging', async () => {
+      // Given
+      const recordDir = join(agentDir, '.typeclaw', 'github-app')
+      await mkdir(recordDir, { recursive: true })
+      execFileSync('mkfifo', [join(recordDir, 'self.json')])
+      const calls: string[] = []
+      // When
+      const strategy = startWith('typeclaw', () => Response.json({ id: 42, login: 'typeclaw[bot]' }), calls)
+      // Then
+      await expect(strategy.getSelf()).resolves.toEqual({ id: 42, login: 'typeclaw[bot]' })
+      expect(calls).toContain('https://api.github.com/users/typeclaw%5Bbot%5D')
+    })
+
+    it('resolves the account when the record cannot be written', async () => {
+      // Given: `.typeclaw` is a file, so the record's directory cannot be created.
+      await writeFile(join(agentDir, '.typeclaw'), '')
+      // When
+      const strategy = startWith('typeclaw', () => Response.json({ id: 42, login: 'typeclaw[bot]' }))
+      // Then
+      await expect(strategy.getSelf()).resolves.toEqual({ id: 42, login: 'typeclaw[bot]' })
+      expect(warnings).toHaveLength(1)
+    })
   })
 
   it('reads installation permissions and events via GET /app/installations/{id}', async () => {

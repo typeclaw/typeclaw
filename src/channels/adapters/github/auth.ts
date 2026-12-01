@@ -1,5 +1,6 @@
 import type { GithubAppAuthBlock, GithubPatAuthBlock } from '@/secrets/schema'
 
+import type { GithubAppSelfStore } from './app-self-store'
 import { AppAuthStrategy } from './auth-app'
 import { PatAuthStrategy } from './auth-pat'
 
@@ -43,6 +44,7 @@ export type GithubSelfUser = {
 export function buildAuthStrategy(options: {
   auth: GithubPatAuthBlock | GithubAppAuthBlock
   fetchImpl?: typeof fetch
+  appSelfStore?: GithubAppSelfStore
 }): GithubAuthStrategy {
   switch (options.auth.type) {
     case 'pat':
@@ -52,6 +54,7 @@ export function buildAuthStrategy(options: {
         appId: options.auth.appId,
         privateKey: options.auth.privateKey,
         fetchImpl: options.fetchImpl,
+        selfStore: options.appSelfStore,
       })
   }
 }
