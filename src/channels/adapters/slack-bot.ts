@@ -898,10 +898,14 @@ async function fetchWorkspaceBotIds(
 }
 
 function slackFailureForError(error: string): MembershipResolverFailure {
-  if (['invalid_auth', 'not_authed', 'not_in_channel', 'channel_not_found', 'missing_scope'].includes(error)) {
+  if (isSlackConversationInaccessible(error) || ['invalid_auth', 'not_authed', 'missing_scope'].includes(error)) {
     return { kind: 'permanent' }
   }
   return { kind: 'transient' }
+}
+
+function isSlackConversationInaccessible(error: string): boolean {
+  return ['not_in_channel', 'channel_not_found', 'thread_not_found', 'channel_is_limited_access'].includes(error)
 }
 
 // Direct fetch to Slack's Web API. agent-messenger's SlackBotClient
@@ -984,6 +988,7 @@ async function fetchSlackHistoryPage(
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/x-www-form-urlencoded; charset=utf-8' },
     body: body.toString(),
   })
+  if (!response.ok) throw new Error(`Slack history http ${response.status}`)
   return (await response.json()) as SlackHistoryResponse
 }
 
@@ -1004,11 +1009,14 @@ export function createSlackMissedInboundCallback(deps: {
     fetchImpl: fetchFn,
     botUserIdRef: () => deps.identity()?.botUserId ?? null,
   })
-  return async (since) => {
+  return async (since, forAccount) => {
     const identity = deps.identity()
     if (!identity) return []
+    const scope = forAccount(`slack-bot:${identity.teamId}:${identity.botUserId}`)
     const scopes = new Map<string, ChannelKey>()
-    const add = (key: ChannelKey) => scopes.set(`${key.chat}:${key.thread ?? ''}`, key)
+    const add = (key: ChannelKey) => {
+      if (!scope.isExcluded(key)) scopes.set(`${key.chat}:${key.thread ?? ''}`, key)
+    }
     // Persisted sessions include watched thread roots older than the history
     // window. Query them directly; channel history does not include replies.
     for (const key of await deps.targets()) add(key)
@@ -1028,6 +1036,7 @@ export function createSlackMissedInboundCallback(deps: {
     // New roots discovered in history can append thread scopes to this map.
     for (const key of scopes.values()) {
       if (calls++ >= CATCH_UP_CONVERSATION_LIMIT) break
+      const exclude = scope.beginRead(key)
       const page = await fetchSlackHistoryPage(deps.token, fetchFn, {
         chat: key.chat,
         thread: key.thread,
@@ -1035,9 +1044,12 @@ export function createSlackMissedInboundCallback(deps: {
         since,
       })
       if (!page.ok) {
-        deps.logger.warn(`[slack-bot] catch-up history ${key.chat} failed: ${page.error ?? 'unknown slack error'}`)
-        if (page.error === 'not_in_channel' || page.error === 'channel_not_found') continue
-        throw new Error(page.error ?? 'Slack catch-up history unavailable')
+        const reason = page.error ?? 'Slack catch-up history unavailable'
+        if (isSlackConversationInaccessible(reason)) {
+          await exclude(reason)
+          continue
+        }
+        throw new Error(reason)
       }
       const rows = page.messages ?? []
       const latestTs = Math.max(0, ...rows.map((row) => slackTsToMillis(row.ts)))
@@ -1050,8 +1062,16 @@ export function createSlackMissedInboundCallback(deps: {
       }
       if (key.thread !== null && rows.length > 0 && rootAuthor === undefined) {
         if (calls++ >= CATCH_UP_CONVERSATION_LIMIT) break
+        const exclude = scope.beginRead(key)
         const root = await getRoot({ chat: key.chat, thread: null, messageId: key.thread })
-        if (!root.ok) continue
+        if (!root.ok) {
+          if (root.code === 'not-found') continue
+          if (isSlackConversationInaccessible(root.error)) {
+            await exclude(root.error)
+            continue
+          }
+          throw new Error(root.error)
+        }
         rootAuthor = root.message.authorId
       }
       for (const row of rows) {
@@ -1120,6 +1140,7 @@ export function createSlackMessageGetCallback(deps: {
         },
         body: body.toString(),
       })
+      if (!response.ok) return { ok: false, error: `Slack message get http ${response.status}` }
       raw = (await response.json()) as SlackHistoryResponse
     } catch (err) {
       const message = describeError(err)

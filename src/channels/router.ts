@@ -7331,6 +7331,13 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     return receipt
   }
   const catchUp = createInboundCatchUp({ agentDir: options.agentDir, route, logger, now })
+  const routeLive = async (event: InboundMessage, onAdmitted?: () => Promise<void>): Promise<RouteReceipt> => {
+    const receipt = await route(event, onAdmitted)
+    if (!event.handoff && !event.watch && (event.eventKind ?? 'message') === 'message') {
+      await catchUp.noteLiveInbound(event)
+    }
+    return receipt
+  }
   const catchUpTargets = async (adapter: AdapterId): Promise<readonly ChannelKey[]> => {
     await ensureLoaded()
     return (mappings ?? []).filter((record) => record.adapter === adapter)
@@ -10753,7 +10760,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
   }
 
   return {
-    route,
+    route: routeLive,
     send,
     acceptBackgroundResponse,
     suppressUnstartedBackgroundResponse,

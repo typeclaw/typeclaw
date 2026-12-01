@@ -535,8 +535,12 @@ async function fetchDiscordJson<T>(fetchFn: typeof fetch, url: string, token: st
 }
 
 function discordFailureForStatus(status: number): MembershipResolverFailure {
-  if (status === 401 || status === 403 || status === 404) return { kind: 'permanent' }
+  if (status === 401 || isDiscordHistoryInaccessible(status)) return { kind: 'permanent' }
   return { kind: 'transient' }
+}
+
+function isDiscordHistoryInaccessible(status: number): boolean {
+  return status === 403 || status === 404
 }
 
 // Discord message type for THREAD_STARTER_MESSAGE — the first message in a
@@ -638,14 +642,19 @@ export function createDiscordMissedInboundCallback(deps: {
   fetchImpl?: typeof fetch
 }): ListMissedInbound {
   const fetchFn = deps.fetchImpl ?? fetch
-  return async (since) => {
+  return async (since, forAccount) => {
     const botUserId = deps.botUserIdRef()
     if (botUserId === null) return []
+    const accountIdentity = `discord-bot:${botUserId}`
+    const scope = forAccount(accountIdentity)
     const result: MissedInbound[] = []
     const targets = new Map((await deps.targets()).map((key) => [key.chat, key]))
     // Only previously watched conversations: never enumerate every guild
     // channel the token happens to be able to read. Threads are channels too.
-    for (const key of [...targets.values()].slice(0, CATCH_UP_CONVERSATION_LIMIT)) {
+    for (const key of [...targets.values()]
+      .filter((key) => !scope.isExcluded(key))
+      .slice(0, CATCH_UP_CONVERSATION_LIMIT)) {
+      const exclude = scope.beginRead(key)
       const response = await fetchDiscordHistoryPage(
         deps.token,
         fetchFn,
@@ -653,8 +662,10 @@ export function createDiscordMissedInboundCallback(deps: {
         new URLSearchParams({ limit: '100' }),
       )
       if (!response.ok) {
-        deps.logger.warn(`[discord-bot] catch-up history ${key.chat} failed: http ${response.status}`)
-        if (response.status === 403 || response.status === 404) continue
+        if (isDiscordHistoryInaccessible(response.status)) {
+          await exclude(`http ${response.status}`)
+          continue
+        }
         throw new Error(`Discord catch-up history http ${response.status}`)
       }
       const rows = (await response.json()) as DiscordRawHistoryMessage[]
@@ -682,7 +693,7 @@ export function createDiscordMissedInboundCallback(deps: {
           message: {
             ...verdict.payload,
             room,
-            accountIdentity: `discord-bot:${botUserId}`,
+            accountIdentity,
             eventKind: 'message',
             revision: 'original',
           },

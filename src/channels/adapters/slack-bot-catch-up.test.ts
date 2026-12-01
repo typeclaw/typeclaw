@@ -6,6 +6,7 @@ import { createSlackMissedInboundCallback } from './slack-bot'
 
 const logger = { info: (_message: string) => {}, warn: (_message: string) => {}, error: (_message: string) => {} }
 const config = channelsSchema.parse({ 'slack-bot': {} })['slack-bot']!
+const scope = () => ({ isExcluded: () => false, beginRead: () => async () => {} })
 
 test('Slack catch-up lists joined conversations and preserves live Korean mention classification', async () => {
   // Given one joined channel, one unjoined channel, and a later self reply.
@@ -40,7 +41,7 @@ test('Slack catch-up lists joined conversations and preserves live Korean mentio
     }) as typeof fetch,
   })
   // When history is listed.
-  const items = await callback(10_000)
+  const items = await callback(10_000, scope)
   // Then only the human message is a candidate, with self activity in moved-on metadata.
   expect(calls).toHaveLength(2)
   expect(items).toHaveLength(1)
@@ -78,7 +79,7 @@ test('Slack catch-up queries watched old threads and resolves the root author', 
       return Response.json({ ok: true, messages: [{ ts: '1.000001', user: 'bot', text: '처음' }] })
     }) as typeof fetch,
   })
-  const items = await callback(10_000)
+  const items = await callback(10_000, scope)
   expect(endpoints).toEqual(['conversations.list', 'conversations.replies', 'conversations.history'])
   expect(items[0]?.message).toMatchObject({ thread: '1.000001', replyToBotMessageId: '1.000001' })
 })
@@ -102,6 +103,6 @@ test('Slack catch-up bounds history calls even with many joined conversations', 
       return Response.json({ ok: true, messages: [] })
     }) as typeof fetch,
   })
-  await callback(0)
+  await callback(0, scope)
   expect(historyCalls).toBe(CATCH_UP_CONVERSATION_LIMIT)
 })
