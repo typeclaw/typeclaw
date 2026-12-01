@@ -28,6 +28,8 @@ export function createChannelHandoffTool({ router, sessionId }: CreateChannelHan
       'answered with a stale result. Your `text` is not posted verbatim: write what was done and what is left, ' +
       'not a finished channel message. It acts on behalf of the user who asked you this turn, with their permissions ' +
       'in the target conversation, without gaining authority over their source role. No recent participation is required. ' +
+      'A pull request in a watched GitHub repo is a target even with no live session (adapter `github`, ' +
+      'workspace `owner/repo`, chat `pr:<N>`); hand PR review requests there, because only the PR session can post a formal review. ' +
       'After a successful handoff, briefly tell the user here that it was passed on. ' +
       'Not available in a turn that was itself started by a handoff (reply with `channel_reply` there).',
     parameters: Type.Object({
