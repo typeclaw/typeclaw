@@ -47,6 +47,7 @@ export async function handoffFixture(
   options: {
     roles?: RolesConfig
     claimHandler?: CreateChannelRouterOptions['claimHandler']
+    githubRepos?: readonly string[]
   } = {},
 ) {
   const dir = await mkdtemp(join(tmpdir(), 'typeclaw-session-handoff-'))
@@ -63,10 +64,11 @@ export async function handoffFixture(
     now: () => clock.now,
     claimHandler: options.claimHandler,
     logger: { info: (line) => logs.push(line), warn: (line) => logs.push(line), error: (line) => logs.push(line) },
-    configForAdapter: () => ({
+    configForAdapter: (adapter) => ({
       enabled: true,
       engagement: { trigger: ['mention', 'reply', 'dm'], stickiness: 'off' },
       history: defaultHistoryConfig(),
+      ...(adapter === 'github' ? { repos: options.githubRepos ?? [] } : {}),
     }),
     createSessionForChannel: async ({ key, origin, originRef }) => {
       const result = await createSessionWithDispose({
