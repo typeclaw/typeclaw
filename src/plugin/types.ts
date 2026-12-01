@@ -70,6 +70,8 @@ export type RunSession = (override?: {
   // Called after a completed run with the terminal assistant text, or null
   // after an empty terminal response or provider failure. No block projection.
   onFinalMessage?: (message: string | null) => void
+  // Called when the last turn ended on a provider failure that did not throw.
+  onProviderFailure?: (error: Error) => void
 }) => Promise<void>
 
 // The plugin-author-facing subagent declaration. Differs from

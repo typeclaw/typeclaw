@@ -45,6 +45,9 @@ export type RunSession = (override?: {
   /** Bounds creation of this session, not its model turn or teardown. */
   startupTimeoutMs?: number
   onFinalMessage?: (message: string | null) => void
+  // Called instead of a thrown error when the last turn ended on a soft provider
+  // failure, so a handler can tell "the model never ran" from a quiet success.
+  onProviderFailure?: (error: Error) => void
 }) => Promise<void>
 
 // Fields shared verbatim between the plugin-author-facing `Subagent` in
@@ -564,6 +567,7 @@ export async function invokeSubagent(name: string, options: InvokeSubagentOption
         })
       }
       override?.onFinalMessage?.(latestTurnFailure === undefined ? capture.getTerminalAssistantText() : null)
+      if (latestTurnFailure !== undefined) override?.onProviderFailure?.(latestTurnFailure)
     } finally {
       unsubProviderErrors?.()
       if (hooks && sessionId !== undefined) {
