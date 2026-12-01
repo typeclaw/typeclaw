@@ -6,12 +6,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import type { AgentSession } from '@/agent'
+import { createGithubTokenBridge } from '@/channels/github-token-bridge'
 import { InboundJournal } from '@/channels/inbound-journal'
 import { createRecoveryNotice } from '@/channels/recovery-notice'
 import { createChannelRouter, type ChannelRouter } from '@/channels/router'
 import type { ChannelAdapterConfig, GithubAdapterConfig } from '@/channels/schema'
 import type { GithubSecretsBlock } from '@/secrets/schema'
 
+import { createGithubAppSelfStore } from './app-self-store'
 import { createGithubAdapter } from './index'
 import { DEFAULT_RECONCILE_COOLDOWN_MS, loadReconcileCooldownStore } from './reconcile-cooldown-store'
 
@@ -730,6 +732,44 @@ describe('createGithubAdapter lifecycle', () => {
     await adapter.stop()
 
     expect(deleted).toEqual([])
+  })
+
+  test('App auth: a restart starts with the stored bot account while the public lookup is rate limited', async () => {
+    // Given: an earlier start stored the App's bot account.
+    await createGithubAppSelfStore(agentDir, silentLogger()).save(12345, 'typeey-app', {
+      id: 42,
+      login: 'typeey-app[bot]',
+    })
+    const { fetch: fetchImpl, calls } = fakeFetchRecording(({ url, method }) => {
+      if (url === 'https://api.github.com/app' && method === 'GET') return Response.json({ slug: 'typeey-app' })
+      if (url.startsWith('https://api.github.com/users/')) return new Response('rate limited', { status: 403 })
+      if (url === 'https://api.github.com/app/installations' && method === 'GET') return Response.json([{ id: 99 }])
+      if (url === 'https://api.github.com/app/installations/99' && method === 'GET') {
+        return Response.json({ permissions: {}, events: [] })
+      }
+      return new Response('unexpected', { status: 500 })
+    })
+    const bridge = createGithubTokenBridge()
+    const adapter = createGithubAdapter({
+      router: freshRouter(),
+      configRef: () => githubConfig([], null),
+      secrets: appSecrets(),
+      agentDir,
+      logger: silentLogger(),
+      fetchImpl,
+      githubTokenBridge: bridge,
+      httpListenImpl: () => ({ stop: async () => {} }),
+      webhookRegistrationDelayMs: 0,
+    })
+
+    // When
+    await adapter.start()
+
+    // Then
+    expect(bridge.getSelf()).toEqual({ id: 42, login: 'typeey-app[bot]' })
+    expect(bridge.hasAppTokenResolver()).toBe(true)
+    expect(calls.some((call) => call.url.startsWith('https://api.github.com/users/'))).toBe(false)
+    await adapter.stop()
   })
 
   test('App auth: preflight warns when installation permissions do not cover the configured eventAllowlist', async () => {

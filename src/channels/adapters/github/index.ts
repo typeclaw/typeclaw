@@ -19,6 +19,7 @@ import type { GithubSecretsBlock } from '@/secrets/schema'
 import { describeError } from '../../describe-error'
 import { canonicalGithubRepo } from '../../github-repo'
 import { withOutboundAccount } from '../outbound-account'
+import { createGithubAppSelfStore } from './app-self-store'
 import { buildAuthStrategy, type GithubAuthContext } from './auth'
 import { GITHUB_API_BASE, githubJsonHeaders } from './auth-pat'
 import { createGithubChannelNameResolver } from './channel-resolver'
@@ -157,7 +158,11 @@ export function createGithubAdapter(options: GithubAdapterOptions): GithubAdapte
   const fetchImpl = options.fetchImpl ?? fetch
   const webhookRegistrationDelayMs = options.webhookRegistrationDelayMs ?? DEFAULT_WEBHOOK_REGISTRATION_DELAY_MS
   const sleep = options.sleep ?? defaultSleep
-  const auth = buildAuthStrategy({ auth: options.secrets.auth, fetchImpl })
+  const auth = buildAuthStrategy({
+    auth: options.secrets.auth,
+    fetchImpl,
+    appSelfStore: createGithubAppSelfStore(options.agentDir, logger),
+  })
   const webhookSecret = resolveSecret(options.secrets.webhookSecret, undefined, process.env)
   if (webhookSecret === undefined || webhookSecret.trim() === '') throw new Error('GitHub webhookSecret is missing')
 

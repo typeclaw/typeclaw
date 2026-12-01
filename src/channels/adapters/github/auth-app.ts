@@ -2,6 +2,7 @@ import { createPrivateKey } from 'node:crypto'
 
 import { resolveSecret, type Secret } from '@/secrets/resolve'
 
+import type { GithubAppSelfStore } from './app-self-store'
 import type { GithubAuthContext, GithubAuthStrategy, GithubInstallationGrants, GithubSelfUser } from './auth'
 import { GITHUB_API_BASE, githubJsonHeaders, githubPublicHeaders } from './auth-pat'
 
@@ -17,13 +18,20 @@ export class AppAuthStrategy implements GithubAuthStrategy {
   private readonly repoInstallationCache = new Map<string, number>()
   private soleInstallationId: number | null = null
   private _selfUser: GithubSelfUser | null = null
+  private readonly selfStore: GithubAppSelfStore | undefined
 
-  constructor(options: { appId: number; privateKey: Secret; fetchImpl?: typeof fetch }) {
+  constructor(options: {
+    appId: number
+    privateKey: Secret
+    fetchImpl?: typeof fetch
+    selfStore?: GithubAppSelfStore
+  }) {
     const privateKeyPem = resolveSecret(options.privateKey, undefined, process.env)
     if (privateKeyPem === undefined || privateKeyPem.trim() === '') throw new Error('GitHub App private key is missing')
     this.appId = options.appId
     this.privateKeyPem = privateKeyPem
     this.fetchImpl = options.fetchImpl ?? fetch
+    this.selfStore = options.selfStore
   }
 
   async token(context?: GithubAuthContext): Promise<string> {
@@ -63,6 +71,12 @@ export class AppAuthStrategy implements GithubAuthStrategy {
     const app = (await appResponse.json()) as { slug?: unknown }
     if (typeof app.slug !== 'string') throw new Error('GitHub /app response missing slug')
 
+    const stored = await this.selfStore?.load(this.appId, app.slug)
+    if (stored !== undefined) {
+      this._selfUser = stored
+      return stored
+    }
+
     const botLogin = `${app.slug}[bot]`
     // GET /users/{login} is a public endpoint and rejects App JWTs with 401.
     // Installation tokens also fail here (404 — they're scoped to repos, not user lookups).
@@ -76,6 +90,7 @@ export class AppAuthStrategy implements GithubAuthStrategy {
       throw new Error('GitHub bot user response missing id/login')
     }
     this._selfUser = { id: user.id, login: user.login }
+    await this.selfStore?.save(this.appId, app.slug, this._selfUser)
     return this._selfUser
   }
 
