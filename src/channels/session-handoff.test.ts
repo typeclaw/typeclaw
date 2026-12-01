@@ -285,3 +285,93 @@ describe('handoff to an idle GitHub pull request', () => {
     })
   }
 })
+
+describe('handoff to a GitHub pull request without a matching rule', () => {
+  // Only a GitHub-authored rule exists, and the fallback role may respond.
+  const respondingGuest = rolesConfigSchema.parse({
+    owner: { match: ['discord:* author:owner-discord'] },
+    trusted: { match: ['github:* author:maintainer-github'] },
+    guest: { permissions: ['channel.respond', 'subagent.spawn'] },
+  })
+  const maintainer = { authorId: 'maintainer-github', authorName: 'maintainer' }
+
+  for (const target of [
+    { ...pullRequest, chat: 'issue:7' },
+    { ...pullRequest, thread: '123' },
+  ]) {
+    test(`keeps requiring a matching rule for live ${channelKeyId(target)}`, async () => {
+      // Given
+      await using f = await handoffFixture({ roles: respondingGuest, githubRepos: ['acme/widgets'] })
+      await f.receive(inbound(target, maintainer))
+      await f.receive(inbound(discordThread, owner))
+      // When
+      const result = await f.router.handoff({ fromSessionId: f.session(discordThread).id, target, text: 'Review.' })
+      // Then
+      expect(result).toMatchObject({ ok: false, code: 'requester-unknown-in-target' })
+    })
+  }
+
+  test('session search does not disclose the PR to the unmatched requester', async () => {
+    // Given
+    await using f = await handoffFixture({ roles: respondingGuest, githubRepos: ['acme/widgets'] })
+    await f.receive(inbound(pullRequest, { ...maintainer, text: 'Private rollout notes.' }))
+    await f.receive(inbound(discordThread, owner))
+    // When
+    const targets = f.router.searchSessions({ fromSessionId: f.session(discordThread).id, query: 'rollout' })
+    // Then
+    expect(targets).toEqual([])
+  })
+
+  test('acts at the PR fallback role', async () => {
+    // Given
+    await using f = await handoffFixture({ roles: respondingGuest, githubRepos: ['acme/widgets'] })
+    await f.receive(inbound(pullRequest, maintainer))
+    await f.receive(inbound(discordThread, owner))
+    // When
+    const result = await f.router.handoff({
+      fromSessionId: f.session(discordThread).id,
+      target: pullRequest,
+      text: 'Owner asked for a review of PR #5.',
+    })
+    // Then
+    expect(result).toEqual({ ok: true, target: channelKeyId(pullRequest) })
+  })
+
+  test('refuses when strangers cannot engage the agent on the PR', async () => {
+    // Given: the stock guest role grants nothing.
+    await using f = await handoffFixture({
+      roles: rolesConfigSchema.parse({ owner: { match: ['discord:* author:owner-discord'] } }),
+      githubRepos: ['acme/widgets'],
+    })
+    await f.receive(inbound(discordThread, owner))
+    // When
+    const result = await f.router.handoff({
+      fromSessionId: f.session(discordThread).id,
+      target: pullRequest,
+      text: 'Review.',
+    })
+    // Then
+    expect(result).toMatchObject({ ok: false, code: 'denied' })
+    expect(f.sessions.has(channelKeyId(pullRequest))).toBe(false)
+  })
+
+  test('the PR fallback role cannot exceed the requester source role', async () => {
+    // Given: the fallback role grants session.admin, which a Discord member lacks.
+    await using f = await handoffFixture({
+      roles: rolesConfigSchema.parse({
+        member: { match: ['discord:*'] },
+        guest: { permissions: ['channel.respond', 'session.admin'] },
+      }),
+      githubRepos: ['acme/widgets'],
+    })
+    await f.receive(inbound(discordThread))
+    // When
+    const result = await f.router.handoff({
+      fromSessionId: f.session(discordThread).id,
+      target: pullRequest,
+      text: 'Review.',
+    })
+    // Then
+    expect(result).toMatchObject({ ok: false, code: 'would-elevate' })
+  })
+})

@@ -61,6 +61,9 @@ export function checkHandoffAccess(args: {
   source: HandoffSession | undefined
   target: HandoffSession | undefined
   permissions: PermissionService
+  // Only an actual handoff may use the PR fallback role. Discovery stays on
+  // matched roles because search results carry conversation excerpts.
+  allowPullRequestFallback?: boolean
 }): HandoffAccess {
   const { source, target, permissions } = args
   if (source === undefined)
@@ -84,7 +87,17 @@ export function checkHandoffAccess(args: {
     lastInboundAuthorAdapter: authorAdapter,
   })
   const targetOrigin = origin(target)
-  const targetRole = permissions.resolveRole(targetOrigin, { requireMatch: true })
+  // Any commenter on a PR without a matching rule acts there at the fallback
+  // role. A requester from another platform has no GitHub identity, so a
+  // handoff gives them that same floor instead of a refusal; the dominance and
+  // channel.respond checks below still bound it. The turn posts as the agent's
+  // GitHub account onto the PR, so GitHub's own access control decides who
+  // sees the result. Issues, review threads, and chat platforms keep
+  // requireMatch: their fallback role presumes participation the requester lacks.
+  const targetRole =
+    args.allowPullRequestFallback === true && isGithubPullRequest(target.key)
+      ? permissions.resolveRole(targetOrigin)
+      : permissions.resolveRole(targetOrigin, { requireMatch: true })
   const targetPermissions = targetRole === undefined ? undefined : permissions.permissionsForRole(targetRole)
   if (targetPermissions === undefined)
     return {
@@ -134,6 +147,7 @@ export function createSessionHandoff(options: {
         options.sessions.get(targetId) ??
         githubPullRequestTarget(args.target, options.sessions, options.configForAdapter),
       permissions: options.permissions,
+      allowPullRequestFallback: true,
     })
     if (!access.ok) {
       options.logger.info(`[channels] handoff ${args.fromSessionId} -> ${targetId}: refused ${access.code}`)
