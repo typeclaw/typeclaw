@@ -45,6 +45,7 @@ const canonicalSecretDirs = (agentDir: string) => [
   join(agentDir, '.typeclaw', 'typevault'),
   join(agentDir, '.typevault'),
   join(agentDir, '.typeclaw', 'last-words'),
+  join(agentDir, '.typeclaw', 'github-app'),
 ]
 const secretFiles = (agentDir: string) => [
   join(agentDir, '.env'),
@@ -76,7 +77,7 @@ describe('resolveHiddenPaths — builtin tiers', () => {
       '.typeclaw/coding-agent-tasks.json',
       '.typeclaw/watches.json',
     ])
-    expect(CANONICAL_AGENT_RUNTIME_PRIVATE_DIRS).toEqual(['.typeclaw/last-words'])
+    expect(CANONICAL_AGENT_RUNTIME_PRIVATE_DIRS).toEqual(['.typeclaw/last-words', '.typeclaw/github-app'])
     expect(CANONICAL_AGENT_SECRET_FILES).not.toContain('.typeclaw/incidents.json')
     const resolved = resolveHiddenPaths(createPermissionService(), tui, AGENT)
     expect(resolved.dirs).toEqual(
