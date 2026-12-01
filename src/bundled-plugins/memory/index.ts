@@ -79,18 +79,9 @@ const DEFAULT_DREAMING_SCHEDULE = '*/30 * * * *'
 const DREAMING_CRON_KEY = 'dreaming'
 const DREAMING_CRON_JOB_ID = buildPluginCronGlobalId('memory', DREAMING_CRON_KEY)
 
-// Hard ceiling on a single memory-logger spawn. The chain serializes spawns
-// per agent, so a non-settling spawn would otherwise wedge every subsequent
-// fire — including the session.end hook path that gates cron consumer's
-// inFlight cleanup. Set strictly below END_HANDLER_TIMEOUT_MS so the inner
-// spawn rejects first and the memory plugin's logger gets the attribution
-// instead of the generic hook ceiling.
-//
-// The bound detaches the orphaned spawn from the chain; it does not cancel
-// the underlying subagent session. ctx.spawnSubagent returns Promise<void>
-// with no handle, and pi-coding-agent's session.prompt accepts no
-// AbortSignal, so the half-open LLM stream stays alive until the OS reaps
-// it. The chain advances and cron resumes; the network defect is upstream.
+// Bound each fresh session's creation so a stuck factory cannot wedge the
+// queue. Once created, the logger owns the queue through model work and
+// checkpointing; releasing it early could overlap two writers.
 const SPAWN_TIMEOUT_MS = 50_000
 
 function isValidCronExpression(schedule: string): boolean {
@@ -134,7 +125,7 @@ const memoryConfigSchema = z
       .default(DEFAULT_BUFFER_BYTES),
     injectionBudgetBytes: z.number().int().min(MIN_INJECTION_BUDGET_BYTES).default(DEFAULT_INJECTION_BUDGET_BYTES),
     minIdleDeltaLines: z.number().int().min(0).default(DEFAULT_MIN_IDLE_DELTA_LINES),
-    // Test seam: per-spawn ceiling for memory-logger. Operators have no
+    // Test seam: session startup ceiling for memory-logger. Operators have no
     // reason to tune this; it exists so the wedge-recovery test can fire
     // the timeout in milliseconds instead of the production 50s. Kept
     // undocumented for users.
@@ -285,25 +276,24 @@ export function createMemoryPlugin(deps: MemoryPluginDeps = defaultDeps) {
       const dreamingSchedule = ctx.config.dreaming?.schedule ?? DEFAULT_DREAMING_SCHEDULE
 
       const idleTimers = new Map<string, ReturnType<typeof setTimeout>>()
-      const lastIdleEvent = new Map<string, { parentTranscriptPath: string | undefined; origin?: SessionOrigin }>()
+      const lastIdleEvent = new Map<
+        string,
+        {
+          parentTranscriptPath: string | undefined
+          origin?: SessionOrigin
+          cursorState: { latest?: { date: string; lineCount: number } }
+        }
+      >()
       // Byte size at the last memory-logger observation. NOTE: this is seeded by
       // `shouldTripBufferCeiling` on a session's FIRST idle WITHOUT a logger run
       // (the buffer-ceiling needs an initial baseline to measure growth against).
       // It is therefore a buffer-ceiling delta baseline, NOT a "drained up to
       // here" watermark — do not use it to decide session.end can skip.
       const bytesAtLastRun = new Map<string, number>()
-      // Byte size at the last ACTUAL memory-logger spawn (set only inside the
-      // chained spawn body). This is the real drained watermark: session.end's
-      // byte-equality skip trusts THIS, so a buffer-seeded baseline can never
-      // masquerade as "already logged" and drop an un-distilled prefix.
+      // Byte size sampled at the last completed spawn's start. The session.end
+      // fast path also requires a matching durable checkpoint before skipping.
       const bytesAtLastSpawn = new Map<string, number>()
       const linesAtLastRun = new Map<string, number>()
-      // Per-session stream-file cursor: the JSONL line count of the daily
-      // stream file at the END of this session's most recent memory-logger
-      // spawn. Keyed by sessionId, valued by `{ date, lineCount }`. Honored
-      // only when `date` matches today's date — yesterday's cursor points
-      // into yesterday's file and the spawn's payload omits it.
-      const streamCursorAtLastRun = new Map<string, { date: string; lineCount: number }>()
       // Per-session record of retrieved memory already injected this session,
       // so vector turns can de-duplicate unchanged excerpts across turns.
       // Cleared on session.end alongside the other per-session bookkeeping below.
@@ -314,8 +304,7 @@ export function createMemoryPlugin(deps: MemoryPluginDeps = defaultDeps) {
       // daily stream file at the same time. The subagent consumer would silently drop
       // a colliding fire, so we serialize spawn calls *here* (chaining each onto the
       // previous one's settlement) instead of letting the consumer choose between
-      // dropping or queueing. The chain holds at most one in-flight promise plus one
-      // queued.
+      // dropping or queueing.
       //
       // The `lastIdleEvent` lookup happens SYNCHRONOUSLY at call time and the
       // snapshot is captured in `payload` before any await. This is load-bearing
@@ -327,20 +316,15 @@ export function createMemoryPlugin(deps: MemoryPluginDeps = defaultDeps) {
       // session-end snapshot from the cleanup that follows.
       let spawnChain: Promise<void> = Promise.resolve()
 
-      const fireMemoryLogger = (sessionId: string, reason: 'idle' | 'buffer-trip' | 'session-end'): Promise<void> => {
+      const fireMemoryLogger = (sessionId: string, reason: 'idle' | 'buffer-trip' | 'session-end'): void => {
         const last = lastIdleEvent.get(sessionId)
-        if (!last || last.parentTranscriptPath === undefined) return Promise.resolve()
-        const parentTranscriptPath = last.parentTranscriptPath
-        const today = formatLocalDate()
-        const priorCursor = streamCursorAtLastRun.get(sessionId)
-        const streamLineCursor =
-          priorCursor !== undefined && priorCursor.date === today ? priorCursor.lineCount : undefined
-        const payload: MemoryLoggerPayload = {
+        if (!last || last.parentTranscriptPath === undefined) return
+        const { parentTranscriptPath, cursorState } = last
+        const source: MemoryLoggerPayload = {
           parentSessionId: sessionId,
           parentTranscriptPath,
           agentDir: ctx.agentDir,
           ...(last.origin !== undefined ? { origin: last.origin } : {}),
-          ...(streamLineCursor !== undefined ? { streamLineCursor } : {}),
         }
         // Execution authority is `system` (resolves to owner), NOT the
         // triggering turn's role: memory-logging is TypeClaw infrastructure over
@@ -357,37 +341,37 @@ export function createMemoryPlugin(deps: MemoryPluginDeps = defaultDeps) {
             ...(last.origin !== undefined ? { triggeredBy: last.origin } : {}),
           },
         }
-        const next = spawnChain
-          .catch(() => undefined)
+        spawnChain = spawnChain
           .then(async () => {
             const currentSize = await readSize(parentTranscriptPath)
             const currentLines = await readLineCount(parentTranscriptPath)
-            bytesAtLastRun.set(sessionId, currentSize)
-            // Record only an actual spawn baseline, not a buffer-only seed.
-            // session.end also confirms the durable final-entry checkpoint.
-            bytesAtLastSpawn.set(sessionId, currentSize)
-            // Monotonic: never regress below a baseline the idle gate already
-            // reserved. readLineCount returns 0 on a read error or a
-            // missing/truncated file, so an unconditional set could undo the
-            // eager reservation and reopen the over-fire window this fix closes.
-            linesAtLastRun.set(sessionId, Math.max(linesAtLastRun.get(sessionId) ?? 0, currentLines))
-            ctx.logger.info(`memory-logger spawn ${sessionId} reason=${reason} transcript_bytes=${currentSize}`)
-            try {
-              await raceSpawn(ctx.spawnSubagent('memory-logger', payload, spawnOptions), spawnTimeoutMs)
-            } catch (err) {
-              ctx.logger.error(`memory-logger spawn failed: ${err instanceof Error ? err.message : String(err)}`)
+            if (lastIdleEvent.has(sessionId)) {
+              bytesAtLastRun.set(sessionId, Math.max(bytesAtLastRun.get(sessionId) ?? 0, currentSize))
+              // Monotonic: don't undo a newer idle reservation.
+              linesAtLastRun.set(sessionId, Math.max(linesAtLastRun.get(sessionId) ?? 0, currentLines))
             }
+            // Resolve the cursor after the previous run, even for a fire that
+            // was queued while that run was still extracting.
+            const priorCursor = cursorState.latest
+            const payload =
+              priorCursor?.date === formatLocalDate() ? { ...source, streamLineCursor: priorCursor.lineCount } : source
+            ctx.logger.info(`memory-logger spawn ${sessionId} reason=${reason} transcript_bytes=${currentSize}`)
+            await ctx.spawnSubagent('memory-logger', payload, spawnOptions)
             // Capture the daily-stream line count POST-spawn so the next spawn
             // (in the same session, on the same day) can resume past anything
-            // this spawn appended. Tied to today's date — `fireMemoryLogger`
-            // checks the date before honoring the cursor.
+            // this spawn appended. Queued runs share this cursor by reference;
+            // it stays usable after session.end deletes the live map entry.
             const todayAfterSpawn = formatLocalDate()
             const streamPath = streamFilePath(ctx.agentDir, todayAfterSpawn)
             const streamLineCount = await readLineCount(streamPath)
-            streamCursorAtLastRun.set(sessionId, { date: todayAfterSpawn, lineCount: streamLineCount })
+            cursorState.latest = { date: todayAfterSpawn, lineCount: streamLineCount }
+            if (lastIdleEvent.has(sessionId)) {
+              bytesAtLastSpawn.set(sessionId, currentSize)
+            }
           })
-        spawnChain = next
-        return next
+          .catch((err: unknown) => {
+            ctx.logger.error(`memory-logger spawn failed: ${err instanceof Error ? err.message : String(err)}`)
+          })
       }
 
       const cancelTimer = (sessionId: string): void => {
@@ -406,7 +390,9 @@ export function createMemoryPlugin(deps: MemoryPluginDeps = defaultDeps) {
           bytesAtLastRun.set(sessionId, currentSize)
           return false
         }
-        return currentSize - baseline >= bufferBytes
+        if (currentSize - baseline < bufferBytes) return false
+        bytesAtLastRun.set(sessionId, currentSize)
+        return true
       }
 
       // Reserves the new baseline ATOMICALLY with the gate read — the
@@ -447,6 +433,7 @@ export function createMemoryPlugin(deps: MemoryPluginDeps = defaultDeps) {
         subagents: {
           'memory-logger': createMemoryLoggerSubagent({
             logger: subagentLogger,
+            startupTimeoutMs: spawnTimeoutMs,
             onFragmentsAppended: makeAppendHook(openAppendVectorStore),
             onReferenceStored: makeReferenceStoredHook(openAppendVectorStore),
           }),
@@ -475,14 +462,15 @@ export function createMemoryPlugin(deps: MemoryPluginDeps = defaultDeps) {
           // the plugin owns the debounce timer so memory-logger only spawns
           // after the user has been quiet for `idleMs`. Re-arming a still-armed
           // timer cancels it first, matching the previous core IdleDetector.
-          // The size-based ceiling fires synchronously when the transcript has
-          // grown by `bufferBytes` since the last run, so busy channel sessions
-          // (which rarely go idle) still produce memory updates.
+          // The size-based ceiling queues a run without waiting for the
+          // debounce or the logger, so busy channel sessions still produce
+          // memory updates without blocking idle-hook processing.
           'session.idle': async (event) => {
             if (event.origin?.kind === 'subagent') return
             lastIdleEvent.set(event.sessionId, {
               parentTranscriptPath: event.parentTranscriptPath,
               ...(event.origin !== undefined ? { origin: event.origin } : {}),
+              cursorState: lastIdleEvent.get(event.sessionId)?.cursorState ?? {},
             })
             cancelTimer(event.sessionId)
             const sessionId = event.sessionId
@@ -500,7 +488,7 @@ export function createMemoryPlugin(deps: MemoryPluginDeps = defaultDeps) {
                   )
                   return
                 }
-                void fireMemoryLogger(sessionId, 'idle')
+                fireMemoryLogger(sessionId, 'idle')
               })()
             }, idleMs)
             idleTimers.set(sessionId, timer)
@@ -510,7 +498,7 @@ export function createMemoryPlugin(deps: MemoryPluginDeps = defaultDeps) {
             ) {
               ctx.logger.info(`buffer-ceiling trip ${sessionId} bufferBytes=${bufferBytes}`)
               cancelTimer(sessionId)
-              await fireMemoryLogger(sessionId, 'buffer-trip')
+              fireMemoryLogger(sessionId, 'buffer-trip')
             }
           },
           'session.turn.start': async (event) => {
@@ -541,7 +529,7 @@ export function createMemoryPlugin(deps: MemoryPluginDeps = defaultDeps) {
           // silence on a 22 KB transcript before the new session even starts
           // its cold-start chain.
           //
-          // Safety: `fireMemoryLogger` captures the payload synchronously from
+          // Safety: `fireMemoryLogger` captures the source synchronously from
           // `lastIdleEvent` (see comment above), so the `delete` calls below
           // cannot race with the chained spawn. `spawnChain` still serializes
           // memory-logger fires per agentDir — the detached promise is queued
@@ -553,8 +541,8 @@ export function createMemoryPlugin(deps: MemoryPluginDeps = defaultDeps) {
           // this hook returning and `spawnChain` settling, the session-end
           // memory-logger fire is lost (its transcript fragments don't make
           // it into today's daily stream). This is already true for the idle
-          // and buffer-trip paths, which are timer-driven and fire-and-forget
-          // by design. Session JSONLs are force-committed elsewhere, so no
+          // and buffer-trip paths, which also don't wait for extraction.
+          // Session JSONLs are force-committed elsewhere, so no
           // user-visible transcript is lost — only the LLM-distilled stream
           // fragments for the final batch.
           'session.end': (event) => {
@@ -566,7 +554,7 @@ export function createMemoryPlugin(deps: MemoryPluginDeps = defaultDeps) {
             const sessionId = event.sessionId
             // The skip path detaches via `void (async () => …)()` because
             // readSize requires an await. fireMemoryLogger itself captures its
-            // payload synchronously from `lastIdleEvent` (see fireMemoryLogger
+            // source synchronously from `lastIdleEvent` (see fireMemoryLogger
             // comment block), so the `lastIdleEvent.delete` that follows can
             // never race with the chained spawn. The bookkeeping deletes are
             // dispatched alongside (not blocking the hook return) to preserve the
@@ -606,12 +594,11 @@ export function createMemoryPlugin(deps: MemoryPluginDeps = defaultDeps) {
                   }
                 }
               }
-              if (!skip) void fireMemoryLogger(sessionId, 'session-end')
+              if (!skip) fireMemoryLogger(sessionId, 'session-end')
               lastIdleEvent.delete(sessionId)
               bytesAtLastRun.delete(sessionId)
               bytesAtLastSpawn.delete(sessionId)
               linesAtLastRun.delete(sessionId)
-              streamCursorAtLastRun.delete(sessionId)
             })()
           },
         },
@@ -730,17 +717,5 @@ async function readLineCount(path: string): Promise<number> {
     return count
   } catch {
     return 0
-  }
-}
-
-async function raceSpawn(work: Promise<void>, ms: number): Promise<void> {
-  let timer: ReturnType<typeof setTimeout> | null = null
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`memory-logger spawn timed out after ${ms}ms`)), ms)
-  })
-  try {
-    await Promise.race([work, timeout])
-  } finally {
-    if (timer !== null) clearTimeout(timer)
   }
 }

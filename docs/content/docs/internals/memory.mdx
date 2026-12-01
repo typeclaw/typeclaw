@@ -36,6 +36,8 @@ Dreaming gives the deliberate intent weight while applying its usual consolidati
 
 ### Extraction pages and checkpoint safety
 
+Idle, buffer-growth, and session-end triggers queue extraction without waiting for it to finish. The per-agent queue waits for each logger run to settle before starting the next. The 50-second startup deadline applies to creation of each fresh extraction session, not to model execution or checkpoint writes. A stuck startup lets the queue advance; a session that arrives late is disposed without running its model.
+
 The extractor view omits provider accounting, transport metadata, and opaque replay signatures at their known message paths. Content, timestamps, attribution, entry/parent IDs, tool-call links, error state, and unknown evidence fields remain. The canonical session JSONL is never rewritten.
 
 The runtime fixes the transcript boundary for each drain and supplies each bounded page in a fresh session. A parent system record identical to one an earlier committed page showed is replaced by a `repeated-system-record` stub (entry ID and size) that the logger can read back in chunks with a dedicated reader tool (`system-record-tool.ts`); checkpoints and cursors are unaffected. An oversized projected record is represented by exact `entry-part` text segments, anchored to its original entry ID. Partial progress is a versioned `memory-page:` cursor containing the source-file hash, entry digest, and character offset; a changed entry replays from its beginning. Legacy entry-ID checkpoints remain readable. Older binaries do not understand partial-page cursors, so drain pending pages before downgrading.
