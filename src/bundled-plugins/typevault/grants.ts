@@ -15,7 +15,7 @@ export type GrantIssuer = {
   revoke: (label: string) => Promise<void>
 }
 
-type Held = { token: string; tier: string; label: string; issuedAt: number }
+type Held = { token: string; tier: string; label: string; issuedAt: number; reservedUntil: number }
 
 // Every grant gets its own label (`session:<id>:<n>`), so the audit trail names
 // the session and a superseded grant can be revoked alone: typevault keeps one
@@ -38,15 +38,22 @@ export function createSessionGrants(issuer: GrantIssuer, now: () => number = Dat
   }
 
   return {
-    tokenFor(sessionId: string, tier: string): Promise<string> {
+    // `validForMs` reserves the returned grant for that long, for a caller whose
+    // work outlives this call (a request only the same grant can later take):
+    // a same-tier call meanwhile reuses it instead of renewing, as long as it
+    // has not expired. A role change still replaces it at once.
+    tokenFor(sessionId: string, tier: string, options: { validForMs?: number } = {}): Promise<string> {
       return serialize(sessionId, async () => {
         const current = held.get(sessionId)
-        if (
-          current !== undefined &&
-          current.tier === tier &&
-          now() - current.issuedAt < GRANT_TTL_MS - REISSUE_MARGIN_MS
-        ) {
-          return current.token
+        const validFor = options.validForMs ?? 0
+        if (current !== undefined && current.tier === tier) {
+          const age = now() - current.issuedAt
+          const fresh = age < GRANT_TTL_MS - REISSUE_MARGIN_MS - validFor
+          const reserved = now() < current.reservedUntil && age + validFor < GRANT_TTL_MS
+          if (fresh || reserved) {
+            current.reservedUntil = Math.max(current.reservedUntil, now() + validFor)
+            return current.token
+          }
         }
         // Revoke the old grant before exposing the replacement: after a role downgrade the
         // old, higher-tier token must stop working even if it was copied. It
@@ -57,7 +64,7 @@ export function createSessionGrants(issuer: GrantIssuer, now: () => number = Dat
         }
         const label = `${sessionLabel(sessionId)}:${++sequence}`
         const token = await issuer.issue({ tier, label })
-        held.set(sessionId, { token, tier, label, issuedAt: now() })
+        held.set(sessionId, { token, tier, label, issuedAt: now(), reservedUntil: now() + validFor })
         return token
       })
     },

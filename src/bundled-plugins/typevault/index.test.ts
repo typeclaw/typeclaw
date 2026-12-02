@@ -117,6 +117,47 @@ describe('createSessionGrants', () => {
     ])
   })
 
+  test('renews a grant early when the caller needs it to outlast the renewal window', async () => {
+    // given a grant 5 minutes short of its renewal window
+    const { issuer, issued } = fakeIssuer()
+    let now = 0
+    const grants = createSessionGrants(issuer, () => now)
+    const first = await grants.tokenFor('s1', 'member')
+    now = 11 * 60 * 60 * 1000 + 25 * 60 * 1000
+
+    // when an ordinary caller and one needing ten more minutes ask for it
+    const ordinary = await grants.tokenFor('s1', 'member')
+    const lasting = await grants.tokenFor('s1', 'member', { validForMs: 10 * 60 * 1000 })
+
+    // then only the second gets a fresh grant
+    expect(ordinary).toBe(first)
+    expect(lasting).not.toBe(first)
+    expect(issued.map((request) => request.label)).toEqual(['session:s1:1', 'session:s1:2'])
+  })
+
+  test('keeps a grant reserved for an open request while a second request and bash ask for it, until a role change', async () => {
+    // given a request that reserved an 11h19m-old grant for ten minutes
+    const { issuer, issued, revoked } = fakeIssuer()
+    let now = 0
+    const grants = createSessionGrants(issuer, () => now)
+    const first = await grants.tokenFor('s1', 'member')
+    now = 11 * 60 * 60 * 1000 + 19 * 60 * 1000
+    expect(await grants.tokenFor('s1', 'member', { validForMs: 10 * 60 * 1000 })).toBe(first)
+
+    // when a second request two minutes later, and bash past the renewal window, ask for it
+    now += 2 * 60 * 1000
+    const second = await grants.tokenFor('s1', 'member', { validForMs: 10 * 60 * 1000 })
+    now += 9 * 60 * 1000
+    const bash = await grants.tokenFor('s1', 'member')
+
+    // then both reuse the reserved grant, and only a role change replaces it
+    expect([second, bash]).toEqual([first, first])
+    expect(revoked).toEqual([])
+    await grants.tokenFor('s1', 'guest')
+    expect(revoked).toEqual(['session:s1:1'])
+    expect(issued.map((request) => request.tier)).toEqual(['member', 'guest'])
+  })
+
   test('a failed downgrade revocation keeps the old grant held, and the retry revokes it before issuing', async () => {
     const { issuer, issued, revoked } = fakeIssuer({ failRevokes: 1 })
     const grants = createSessionGrants(issuer)

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
 import { createClient, type Passkey, parseEntryName } from 'typevault'
 
@@ -15,16 +15,37 @@ import {
   createPasskeyTool,
 } from '@/bundled-plugins/managed-browser'
 import { createPermissionService } from '@/permissions'
-import { typevaultCliPath } from '@/typevault/cli-path'
+import { typevaultBashCliPath, typevaultCliPath } from '@/typevault/cli-path'
 import { reconcileTypevault } from '@/typevault/lifecycle'
-import { ensureRoleTiers, grantAccess, typevaultDir, typevaultEnv, vaultAdmin } from '@/typevault/vault'
+import {
+  agentSocketPath,
+  ensureRoleTiers,
+  grantAccess,
+  runtimeConfigRoot,
+  typevaultDir,
+  typevaultEnv,
+  vaultAdmin,
+} from '@/typevault/vault'
 
+// The package exports no way to fill a secret page, so the test seals a submission the way the page's own script does.
+import { seal } from '../../../node_modules/typevault/src/core/crypto'
+import { utf8 } from '../../../node_modules/typevault/src/core/encoding'
 import { createSessionGrants } from './grants'
 import { createVaultRequestTool } from './request'
 import { activateVaultRuntime, cronExecVaultEnv, readVaultValue } from './runtime'
 
 const logger = { info: () => {}, warn: () => {}, error: () => {} }
 let dir: string
+let grants: ReturnType<typeof createSessionGrants>
+// Pinned so a test can reach the secret page the daemon serves on its first request.
+let promptPort: number
+
+const cronOrigin = (scheduledByRole: string) => ({
+  kind: 'cron' as const,
+  jobId: 'monitor',
+  jobKind: 'exec' as const,
+  scheduledByRole,
+})
 
 // Grants are container-stage (Linux); the typevault daemon these tests start
 // does not run on the Windows CI runner.
@@ -42,8 +63,11 @@ beforeEach(async () => {
       fields: { password: { type: 'secret', value: `${tier}-password-value` } },
     })
   }
-  const admin = vaultAdmin(dir)
-  const grants = createSessionGrants({
+  const probe = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } })
+  promptPort = probe.port
+  probe.stop(true)
+  const admin = vaultAdmin(dir, { promptPort })
+  grants = createSessionGrants({
     issue: ({ tier, label }) => admin.grant({ tiers: [tier], ttl: '5m', label }),
     revoke: async (label) => {
       await admin.revoke({ label })
@@ -83,6 +107,52 @@ describe.skipIf(process.platform === 'win32')('vault_request', () => {
     expect(details.status).toBe('opened')
     expect(details.link).toMatch(/^https:\/\/agent\.example\.com\/r\/[A-Za-z0-9_-]{22}$/)
     expect(details.code.length).toBeGreaterThan(0)
+  })
+
+  test('an ephemeral request hands its value once to the bash command that takes it by id, and stores nothing', async () => {
+    // given a one-time request a session with vault.use opened
+    const tool = createVaultRequestTool(async () => ({ status: 'ready', url: `http://127.0.0.1:${promptPort}` }))
+    const result = await tool.execute(
+      tool.parameters.parse({ name: 'typevault://resend', reason: 'send the digest', ephemeral: true }),
+      { ...ctx(), origin: cronOrigin('member') },
+    )
+    const { link, id } = result.details as { link: string; id: string }
+    const text = result.content.map((part) => (part.type === 'text' ? part.text : '')).join('')
+    expect(text).toContain(`typevault request typevault://resend --id ${id} --ephemeral -- <command>`)
+
+    // when model bash runs that command with the session's grant, and the user submits the page
+    const bashEnv = {
+      ...process.env,
+      TYPECLAW_VAULT_GRANT: grants.heldToken('s1') ?? '',
+      TYPECLAW_VAULT_DIR: typevaultDir(dir),
+      TYPECLAW_VAULT_RUN_DIR: dirname(agentSocketPath(dir, runtimeConfigRoot(dir))),
+    }
+    const printKey = 'console.log("key=" + process.env.MAIL_KEY)'
+    const take = ['request', 'typevault://resend', '--id', id, '--ephemeral', '--env', 'MAIL_KEY', '--']
+    const child = Bun.spawn([process.execPath, typevaultBashCliPath(), ...take, process.execPath, '-e', printKey], {
+      env: bashEnv,
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    expect(await submitSecret(link, 'resend', 're_one_time_value')).toBe(204)
+
+    // then the command got the value with its output masked, and the vault holds no entry for it
+    const [code, stdout] = await Promise.all([child.exited, new Response(child.stdout).text()])
+    expect({ code, stdout }).toEqual({ code: 0, stdout: 'key=[redacted]\n' })
+    const listed = Bun.spawn([process.execPath, typevaultBashCliPath(), 'ls'], { env: bashEnv, stdout: 'pipe' })
+    expect(await new Response(listed.stdout).text()).not.toContain('resend')
+  })
+
+  test('a session without vault.use cannot open a one-time request its bash could never take', async () => {
+    const tool = createVaultRequestTool(async () => ({ status: 'ready', url: 'https://agent.example.com' }))
+
+    const result = await tool.execute(
+      tool.parameters.parse({ name: 'typevault://resend', reason: 'send the digest', ephemeral: true }),
+      { ...ctx(), origin: cronOrigin('guest') },
+    )
+
+    expect(result.details).toEqual({ status: 'failed' })
+    expect(result.content.map((part) => (part.type === 'text' ? part.text : '')).join('')).toContain('vault.use')
   })
 
   test('a turn stopped while the tunnel starts opens nothing', async () => {
@@ -540,13 +610,6 @@ describe.skipIf(process.platform === 'win32')('browser_passkey', () => {
 })
 
 describe.skipIf(process.platform === 'win32')('exec cron vault access', () => {
-  const cronOrigin = (scheduledByRole: string) => ({
-    kind: 'cron' as const,
-    jobId: 'monitor',
-    jobKind: 'exec' as const,
-    scheduledByRole,
-  })
-
   const runTypevault = async (env: Record<string, string>, args: string) => {
     const child = Bun.spawn(['/bin/sh', '-c', `typevault ${args}`], {
       cwd: dir,
@@ -610,3 +673,14 @@ describe.skipIf(process.platform === 'win32')('exec cron vault access', () => {
     expect(issued).toEqual([])
   })
 })
+
+/** Fills a secret page with `value` for `name` as the user's browser would, and returns the page's answer status. */
+async function submitSecret(url: string, name: string, value: string): Promise<number> {
+  const page = await (await fetch(url)).text()
+  const view = JSON.parse(/<script type="application\/json" id="tv-data">(.*?)<\/script>/s.exec(page)?.[1] ?? '{}')
+  const now = new Date().toISOString()
+  const payload = { v: 1, name, fields: { $default: { type: 'secret', value } }, tags: [], created: now, rotated: now }
+  const body = new Uint8Array(await seal(view.recipients, utf8(JSON.stringify(payload))))
+  const posted = await fetch(url, { method: 'POST', body, headers: { 'content-type': 'application/octet-stream' } })
+  return posted.status
+}
