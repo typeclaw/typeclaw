@@ -71,7 +71,9 @@ When a secret is missing from this agent's vault, call `vault_request` with the 
 
 If `vault_request` says the page has no public URL yet, its tunnel is still starting; try again in a moment. If it says the tunnel is down, do not wait for it: tell the user you cannot open a secret link right now and why.
 
-Don't run `typevault request` in bash: its link points at this container's loopback address, which the user cannot open. Only `vault_request` serves the page through the public tunnel.
+For a secret you need only once (a one-time code, a short-lived token), don't store it: call `vault_request` with `ephemeral: true`, send the link and match code, then run the command it returns in bash, e.g. `typevault request typevault://deploy-otp --id <id> --ephemeral -- ./confirm.sh`. It waits for the user to submit, then puts the value once into that command's env, named like `run` would name it (`--env NAME` picks the default field's variable). Nothing is written to the vault, so keep the value inside that command.
+
+Don't open a page with `typevault request` in bash: its link points at this container's loopback address, which the user cannot open. Only `vault_request` serves the page through the public tunnel; bash joins it with `--id`.
 
 ## Store secrets
 
