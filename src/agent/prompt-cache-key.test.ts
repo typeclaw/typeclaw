@@ -39,9 +39,9 @@ describe('promptCacheKeyForOrigin', () => {
 
 describe('sharedSessionIdForOrigin', () => {
   test('short-lived sessions share their origin key as the session id', () => {
-    const subagent: SessionOrigin = { kind: 'subagent', subagent: 'explorer', parentSessionId: 'parent-a' }
+    const subagent: SessionOrigin = { kind: 'subagent', subagent: 'reviewer', parentSessionId: 'parent-a' }
 
-    expect(sharedSessionIdForOrigin(subagent)).toBe('typeclaw:subagent:explorer')
+    expect(sharedSessionIdForOrigin(subagent)).toBe('typeclaw:subagent:reviewer')
     expect(sharedSessionIdForOrigin({ kind: 'system', component: 'backup' })).toBe('typeclaw:system:backup')
   })
 
@@ -229,13 +229,22 @@ describe('session requests', () => {
   })
 
   test('codex subagent sessions share the session-id header and body key', async () => {
-    const first = await capturePromptCacheKey({ kind: 'subagent', subagent: 'explorer', parentSessionId: 'a' }, codex)
-    const second = await capturePromptCacheKey({ kind: 'subagent', subagent: 'explorer', parentSessionId: 'b' }, codex)
+    const first = await capturePromptCacheKey({ kind: 'subagent', subagent: 'reviewer', parentSessionId: 'a' }, codex)
+    const second = await capturePromptCacheKey({ kind: 'subagent', subagent: 'reviewer', parentSessionId: 'b' }, codex)
 
-    expect(first.affinity).toBe('typeclaw:subagent:explorer')
-    expect(second.affinity).toBe('typeclaw:subagent:explorer')
-    expect(first.key).toBe('typeclaw:subagent:explorer')
-    expect(second.key).toBe('typeclaw:subagent:explorer')
+    expect(first.affinity).toBe('typeclaw:subagent:reviewer')
+    expect(second.affinity).toBe('typeclaw:subagent:reviewer')
+    expect(first.key).toBe('typeclaw:subagent:reviewer')
+    expect(second.key).toBe('typeclaw:subagent:reviewer')
+  })
+
+  test('codex explorer and scout sessions keep their own session-id header and body key', async () => {
+    for (const subagent of ['explorer', 'scout']) {
+      const probe = await capturePromptCacheKey({ kind: 'subagent', subagent, parentSessionId: 'a' }, codex)
+
+      expect(probe.affinity).toBe(probe.sessionId)
+      expect(probe.key).toBe(probe.sessionId)
+    }
   })
 
   test('a non-Latin subagent name still yields a sendable session affinity header', async () => {
