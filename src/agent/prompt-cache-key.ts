@@ -16,11 +16,20 @@ export function promptCacheKeyForOrigin(origin: SessionOrigin | undefined): stri
   return key === undefined ? undefined : Array.from(key).slice(0, PROMPT_CACHE_KEY_MAX_LENGTH).join('')
 }
 
+// Subagents whose shared prefix is too small to pay for a shared route. Many
+// run at once, and on one shared key their histories spill across cache
+// machines: a follow-up call lands where only the shared prefix is warm and
+// re-pays its whole history. Production measurements put explorer's miss rate
+// at about 3% with 1-2 calls a minute and 15-20% above five, which cost more
+// than its ~2.4K-token shared prefix saved on first calls; scout behaved the
+// same. These keep pi's per-session id and key, like long-lived sessions.
+const PER_SESSION_AFFINITY_SUBAGENTS: ReadonlySet<string> = new Set(['explorer', 'scout'])
+
 function unboundedPromptCacheKey(origin: SessionOrigin | undefined): string | undefined {
   if (origin === undefined) return undefined
   switch (origin.kind) {
     case 'subagent':
-      return `typeclaw:subagent:${origin.subagent}`
+      return PER_SESSION_AFFINITY_SUBAGENTS.has(origin.subagent) ? undefined : `typeclaw:subagent:${origin.subagent}`
     case 'system':
       return `typeclaw:system:${origin.component}`
     case 'tui':
@@ -46,7 +55,7 @@ function unboundedPromptCacheKey(origin: SessionOrigin | undefined): string | un
 export function sharedSessionIdForOrigin(origin: SessionOrigin | undefined): string | undefined {
   const shared =
     origin?.kind === 'subagent' || origin?.kind === 'system'
-      ? unboundedPromptCacheKey(origin)!
+      ? unboundedPromptCacheKey(origin)
       : origin?.kind === 'cron'
         ? `typeclaw:cron:${origin.jobId}`
         : undefined
