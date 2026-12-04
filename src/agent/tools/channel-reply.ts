@@ -315,7 +315,10 @@ export function createChannelReplyTool({
           ...(params.link_previews !== undefined ? { link_previews: params.link_previews } : {}),
           ...(attachments !== undefined ? { attachments } : {}),
         },
-        outboundOrigin ? { origin: outboundOrigin } : undefined,
+        {
+          ...(outboundOrigin ? { origin: outboundOrigin } : {}),
+          ...(sessionId !== '' ? { authorSessionId: sessionId } : {}),
+        },
       )
 
       if (!result.ok) {

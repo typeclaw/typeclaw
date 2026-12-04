@@ -40,6 +40,7 @@ import { promptPersistentTurnWithFallback } from '@/agent/turn-runner'
 import { type Command, type CommandPermission, type CommandResult, createCommandRegistry } from '@/commands'
 import { getConfig, resolveModel } from '@/config'
 import { effectiveModels } from '@/config/model-overrides'
+import { isModelRef, type ModelRef } from '@/config/providers'
 import { CORE_PERMISSIONS, type MatchableOrigin, type PermissionService } from '@/permissions'
 import type { ChannelOutboundBeforeEvent, ChannelOutboundOrigin, HookBus } from '@/plugin'
 import { extractClaimCode } from '@/role-claim'
@@ -1670,6 +1671,11 @@ export type SendOptions = TransportSendOptions & {
   outputKind?: 'substantive' | 'status' | 'meta'
   // Runtime-owned provenance; never populated from model tool arguments.
   origin?: ChannelOutboundOrigin
+  // Runtime-owned id of the session whose own tool call issued this send.
+  // Only a send authored by the destination's in-flight turn gets the
+  // `workedFooter`; a cron notice or another session's post to a busy
+  // conversation omits it and stays bare.
+  authorSessionId?: string
   // Delivery outside any turn (a notice about the previous run's death). Like
   // recovery, it never reads or mutates the destination's live-turn accounting,
   // so it cannot be mistaken for an active turn's reply.
@@ -3514,7 +3520,13 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
         keyId,
         room,
         session: created.session,
-        activeModelRef: resolveFallbackChain(effectiveModels(getConfig(), origin), undefined)[0]!,
+        // The factory may resolve its model before a config reload lands, so
+        // seed from what it installed; otherwise the runner would skip the
+        // switch to the reloaded primary and the footer would name a model
+        // that did not serve the reply.
+        activeModelRef:
+          installedModelRef(created.session) ??
+          resolveFallbackChain(effectiveModels(getConfig(), origin), undefined)[0]!,
         turnStartedAt: null,
         turnThinkingDefault: created.session.thinkingLevel,
         lastQuestionSignal: null,
@@ -8455,10 +8467,11 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     }
 
     // The model's own reply during a turn carries how long the turn has run and
-    // which model is serving it after any fallback. System sends and
-    // attachment posts stay bare.
+    // which model is serving it after any fallback. Only the in-flight turn's
+    // own session can author it; system sends and attachment posts stay bare.
     if (
       live?.promptInFlight === true &&
+      opts?.authorSessionId === live.sessionId &&
       live.turnStartedAt !== null &&
       deliveryMatchesAccounting &&
       source === 'tool' &&
@@ -11540,6 +11553,13 @@ function refreshQuoteCandidate(
 
 function hasInterveningObserved(primaryReceivedAt: number, observed: readonly QuoteAnchorObservedEntry[]): boolean {
   return observed.some((o) => o.source === 'observed' && o.receivedAt >= primaryReceivedAt)
+}
+
+function installedModelRef(session: ChannelAgentSession): ModelRef | undefined {
+  const model = session.model
+  if (model === undefined) return undefined
+  const ref = `${model.provider}/${model.id}`
+  return isModelRef(ref) ? ref : undefined
 }
 
 // "Worked for 9m 26s · provider/model"
