@@ -119,6 +119,35 @@ test('plugin handoff lookalikes cannot exempt remote-looking or credential opera
   }
 })
 
+test('free-text values that only mention paths are not file operands, short path-shaped values still fail closed', async () => {
+  const agentDir = await mkdtemp(path.join(tmpdir(), 'typeclaw-free-text-operand-'))
+
+  try {
+    const description =
+      '0.2.24 cut: update pins.json to dori-extension eec5dfd9, split desktop/web/extension ownership, and add timeouts in client.ts and agent-kit.ts.'
+    await expect(
+      enforceAndPinToolFiles({
+        tool: 'mcp_call',
+        args: { properties: { Description: description, Notes: 'line one\nsee apps/desktop/main.ts' } },
+        agentDir,
+        genericInputs: true,
+        toolProvenance: 'plugin',
+      }),
+    ).resolves.toBeDefined()
+    await expect(
+      enforceAndPinToolFiles({
+        tool: 'mcp_call',
+        args: { properties: { Description: 'notes/my plan.md' } },
+        agentDir,
+        genericInputs: true,
+        toolProvenance: 'plugin',
+      }),
+    ).rejects.toThrow(/ambiguous local file operand/)
+  } finally {
+    await rm(agentDir, { recursive: true, force: true })
+  }
+})
+
 // Windows has no FIFOs (mkfifo), which these tests use to hold a bash call or a
 // process at a known point, or to stand in for a non-regular config file.
 const fifosUnavailable = process.platform === 'win32'
