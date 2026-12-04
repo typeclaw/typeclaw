@@ -627,6 +627,7 @@ type RetryBehavior =
   | 'soft-transient'
   | 'soft-throttle'
   | 'soft-observer-ttfb-timeout'
+  | 'soft-incomplete-stream'
   | 'success'
 
 function retryableFakeSession(behaviors: RetryBehavior[], onAttempt?: () => void) {
@@ -646,14 +647,21 @@ function retryableFakeSession(behaviors: RetryBehavior[], onAttempt?: () => void
       messages.push({ role: 'assistant', stopReason: 'error' })
       throw new Error('socket hang up')
     }
-    if (behavior === 'soft-transient' || behavior === 'soft-throttle' || behavior === 'soft-observer-ttfb-timeout') {
+    if (
+      behavior === 'soft-transient' ||
+      behavior === 'soft-throttle' ||
+      behavior === 'soft-observer-ttfb-timeout' ||
+      behavior === 'soft-incomplete-stream'
+    ) {
       messages.push({ role: 'assistant', stopReason: 'error' })
       const errorMessage =
         behavior === 'soft-throttle'
           ? '429 Too Many Requests'
           : behavior === 'soft-observer-ttfb-timeout'
             ? 'openai-codex timed out before response headers after 30000ms (typeclaw observer timeout)'
-            : 'ECONNRESET'
+            : behavior === 'soft-incomplete-stream'
+              ? 'Incomplete JSON segment at the end'
+              : 'ECONNRESET'
       for (const cb of listeners)
         cb({ type: 'message_end', message: { role: 'assistant', stopReason: 'error', errorMessage } })
       return
@@ -898,6 +906,31 @@ describe('promptPersistentTurnWithFallback no-progress envelope', () => {
 })
 
 describe('promptPersistentTurnWithFallback same-ref retry', () => {
+  test('an incomplete Gemini stream advances to the fallback ref without replaying the same ref', async () => {
+    // given: ref A ends with a truncated stream; ref B succeeds
+    const fake = retryableFakeSession(['soft-incomplete-stream', 'success'])
+    const attemptedRefs: ModelRef[] = []
+
+    const result = await promptPersistentTurnWithFallback({
+      refs: [REF_A, REF_B],
+      currentModelRef: REF_A,
+      session: fake.session,
+      text: 'hello',
+      circuit: new ThrottleCircuit(),
+      shouldFailover: (err) => isFailoverWorthy(err.message),
+      setModelForRef: async () => {},
+      beforeAttempt: (ref) => {
+        attemptedRefs.push(ref)
+      },
+    })
+
+    // then: one attempt per ref, in chain order, and the fallback answered
+    expect(result.success).toBe(true)
+    expect(result.refUsed).toBe(REF_B)
+    expect(attemptedRefs).toEqual([REF_A, REF_B])
+    expect(fake.attempts()).toBe(2)
+  })
+
   test('an authorized retry resumes from a completed tool result despite tool activity', async () => {
     const listeners = new Set<(event: FakeEvent) => void>()
     const messages: Array<{ role: string; stopReason?: string }> = []

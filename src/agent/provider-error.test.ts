@@ -357,6 +357,12 @@ describe('isFailoverWorthy', () => {
     expect(isFailoverWorthy('WebSocket closed 1000: context length exceeded')).toBe(false)
   })
 
+  test('an incomplete Gemini stream (Incomplete JSON segment) fails over without a same-ref replay', () => {
+    expect(isFailoverWorthy('Incomplete JSON segment at the end')).toBe(true)
+    expect(isRetryableSameRef('Incomplete JSON segment at the end')).toBe(false)
+    expect(isFailoverWorthy('Incomplete JSON segment at the end: 401 unauthorized')).toBe(false)
+  })
+
   test('a provider transport / expired-session failure IS failover-worthy (the cron-report incident)', () => {
     expect(isFailoverWorthy('provider_transport_failure')).toBe(true)
     expect(

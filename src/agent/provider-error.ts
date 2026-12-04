@@ -171,6 +171,15 @@ const OBSERVER_TTFB_TIMEOUT = /timed out before response headers/i
 const TRANSPORT_FAILURE =
   /provider[_ -]?transport[_ -]?failure|(?:websocket|ws)(?: connection)?(?:(?: was| is)? closed|.*failed)|expected 101|session expired/i
 
+// `Incomplete JSON segment at the end` is what @google/genai throws when a
+// streamed Gemini response ends with a partial event still buffered. That can
+// be a dropped stream or a malformed final event, so it says only that the
+// response was incomplete. It is failover-only on purpose: it stays out of
+// `isRetryableSameRef`, because the turn has often streamed for minutes before
+// the cut, and replaying the same ref first would stall the user for another
+// long attempt before the fallback ref is ever tried.
+const INCOMPLETE_STREAM = /incomplete json segment/i
+
 // Auth failure: the provider rejected our credentials (bad/expired/missing API
 // key or token, 401/403, failed authentication). Account-wide — a different ref shares the
 // same credential problem — so this is BOTH a redacted safe-message class (a
@@ -336,7 +345,12 @@ export function isObserverTtfbTimeout(raw: string): boolean {
 export function isFailoverWorthy(raw: string): boolean {
   if (CONTEXT_OVERFLOW.test(raw)) return false
   if (NON_FAILOVER_FAULT.test(raw)) return false
-  return isThrottleOrOverload(raw) || OBSERVER_TIMEOUT.test(raw) || TRANSPORT_FAILURE.test(raw)
+  return (
+    isThrottleOrOverload(raw) ||
+    OBSERVER_TIMEOUT.test(raw) ||
+    TRANSPORT_FAILURE.test(raw) ||
+    INCOMPLETE_STREAM.test(raw)
+  )
 }
 
 // Transient network / upstream 5xx signals that a same-model replay may clear.
