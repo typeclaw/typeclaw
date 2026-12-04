@@ -24,6 +24,7 @@ import { Type } from 'typebox'
 
 import type { AgentSession, SessionOriginRef } from '@/agent'
 import { LiveSubagentRegistry, newestRunningBackgroundChildStartedAt } from '@/agent/live-subagents'
+import { resolveFallbackChain } from '@/agent/model-fallback'
 import { createChannelLookAtTool } from '@/agent/multimodal/look-at'
 import { detectProviderError } from '@/agent/provider-error'
 import type { RestartHandoff } from '@/agent/restart-handoff'
@@ -46,6 +47,8 @@ import {
 } from '@/channels/github-review-turn-ledger'
 import { RecoveryOutbox } from '@/channels/recovery-outbox'
 import { createSubagentCompletionBridge } from '@/channels/subagent-completion-bridge'
+import { getConfig } from '@/config'
+import { effectiveModels } from '@/config/model-overrides'
 import type { PermissionService } from '@/permissions'
 import { createPermissionService } from '@/permissions/permissions'
 import { rolesConfigSchema } from '@/permissions/schema'
@@ -96,6 +99,7 @@ import {
   EMPTY_TURN_RETRY_NUDGE,
   GITHUB_REVIEW_THREAD_CLOSEOUT_FALLBACK_TEXT,
   extractPlainTextChannelToolCallText,
+  formatWorkedFooter,
   getPlainTextChannelToolCallKind,
   stripTrailingLeakedToolCall,
   HISTORY_ATTACHMENT_LIMIT,
@@ -26128,5 +26132,113 @@ describe('channel handoff', () => {
     const live = originRefs[0]!.current
     expect(permissions.resolveRole(live)).toBe('support')
     expect(permissions.has(live, 'fs.see.private')).toBe(false)
+  })
+})
+
+describe('workedFooter', () => {
+  test('formats seconds, minutes and hours like the Slack footer', () => {
+    expect(formatWorkedFooter(59_999, 'google/gemini-4-neon')).toBe('Worked for 59s · google/gemini-4-neon')
+    expect(formatWorkedFooter(566_000, 'anthropic/claude-opus-5-5')).toBe(
+      'Worked for 9m 26s · anthropic/claude-opus-5-5',
+    )
+    expect(formatWorkedFooter(3_723_000, 'openai/gpt-6-astra')).toBe('Worked for 1h 2m · openai/gpt-6-astra')
+  })
+
+  async function footersForTurn(config: ChannelAdapterConfig): Promise<Array<string | undefined>> {
+    const dir = await tempDir()
+    const nowRef = { value: 1000 }
+    const { router, sessions } = makeRouter(dir, { nowRef, config })
+    const footers: Array<string | undefined> = []
+    router.registerOutbound(KEY.adapter, async (m) => {
+      footers.push(m.footer)
+      return { ok: true }
+    })
+    await router.route(inbound({ externalMessageId: 'wf-0', text: '봇 이거 확인해줘' }))
+    sessions[0]!.onPrompt = async () => {
+      nowRef.value += 566_000
+      await router.send({ ...KEY, text: '확인했어요. 문제 없어요.' }, { authorSessionId: 'ses_fake_1' })
+    }
+    await router.__testing!.flushDebounce(KEY)
+    await router.send({ ...KEY, text: 'out-of-turn notice' }, { authorSessionId: 'ses_fake_1' })
+    return footers
+  }
+
+  test('stamps elapsed time and the serving model onto the reply sent during the turn', async () => {
+    const footers = await footersForTurn({ ...baseConfig, workedFooter: true })
+    expect(footers).toHaveLength(2)
+    expect(footers[0]).toMatch(/^Worked for 9m 26s · [\w.-]+\/[\w./-]+$/)
+    expect(footers[1]).toBeUndefined()
+  })
+
+  test('leaves replies bare when workedFooter is off', async () => {
+    const footers = await footersForTurn(baseConfig)
+    expect(footers).toEqual([undefined, undefined])
+  })
+
+  test('leaves a cron notice or another session send to a busy conversation bare', async () => {
+    // given: a turn is in flight in the destination conversation
+    const dir = await tempDir()
+    const { router, sessions } = makeRouter(dir, { config: { ...baseConfig, workedFooter: true } })
+    const footers: Array<[string | undefined, string | undefined]> = []
+    router.registerOutbound(KEY.adapter, async (m) => {
+      footers.push([m.text, m.footer])
+      return { ok: true }
+    })
+    await router.route(inbound({ externalMessageId: 'wf-cron', text: '봇 이거 확인해줘' }))
+    sessions[0]!.onPrompt = async () => {
+      // when: a cron job and an unrelated session post into it mid-turn, then the turn replies
+      await router.send(
+        { ...KEY, text: 'cron: nightly backup finished' },
+        { origin: { kind: 'cron', jobId: 'nightly' } },
+      )
+      await router.send({ ...KEY, text: 'handed over from another thread' }, { authorSessionId: 'ses_other' })
+      await router.send({ ...KEY, text: '확인했어요.' }, { authorSessionId: 'ses_fake_1' })
+    }
+    await router.__testing!.flushDebounce(KEY)
+
+    // then: only the turn's own reply carries the footer
+    expect(footers).toHaveLength(3)
+    expect(footers[0]).toEqual(['cron: nightly backup finished', undefined])
+    expect(footers[1]).toEqual(['handed over from another thread', undefined])
+    expect(footers[2]![1]).toMatch(/^Worked for \d+s · /)
+  })
+
+  test('names the model that served the reply when config reloads while the factory is pending', async () => {
+    // given: the factory installed a model resolved before a reload changed the primary
+    const dir = await tempDir()
+    const primary = resolveFallbackChain(effectiveModels(getConfig(), undefined), undefined)[0]!
+    const stale = primary === 'anthropic/claude-sonnet-4-6' ? 'openai/gpt-5.4-nano' : 'anthropic/claude-sonnet-4-6'
+    const switched: string[] = []
+    const { router, sessions } = makeRouter(dir, {
+      config: { ...baseConfig, workedFooter: true },
+      onSessionCreated: (s) => {
+        const [provider, id] = [stale.slice(0, stale.indexOf('/')), stale.slice(stale.indexOf('/') + 1)]
+        Object.assign(s, {
+          model: { provider, id },
+          setModel: async (m: { provider: string; id: string }) => {
+            switched.push(`${m.provider}/${m.id}`)
+            Object.assign(s, { model: m })
+          },
+        })
+      },
+    })
+    const footers: Array<string | undefined> = []
+    router.registerOutbound(KEY.adapter, async (m) => {
+      footers.push(m.footer)
+      return { ok: true }
+    })
+    await router.route(inbound({ externalMessageId: 'wf-reload', text: '봇 이거 확인해줘' }))
+    sessions[0]!.onPrompt = async () => {
+      await router.send({ ...KEY, text: '확인했어요.' }, { authorSessionId: 'ses_fake_1' })
+    }
+
+    // when: the turn runs
+    await router.__testing!.flushDebounce(KEY)
+
+    // then: the runner switched to the reloaded primary and the footer names it
+    expect(switched).toEqual([primary])
+    expect(footers).toEqual([
+      expect.stringMatching(new RegExp(` · ${primary.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`)),
+    ])
   })
 })

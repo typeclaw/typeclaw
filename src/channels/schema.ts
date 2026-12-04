@@ -179,6 +179,9 @@ const adapterSchema = z.object({
   history: historySchema,
   enabled: z.boolean().default(true),
   quotedReply: quotedReplySchema.optional(),
+  // Appends a "Worked for <duration> · <provider/model>" line under the agent's
+  // replies during a channel turn. Only slack-bot renders it; others ignore it.
+  workedFooter: z.boolean().optional(),
 })
 
 export const DEFAULT_GITHUB_EVENT_ALLOWLIST = [
