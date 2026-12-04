@@ -168,8 +168,11 @@ const OBSERVER_TTFB_TIMEOUT = /timed out before response headers/i
 // Codex/ChatGPT (`provider_transport_failure`, expired ChatGPT session, a
 // `wss://…/codex/responses` non-101 upgrade). Provider protocol tokens — English
 // by design (the system-token exception to the multi-language rule).
+// `Incomplete JSON segment at the end` is what @google/genai throws when a
+// streamed Gemini response is cut off mid-chunk: the transport dropped, not the
+// request, so another ref (or a replay) can succeed.
 const TRANSPORT_FAILURE =
-  /provider[_ -]?transport[_ -]?failure|(?:websocket|ws)(?: connection)?(?:(?: was| is)? closed|.*failed)|expected 101|session expired/i
+  /provider[_ -]?transport[_ -]?failure|(?:websocket|ws)(?: connection)?(?:(?: was| is)? closed|.*failed)|expected 101|session expired|incomplete json segment/i
 
 // Auth failure: the provider rejected our credentials (bad/expired/missing API
 // key or token, 401/403, failed authentication). Account-wide — a different ref shares the
