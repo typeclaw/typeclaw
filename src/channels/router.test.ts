@@ -96,6 +96,7 @@ import {
   EMPTY_TURN_RETRY_NUDGE,
   GITHUB_REVIEW_THREAD_CLOSEOUT_FALLBACK_TEXT,
   extractPlainTextChannelToolCallText,
+  formatWorkedFooter,
   getPlainTextChannelToolCallKind,
   stripTrailingLeakedToolCall,
   HISTORY_ATTACHMENT_LIMIT,
@@ -26128,5 +26129,46 @@ describe('channel handoff', () => {
     const live = originRefs[0]!.current
     expect(permissions.resolveRole(live)).toBe('support')
     expect(permissions.has(live, 'fs.see.private')).toBe(false)
+  })
+})
+
+describe('workedFooter', () => {
+  test('formats seconds, minutes and hours like the Slack footer', () => {
+    expect(formatWorkedFooter(59_999, 'google/gemini-4-neon')).toBe('Worked for 59s · google/gemini-4-neon')
+    expect(formatWorkedFooter(566_000, 'anthropic/claude-opus-5-5')).toBe(
+      'Worked for 9m 26s · anthropic/claude-opus-5-5',
+    )
+    expect(formatWorkedFooter(3_723_000, 'openai/gpt-6-astra')).toBe('Worked for 1h 2m · openai/gpt-6-astra')
+  })
+
+  async function footersForTurn(config: ChannelAdapterConfig): Promise<Array<string | undefined>> {
+    const dir = await tempDir()
+    const nowRef = { value: 1000 }
+    const { router, sessions } = makeRouter(dir, { nowRef, config })
+    const footers: Array<string | undefined> = []
+    router.registerOutbound(KEY.adapter, async (m) => {
+      footers.push(m.footer)
+      return { ok: true }
+    })
+    await router.route(inbound({ externalMessageId: 'wf-0', text: '봇 이거 확인해줘' }))
+    sessions[0]!.onPrompt = async () => {
+      nowRef.value += 566_000
+      await router.send({ ...KEY, text: '확인했어요. 문제 없어요.' })
+    }
+    await router.__testing!.flushDebounce(KEY)
+    await router.send({ ...KEY, text: 'out-of-turn notice' })
+    return footers
+  }
+
+  test('stamps elapsed time and the serving model onto the reply sent during the turn', async () => {
+    const footers = await footersForTurn({ ...baseConfig, workedFooter: true })
+    expect(footers).toHaveLength(2)
+    expect(footers[0]).toMatch(/^Worked for 9m 26s · [\w.-]+\/[\w./-]+$/)
+    expect(footers[1]).toBeUndefined()
+  })
+
+  test('leaves replies bare when workedFooter is off', async () => {
+    const footers = await footersForTurn(baseConfig)
+    expect(footers).toEqual([undefined, undefined])
   })
 })

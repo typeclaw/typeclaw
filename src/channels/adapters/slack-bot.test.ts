@@ -2534,6 +2534,20 @@ describe('slack-bot createOutboundCallback', () => {
     ])
   })
 
+  test('adds the footer as a context block under the last chunk only', async () => {
+    const { client, posts } = makeFakeClient()
+    const cb = createOutboundCallback({ client, logger: silentLogger(), formatChannelTag: tag })
+    const long = `${'가'.repeat(11_000)}\n\n${'b'.repeat(11_000)}`
+    await cb(makeMsg({ text: long, footer: 'Worked for 9m 26s · google/gemini-4-neon' }))
+    expect(posts).toHaveLength(2)
+    expect(posts[0]!.options?.blocks).toEqual([{ type: 'markdown', text: posts[0]!.text }])
+    expect(posts[1]!.options?.blocks).toEqual([
+      { type: 'markdown', text: posts[1]!.text },
+      { type: 'context', elements: [{ type: 'mrkdwn', text: 'Worked for 9m 26s · google/gemini-4-neon' }] },
+    ])
+    expect(posts.map((p) => p.text).join('')).not.toContain('Worked for')
+  })
+
   test('disables both link and media previews for a link-heavy message', async () => {
     const { client, posts } = makeFakeClient()
     const cb = createOutboundCallback({ client, logger: silentLogger(), formatChannelTag: tag })

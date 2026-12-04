@@ -1344,6 +1344,12 @@ function buildMarkdownBlock(text: string): MarkdownBlock {
   return { type: 'markdown', text }
 }
 
+type ContextBlock = { type: 'context'; elements: Array<{ type: 'mrkdwn'; text: string }> }
+
+function buildFooterBlock(text: string): ContextBlock {
+  return { type: 'context', elements: [{ type: 'mrkdwn', text }] }
+}
+
 export function createOutboundCallback(deps: {
   client: Pick<SlackBotClient, 'postMessage' | 'uploadFile'>
   logger: SlackBotAdapterLogger
@@ -1383,8 +1389,12 @@ export function createOutboundCallback(deps: {
       try {
         for (let i = 0; i < chunks.length; i++) {
           const chunk = chunks[i]!
+          const isLast = i === chunks.length - 1
           const options: { thread_ts?: string; blocks?: unknown[]; unfurl_links?: boolean; unfurl_media?: boolean } = {
-            blocks: [buildMarkdownBlock(chunk)],
+            blocks:
+              isLast && msg.footer
+                ? [buildMarkdownBlock(chunk), buildFooterBlock(msg.footer)]
+                : [buildMarkdownBlock(chunk)],
           }
           if (threadTs !== null) options.thread_ts = threadTs
           if (msg.link_previews === false) {

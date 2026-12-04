@@ -1052,6 +1052,9 @@ type LiveSession = {
   room: InboundMessage['room']
   session: ChannelAgentSession
   activeModelRef: ReturnType<typeof resolveFallbackChain>[number]
+  // When the in-flight prompt started; the `workedFooter` duration counts from
+  // here. Only meaningful while `promptInFlight` is true.
+  turnStartedAt: number | null
   // The session's creation-time thinking level, captured once. A later escalated
   // turn moves `session.thinkingLevel` to `high`, so the live getter can't be the
   // reset target — this preserves the real default across the session's lifetime.
@@ -3512,6 +3515,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
         room,
         session: created.session,
         activeModelRef: resolveFallbackChain(effectiveModels(getConfig(), origin), undefined)[0]!,
+        turnStartedAt: null,
         turnThinkingDefault: created.session.thinkingLevel,
         lastQuestionSignal: null,
         pendingUserTurnSignal: null,
@@ -6316,6 +6320,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
         // text length is a proxy for "did we send something at all".
         logger.info(`[channels] ${live.keyId} prompting batch=${batch.length} text_len=${text.length}`)
         const promptStart = now()
+        live.turnStartedAt = promptStart
         const successfulSendsBeforePrompt = live.successfulChannelSends
         const emptyTurnRetriesBeforePrompt = live.emptyTurnRetries
         const toolLeakRetriesBeforePrompt = live.toolLeakRetries
@@ -8447,6 +8452,21 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     // to leave reply threading untouched.
     if (live?.currentTurnTypingThread != null && deliveryMatchesAccounting && msg.typingThread === undefined) {
       msg = { ...msg, typingThread: live.currentTurnTypingThread }
+    }
+
+    // The model's own reply during a turn carries how long the turn has run and
+    // which model is serving it after any fallback. System sends and
+    // attachment posts stay bare.
+    if (
+      live?.promptInFlight === true &&
+      live.turnStartedAt !== null &&
+      deliveryMatchesAccounting &&
+      source === 'tool' &&
+      text !== undefined &&
+      (msg.attachments?.length ?? 0) === 0 &&
+      options.configForAdapter(msg.adapter)?.workedFooter === true
+    ) {
+      msg = { ...msg, footer: formatWorkedFooter(now() - live.turnStartedAt, live.activeModelRef) }
     }
 
     // Snapshot the callbacks before iterating so a callback that mutates the
@@ -11520,6 +11540,18 @@ function refreshQuoteCandidate(
 
 function hasInterveningObserved(primaryReceivedAt: number, observed: readonly QuoteAnchorObservedEntry[]): boolean {
   return observed.some((o) => o.source === 'observed' && o.receivedAt >= primaryReceivedAt)
+}
+
+// "Worked for 9m 26s · provider/model"
+export function formatWorkedFooter(elapsedMs: number, modelRef: string): string {
+  return `Worked for ${formatWorkedDuration(elapsedMs)} · ${modelRef}`
+}
+
+function formatWorkedDuration(elapsedMs: number): string {
+  const seconds = Math.max(0, Math.floor(elapsedMs / 1000))
+  if (seconds < 60) return `${seconds}s`
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${seconds % 60}s`
+  return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`
 }
 
 // Send-time decision: given a captured candidate and the current clock,

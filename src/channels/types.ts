@@ -358,6 +358,10 @@ export type OutboundMessage = {
   // send time (KakaoTalk: payload built from a source message that may have
   // scrolled out of history) degrade to the same blockquote fallback.
   replyTo?: OutboundReplyTo
+  // Turn summary ("Worked for 9m 26s · provider/model") stamped by the router
+  // when the adapter's `workedFooter` is on. Adapters without a footer
+  // primitive ignore it; the text body never includes it.
+  footer?: string
   sendOptions?: SendOptions
 }
 

@@ -62,14 +62,15 @@ Old-epoch temporary owners are released on boot. Protected review/deferred-work 
 }
 ```
 
-| Field                      | Adapters | Notes                                                                                            |
-| -------------------------- | -------- | ------------------------------------------------------------------------------------------------ |
-| `enabled`                  | all      | live-reloadable                                                                                  |
-| `quotedReply`              | all      | auto-anchor delayed replies with a `> @author: …` blockquote prefix; defaults to on, 10s         |
-| `quotedReply.enabled`      | all      | set `false` to never prepend the anchor                                                          |
-| `quotedReply.queueDelayMs` | all      | reply delay threshold in ms; `0` anchors every reply, large values anchor only very late replies |
-| `webhookPort`              | `github` | container-side port the webhook server listens on; default `8975`                                |
-| `webhookUrl`               | `github` | optional override; when omitted, the URL comes from a channel-owned tunnel                       |
+| Field                      | Adapters  | Notes                                                                                                           |
+| -------------------------- | --------- | --------------------------------------------------------------------------------------------------------------- |
+| `enabled`                  | all       | live-reloadable                                                                                                 |
+| `quotedReply`              | all       | auto-anchor delayed replies with a `> @author: …` blockquote prefix; defaults to on, 10s                        |
+| `quotedReply.enabled`      | all       | set `false` to never prepend the anchor                                                                         |
+| `quotedReply.queueDelayMs` | all       | reply delay threshold in ms; `0` anchors every reply, large values anchor only very late replies                |
+| `workedFooter`             | slack-bot | `true` adds a `Worked for 9m 26s · provider/model` context line under the agent's turn replies; defaults to off |
+| `webhookPort`              | `github`  | container-side port the webhook server listens on; default `8975`                                               |
+| `webhookUrl`               | `github`  | optional override; when omitted, the URL comes from a channel-owned tunnel                                      |
 
 Credentials live in `secrets.json#channels.<adapter>` ([/reference/secrets-json](/docs/reference/secrets-json)).
 
