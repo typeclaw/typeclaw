@@ -1779,6 +1779,11 @@ function isAmbiguousUndeclaredLocalOperand(value: string, agentDir: string, key:
   if (value.startsWith('/') || /^[A-Za-z]:[\\/]/.test(value) || /^(?:\\\\|\/\/)[^\\/]/.test(value)) return true
   if (value.startsWith('./') || value.startsWith('../')) return true
   if (isSemanticGenericString(key, value)) return false
+  // Prose is not an operand: a value that already failed the existence check
+  // above and reads as free text (a line break, or whitespace in a value longer
+  // than any plausible relative path) only mentions paths, e.g. a ticket
+  // description citing `desktop/web/extension` or `pins.json`.
+  if (/\n/.test(value) || (/\s/.test(value) && value.length > 80)) return false
   if (/[\\/]/.test(value)) return true
   if (/^[^./\\\s][^/\\\s]*\.[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value)) return true
   return false
