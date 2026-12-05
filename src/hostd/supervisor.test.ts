@@ -33,6 +33,76 @@ describe('buildSupervisor', () => {
   })
 
   test.each([
+    ['declines', async () => false],
+    [
+      'throws',
+      async () => {
+        throw new Error('predicate failed')
+      },
+    ],
+  ])('releases the reservation without restarting when stillWanted %s', async (_name, stillWanted) => {
+    let restartCalls = 0
+    let releaseCalls = 0
+    const supervisor = buildSupervisor({
+      restart: async () => {
+        restartCalls += 1
+        return { ok: true }
+      },
+      reserveLock: async () => ({
+        ok: true,
+        lease: { containerName: 'agent', agentDir: resolve('/agent') },
+        release: async () => {
+          releaseCalls += 1
+        },
+      }),
+      onLog: () => {},
+      isStopped: () => false,
+    })
+
+    await supervisor.scheduleRestart({ containerName: 'agent', cwd: '/agent', stillWanted }).catch(() => null)
+
+    expect(restartCalls).toBe(0)
+    expect(releaseCalls).toBe(1)
+  })
+
+  test('does not restart when the daemon starts stopping while stillWanted is pending', async () => {
+    // given: a restart whose lease-held predicate is still waiting on Docker
+    const predicate = deferred<boolean>()
+    let stopping = false
+    let restartCalls = 0
+    let releaseCalls = 0
+    const supervisor = buildSupervisor({
+      restart: async () => {
+        restartCalls += 1
+        return { ok: true }
+      },
+      reserveLock: async () => ({
+        ok: true,
+        lease: { containerName: 'agent', agentDir: resolve('/agent') },
+        release: async () => {
+          releaseCalls += 1
+        },
+      }),
+      onLog: () => {},
+      isStopped: () => stopping,
+    })
+    const scheduled = supervisor.scheduleRestart({
+      containerName: 'agent',
+      cwd: '/agent',
+      stillWanted: () => predicate.promise,
+    })
+
+    // when: shutdown begins, then the predicate matches
+    stopping = true
+    predicate.resolve(true)
+
+    // then: the lease is released without a restart
+    expect(await scheduled).toEqual({ ok: false, reason: 'daemon stopping' })
+    expect(restartCalls).toBe(0)
+    expect(releaseCalls).toBe(1)
+  })
+
+  test.each([
     ['success', { ok: true } as const],
     ['failure', { ok: false, reason: 'restart failed' } as const],
   ])('passes the reserved lease and releases it once after %s', async (_name, restartResult) => {
