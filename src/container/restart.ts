@@ -2,7 +2,7 @@ import { linkedAgentPackageRefusal } from '@/init/run-bun-install'
 
 import { type AgentOperationLease, type WithAgentOperationLock, withAgentOperationLock } from './agent-operation-lock'
 import { type CurrentHostDaemon, start, type StartResult } from './start'
-import { stop, type StopResult } from './stop'
+import { type ExpectedExit, stop, type StopResult } from './stop'
 
 export type RestartOptions = {
   cwd: string
@@ -17,6 +17,7 @@ export type RestartOptions = {
   onStopped?: (result: Extract<StopResult, { ok: true }>) => void
   operationLock?: WithAgentOperationLock
   operationLease?: AgentOperationLease
+  expectedExit?: ExpectedExit
 }
 
 export type RestartResult =
@@ -49,6 +50,7 @@ async function restartWithLease(
     onWarning: options.onWarning,
     operationLock,
     operationLease: lease,
+    ...(options.expectedExit ? { expectedExit: options.expectedExit } : {}),
   })
   if (!stopped.ok) return { ok: false, reason: `stop failed: ${stopped.reason}` }
   options.onStopped?.(stopped)

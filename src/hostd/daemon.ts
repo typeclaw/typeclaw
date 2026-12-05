@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import type { PortForward } from '@/config'
 import { defaultDockerExec, type DockerExec, type HostDaemonRegisterPayload } from '@/container'
 import { type ContainerExit, inspectContainerExit, sealObservedExit } from '@/container/exit-reason'
+import type { ExpectedExit } from '@/container/stop'
 import type { PortForwardEvent } from '@/portbroker'
 import {
   discordChannelBlockSchema,
@@ -128,6 +129,9 @@ export type DaemonLogEvent =
   | { kind: 'deregister'; containerName: string; reason: 'requested' | 'gone' }
   | { kind: 'registration-skipped'; containerName: string; reason: string }
   | { kind: 'container-exited'; containerName: string; reason: string }
+  | { kind: 'auto-restart-scheduled'; containerName: string; exitCode: number }
+  | { kind: 'auto-restart-refused'; containerName: string; reason: string }
+  | { kind: 'auto-restart-suspended'; containerName: string; restarts: number; windowMinutes: number }
   | { kind: 'shutdown-requested' }
   | { kind: 'port-forward-event'; event: PortForwardEvent }
   | { kind: 'tailscale-serve-event'; event: TailscaleServeEvent }
@@ -142,6 +146,10 @@ export type Daemon = {
 
 const DEFAULT_GC_INTERVAL_MS = 30_000
 const DEFAULT_GC_MISSES_TO_DEREGISTER = 3
+const AUTO_RESTART_LIMIT = 3
+const AUTO_RESTART_WINDOW_MS = 60 * 60 * 1000
+const AUTO_RESTART_ATTEMPTS = 5
+const INSPECT_TIMEOUT_MS = 10_000
 const MAX_REQUEST_BUFFER_BYTES = 64 * 1024
 const MAX_HTTP_REQUEST_BYTES = 64 * 1024
 
@@ -404,26 +412,48 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
   // container that now expects T_new). The token guard is load-bearing: a fresh
   // register may have overwritten brokerTokens with T_new before this late
   // callback fires, in which case we must NOT delete the live registration.
-  const handleFatalAuthFailure = (containerName: string, failedToken: string, reason: string): Promise<void> =>
-    runSerially(containerName, async () => {
+  //
+  // A dead container's broker reconnect is also rejected, seconds after the
+  // death and before the GC probe observes the exit. Dropping the registration
+  // then would lose the exit report, the last-words seal, and the auto-restart,
+  // so only a container confirmed running loses its registration; a stopped one
+  // keeps it for GC, which restarts or removes it. An inconclusive inspect
+  // leaves a decision pending for this registration generation, and the next
+  // conclusive GC probe resolves it. The inspect is time-boxed and runs outside
+  // the serial queue so a hung Docker cannot block register or deregister.
+  const pendingFatalAuth = new Map<string, { generation: number; reason: string }>()
+  const handleFatalAuthFailure = async (containerName: string, failedToken: string, reason: string): Promise<void> => {
+    const generation = registrationGenerations.get(containerName)
+    const state = await inspectContainerExit(exec, containerName, AbortSignal.timeout(INSPECT_TIMEOUT_MS))
+    await runSerially(containerName, async () => {
       if (brokerTokens.get(containerName) !== failedToken) return
+      if (generation === undefined || registrationGenerations.get(containerName) !== generation) return
       brokerTokens.delete(containerName)
-      cwds.delete(containerName)
-      restartTokens.delete(containerName)
-      registrationGenerations.delete(containerName)
-      gcMisses.delete(containerName)
       if (opts.portbroker)
         await withCleanupTimeout(opts.portbroker.stop(containerName, 'fatal-auth'), cleanupStepTimeoutMs)
-      if (opts.kakaoRenewal) await withCleanupTimeout(opts.kakaoRenewal.stop(containerName), cleanupStepTimeoutMs)
-      if (opts.webexRenewal) await withCleanupTimeout(opts.webexRenewal.stop(containerName), cleanupStepTimeoutMs)
-      if (opts.teamsRenewal) await withCleanupTimeout(opts.teamsRenewal.stop(containerName), cleanupStepTimeoutMs)
-      await removeRegistrationFile(containerName)
-      log({ kind: 'registration-skipped', containerName, reason: `fatal broker auth: ${reason}` })
+      if (state === null) pendingFatalAuth.set(containerName, { generation, reason })
+      else if (state.kind === 'running') await dropFatalAuthRegistration(containerName, reason)
     })
+  }
+
+  // Runs inside runSerially(containerName).
+  const dropFatalAuthRegistration = async (containerName: string, reason: string): Promise<void> => {
+    pendingFatalAuth.delete(containerName)
+    cwds.delete(containerName)
+    restartTokens.delete(containerName)
+    registrationGenerations.delete(containerName)
+    gcMisses.delete(containerName)
+    if (opts.kakaoRenewal) await withCleanupTimeout(opts.kakaoRenewal.stop(containerName), cleanupStepTimeoutMs)
+    if (opts.webexRenewal) await withCleanupTimeout(opts.webexRenewal.stop(containerName), cleanupStepTimeoutMs)
+    if (opts.teamsRenewal) await withCleanupTimeout(opts.teamsRenewal.stop(containerName), cleanupStepTimeoutMs)
+    await removeRegistrationFile(containerName)
+    log({ kind: 'registration-skipped', containerName, reason: `fatal broker auth: ${reason}` })
+  }
 
   const applyRegistration = async (payload: RegisterPayload): Promise<void> => {
     const alreadyRegistered = cwds.has(payload.containerName)
     registrationGenerations.set(payload.containerName, ++nextRegistrationGeneration)
+    pendingFatalAuth.delete(payload.containerName)
     gcMisses.delete(payload.containerName)
     cwds.set(payload.containerName, payload.cwd)
     if (payload.restartToken) restartTokens.set(payload.containerName, payload.restartToken)
@@ -542,7 +572,13 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
   // reaches the mounted socket could otherwise restart any peer container on
   // the host. Scoping by registered name limits the blast radius to the set
   // of containers this user already started.
-  const handleRestart = async (req: { containerName: string; build?: boolean }): Promise<RpcResponse> => {
+  // `auto` is a separate in-process argument, never a request field: RPC
+  // requests are parsed JSON, and a caller-supplied non-function would throw
+  // while the supervisor holds the lifecycle lease.
+  const handleRestart = async (
+    req: { containerName: string; build?: boolean },
+    auto?: { stillWanted: () => boolean; expectedExit: ExpectedExit },
+  ): Promise<RpcResponse> => {
     if (!supervisor) return { ok: false, reason: 'restart capability not enabled on this daemon' }
     if (req.build !== undefined && typeof req.build !== 'boolean') {
       return { ok: false, reason: 'restart.build must be a boolean if provided' }
@@ -558,6 +594,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       cwd,
       build: req.build,
       currentHostDaemon: { httpPort, register: registerCurrentChild, deregister: deregisterCurrentChild },
+      ...auto,
     })
     if (!ack.ok) return ack
     const result: RestartResult = { containerName: req.containerName, scheduled: true }
@@ -765,6 +802,67 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     void sealObservedExit(agentDir, state, null, 'hostd').finally(() => sealsInFlight.delete(key))
   }
 
+  // Containers run without Docker's `--restart` policy so a crashed container's
+  // logs survive until stop archives them. `typeclaw stop` deregisters before
+  // stopping, so a registered container that stopped with a non-zero exit died
+  // on its own (OOM, crash, SIGKILL). Restart it through the restart RPC path,
+  // whose stop archives logs and seals last words first. Each death restarts at
+  // most once; a refused or failed scheduling (e.g. lifecycle lock contention)
+  // is retried on later GC ticks up to AUTO_RESTART_ATTEMPTS times. A crash loop
+  // is cut off after AUTO_RESTART_LIMIT restarts within AUTO_RESTART_WINDOW_MS;
+  // that history is in memory, so a hostd restart resets it.
+  const autoRestartExits = new Map<string, { exitKey: string; attempts: number; busy: boolean; done: boolean }>()
+  const autoRestartTimes = new Map<string, number[]>()
+  const autoRestart = async (
+    name: string,
+    expectedExit: ExpectedExit,
+    exitCode: number,
+    generation: number,
+  ): Promise<void> => {
+    const exitKey = `${expectedExit.containerId}@${expectedExit.finishedAt}`
+    const prior = autoRestartExits.get(name)
+    const exit = prior?.exitKey === exitKey ? prior : { exitKey, attempts: 0, busy: false, done: false }
+    if (exit.busy || exit.done) return
+    exit.busy = true
+    autoRestartExits.set(name, exit)
+    try {
+      const now = Date.now()
+      const recent = (autoRestartTimes.get(name) ?? []).filter((at) => now - at < AUTO_RESTART_WINDOW_MS)
+      autoRestartTimes.set(name, recent)
+      if (recent.length >= AUTO_RESTART_LIMIT) {
+        exit.done = true
+        log({
+          kind: 'auto-restart-suspended',
+          containerName: name,
+          restarts: recent.length,
+          windowMinutes: AUTO_RESTART_WINDOW_MS / 60_000,
+        })
+        return
+      }
+      // Under the lifecycle lease, a stop or start that landed first replaced the
+      // registration generation; stop then refuses anything but this exact
+      // stopped run, never `docker stop`s it, and relies on non-force rm to
+      // refuse a container that resumes later.
+      const ack = await handleRestart(
+        { containerName: name },
+        { stillWanted: () => registrationGenerations.get(name) === generation, expectedExit },
+      )
+      if (ack.ok) {
+        exit.done = true
+        recent.push(now)
+        log({ kind: 'auto-restart-scheduled', containerName: name, exitCode })
+        return
+      }
+      exit.done = ++exit.attempts >= AUTO_RESTART_ATTEMPTS
+      log({ kind: 'auto-restart-refused', containerName: name, reason: ack.reason })
+    } catch (error) {
+      exit.done = ++exit.attempts >= AUTO_RESTART_ATTEMPTS
+      log({ kind: 'auto-restart-refused', containerName: name, reason: stringifyError(error) })
+    } finally {
+      exit.busy = false
+    }
+  }
+
   // Restore probes before the registration is applied, so it passes the
   // persisted agent dir: an exit observed then must still be sealed even if
   // Docker restarts the container before the next probe.
@@ -772,6 +870,9 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     name: string,
     restoredAgentDir?: string,
   ): Promise<'alive' | 'gone' | 'unknown'> => {
+    // Read before Docker answers, so an exit observed here is never paired with
+    // a replacement registered while the probe was pending.
+    const generation = registrationGenerations.get(name)
     try {
       const result = await exec(['ps', '-a', '--filter', `name=^${name}$`, '--format', '{{.Names}}'])
       if (result.exitCode !== 0) return 'unknown'
@@ -789,6 +890,18 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
           reportedExits.set(name, exitKey)
           log({ kind: 'container-exited', containerName: name, reason: state.reason })
         }
+      }
+      if (state?.kind === 'stopped' && state.exitCode !== 0 && supervisor && generation !== undefined) {
+        const { containerId, finishedAt } = state
+        void autoRestart(name, { containerId, finishedAt }, state.exitCode, generation)
+      }
+      const pending = pendingFatalAuth.get(name)
+      if (state !== null && pending !== undefined && pending.generation === generation) {
+        void runSerially(name, async () => {
+          if (pendingFatalAuth.get(name) !== pending || registrationGenerations.get(name) !== pending.generation) return
+          if (state.kind === 'running') await dropFatalAuthRegistration(name, pending.reason)
+          else pendingFatalAuth.delete(name)
+        })
       }
       return 'alive'
     } catch {

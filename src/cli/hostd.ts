@@ -175,7 +175,7 @@ export function buildHostdRestart(
   deps: HostdRestartDeps = defaultRestartDeps,
   daemonVersion?: string,
 ): SupervisorRestart {
-  return async ({ containerName, cwd, build = false, currentHostDaemon, operationLease }) => {
+  return async ({ containerName, cwd, build = false, currentHostDaemon, operationLease, expectedExit }) => {
     const drift = await detectSourceDrift(cliEntry, daemonVersion)
     if (drift) return { ok: false, reason: drift }
 
@@ -195,6 +195,7 @@ export function buildHostdRestart(
       // is the only place its start warnings can reach the operator.
       onWarning: (warning) => writeLogLine(`[hostd] restart ${containerName}: ${warning}`),
       ...(currentHostDaemon ? { currentHostDaemon } : {}),
+      ...(expectedExit ? { expectedExit } : {}),
     })
     if (!restartResult.ok) return restartResult
     return { ok: true }
@@ -288,6 +289,12 @@ function formatLog(event: DaemonLogEvent | SupervisorLogEvent): string {
       return `[hostd] skipped persisted registration ${event.containerName}: ${event.reason}`
     case 'container-exited':
       return `[hostd] ${event.containerName}: ${event.reason}`
+    case 'auto-restart-scheduled':
+      return `[hostd] ${event.containerName} died (exit ${event.exitCode}); restarting it`
+    case 'auto-restart-refused':
+      return `[hostd] ${event.containerName} died but could not be restarted: ${event.reason}`
+    case 'auto-restart-suspended':
+      return `[hostd] ${event.containerName} died again after ${event.restarts} restarts in ${event.windowMinutes} minutes; leaving it stopped (run \`typeclaw start\` once the cause is fixed)`
     case 'restart-scheduled':
       return `[hostd] restart scheduled for ${event.containerName}${event.build ? ' (with rebuild)' : ''}`
     case 'restart-completed':

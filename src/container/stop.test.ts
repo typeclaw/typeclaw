@@ -504,6 +504,71 @@ describe('stop (composition)', () => {
     expect(calls.some((call) => call[0] === 'rm' && call.includes('-f'))).toBe(false)
   })
 
+  describe('with an expected exit (automatic restart)', () => {
+    const expectedExit = { containerId: CONTAINER_ID, finishedAt: '2026-12-05T15:32:23Z' }
+    // The fake's identity inspect knows only ID and Running; answer the exit inspect
+    // the way Docker reports a stopped run.
+    const withExit =
+      (exec: DockerExec, finishedAt: string): DockerExec =>
+      async (args, options) =>
+        args[0] === 'inspect' && args.some((arg) => arg.includes('{{.State.OOMKilled}}'))
+          ? { exitCode: 0, stdout: `${CONTAINER_ID}|false|true|137|0|${finishedAt}|2026-12-02T18:28:04Z\n`, stderr: '' }
+          : exec(args, options)
+
+    test('removes the observed stopped run without docker stop', async () => {
+      const fake = fakeDockerExec({ scenario: { exists: true, running: false } })
+
+      const result = await stop({
+        cwd: root,
+        exec: withExit(fake.exec, expectedExit.finishedAt),
+        archiveLogs,
+        expectedExit,
+      })
+
+      expect(result.ok).toBe(true)
+      expect(fake.calls.some((call) => call[0] === 'stop')).toBe(false)
+      expect(fake.calls.find((call) => call[0] === 'rm')).toEqual(['rm', CONTAINER_ID])
+    })
+
+    test('leaves a container that resumed untouched', async () => {
+      const fake = fakeDockerExec({ scenario: { exists: true, running: true } })
+
+      const result = await stop({ cwd: root, exec: fake.exec, archiveLogs, expectedExit })
+
+      expect(result.ok).toBe(false)
+      expect(fake.calls.some((call) => call[0] === 'stop' || call[0] === 'rm')).toBe(false)
+    })
+
+    test('leaves a different stopped run untouched', async () => {
+      const fake = fakeDockerExec({ scenario: { exists: true, running: false } })
+
+      const result = await stop({
+        cwd: root,
+        exec: withExit(fake.exec, '2026-12-05T16:00:00Z'),
+        archiveLogs,
+        expectedExit,
+      })
+
+      expect(result.ok).toBe(false)
+      expect(fake.calls.some((call) => call[0] === 'stop' || call[0] === 'rm')).toBe(false)
+    })
+
+    test('preserves a container that resumes after the check without ever stopping it', async () => {
+      const fake = fakeDockerExec({ scenario: { exists: true, running: false }, rmFindsRunning: true })
+
+      const result = await stop({
+        cwd: root,
+        exec: withExit(fake.exec, expectedExit.finishedAt),
+        archiveLogs,
+        expectedExit,
+      })
+
+      expect(result.ok).toBe(false)
+      expect(fake.calls.some((call) => call[0] === 'stop')).toBe(false)
+      expect(fake.calls.some((call) => call[0] === 'rm' && call.includes('-f'))).toBe(false)
+    })
+  })
+
   test('does not remove the container when archival fails', async () => {
     const { exec, calls } = fakeDockerExec({ scenario: { exists: true, running: false } })
     const failingArchive = async () => ({ ok: false as const, kind: 'failed' as const, reason: 'disk full' })

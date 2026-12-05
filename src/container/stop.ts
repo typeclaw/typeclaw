@@ -23,8 +23,16 @@ export type StopPlan = {
 
 export type StopResult = { ok: true; containerName: string; running: boolean } | { ok: false; reason: string }
 
+// The stopped run an automatic restart observed dead.
+export type ExpectedExit = { containerId: string; finishedAt: string }
+
 export type StopOptions = {
   cwd: string
+  // Set by automatic restarts. Stop then refuses, before deregistering, any
+  // container other than this exact stopped run, never `docker stop`s, and
+  // deregisters only after the non-force rm, which Docker refuses for a
+  // container that resumed in between.
+  expectedExit?: ExpectedExit
   exec?: DockerExec
   archiveLogs?: DockerLogArchiver
   operationLock?: WithAgentOperationLock
@@ -50,10 +58,15 @@ async function runStop({
   exec = defaultDockerExec,
   archiveLogs = archiveContainerLogs,
   onWarning,
+  expectedExit,
 }: StopOptions): Promise<StopResult> {
   const { containerName } = planStop(cwd)
+  const refuseChanged = (): StopResult => ({
+    ok: false,
+    reason: `${containerName} is no longer the stopped run being restarted; leaving it untouched.`,
+  })
 
-  if (await isDaemonReachable()) {
+  if (!expectedExit && (await isDaemonReachable())) {
     await sendToDaemon({ kind: 'deregister', containerName })
   }
 
@@ -65,6 +78,7 @@ async function runStop({
       // exist AND when it exists but is in a transient state docker cannot
       // inspect (Removal In Progress, Dead, daemon hiccup). Discriminate by
       if (isGenuineMissingContainer(inspect.stderr)) {
+        if (expectedExit) return refuseChanged()
         return { ok: true, containerName, running: false }
       }
       return {
@@ -81,6 +95,14 @@ async function runStop({
     }
     const { containerId, running } = parsed
     const staleExit = running ? null : await inspectContainerExit(exec, containerId)
+    if (
+      expectedExit &&
+      (staleExit?.kind !== 'stopped' ||
+        containerId !== expectedExit.containerId ||
+        staleExit.finishedAt !== expectedExit.finishedAt)
+    ) {
+      return refuseChanged()
+    }
 
     // Only call `docker stop` when the container is actually running. A stopped
     // corpse from a prior crash is left around by design (no `--rm`), and
@@ -154,6 +176,9 @@ async function runStop({
       return { ok: false, reason: diagnosis === null ? reason : `${reason} ${diagnosis}` }
     }
 
+    if (expectedExit && (await isDaemonReachable())) {
+      await sendToDaemon({ kind: 'deregister', containerName })
+    }
     return { ok: true, containerName, running }
   } catch (error) {
     return { ok: false, reason: error instanceof Error ? error.message : String(error) }
