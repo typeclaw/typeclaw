@@ -369,7 +369,7 @@ export const githubCliSchema = githubCliObjectSchema.default(() => githubCliObje
 
 export type GithubCliConfig = z.infer<typeof githubCliSchema>
 
-// Experimental. When enabled, `typeclaw start` moves secrets.json into the
+// Opt-in. When enabled, `typeclaw start` moves secrets.json into the
 // agent's own TypeVault vault (.typevault/); disabling restores the file.
 const typevaultObjectSchema = z
   .object({
