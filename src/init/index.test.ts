@@ -1105,8 +1105,8 @@ describe('scaffold', () => {
       dependencies: Record<string, string>
       typeclaw?: { managedPlugins?: Record<string, string> }
     }
-    expect(pkg.dependencies['typeclaw-gws-multi-account']).toBe('^0.3.4')
-    expect(pkg.typeclaw?.managedPlugins?.['typeclaw-gws-multi-account']).toBe('^0.3.4')
+    expect(pkg.dependencies['typeclaw-gws-multi-account']).toBe('^0.6.1')
+    expect(pkg.typeclaw?.managedPlugins?.['typeclaw-gws-multi-account']).toBe('^0.6.1')
   })
 
   test('package.json typeclaw file: dependency points at the typeclaw repo', async () => {
