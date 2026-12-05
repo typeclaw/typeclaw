@@ -12,6 +12,7 @@ export type ContainerExit = NonNullable<Awaited<ReturnType<typeof inspectContain
 export async function inspectContainerExit(
   exec: DockerExec,
   name: string,
+  signal?: AbortSignal,
 ): Promise<
   | { kind: 'running'; containerId: string }
   | {
@@ -26,12 +27,15 @@ export async function inspectContainerExit(
   | null
 > {
   try {
-    const result = await exec([
-      'inspect',
-      '--format',
-      '{{.Id}}|{{.State.Running}}|{{.State.OOMKilled}}|{{.State.ExitCode}}|{{.HostConfig.Memory}}|{{.State.FinishedAt}}|{{.State.StartedAt}}',
-      name,
-    ])
+    const result = await exec(
+      [
+        'inspect',
+        '--format',
+        '{{.Id}}|{{.State.Running}}|{{.State.OOMKilled}}|{{.State.ExitCode}}|{{.HostConfig.Memory}}|{{.State.FinishedAt}}|{{.State.StartedAt}}',
+        name,
+      ],
+      signal ? { signal } : undefined,
+    )
     if (result.exitCode !== 0) return null
     const match = /^([0-9a-f]{64})\|(true|false)\|(true|false)\|(\d+)\|(\d+)\|(\S+)\|(\S+)$/.exec(result.stdout.trim())
     if (!match) return null
