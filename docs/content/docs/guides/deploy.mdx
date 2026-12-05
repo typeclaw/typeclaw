@@ -74,7 +74,7 @@ That's the entire model — deliberately small. More in the [compose reference](
 
 <Accordion title="Upgrades, rollbacks, and CI">
 
-Each agent pins its base image to the exact `typeclaw` version in its `package.json`. To upgrade, bump that dependency and run `typeclaw start` — it regenerates and rebuilds with the new version. To roll back, downgrade the dependency and start again; old base images stay available, so the pin always finds them. Roll-forward and rollback are each one command. The release process is in [AGENTS.md](https://github.com/typeclaw/typeclaw/blob/main/AGENTS.md#release).
+Each agent pins its base image to the exact `typeclaw` version in its `package.json`. To upgrade, bump that dependency and run `typeclaw start` — it regenerates and rebuilds with the new version. To roll back, downgrade the dependency and start again; old base images stay available, so the pin always finds them. Roll-forward and rollback are each one command. One exception: with `typevault.enabled`, a release on typevault 1.x moves the agent's vault into a layout older releases can't read. Before the first start on such a release, back up `.typevault/` and `.typeclaw/typevault/` (the latter holds the vault's owner key and is gitignored) somewhere private. To roll back across it, set `typevault.enabled` to `false`, run `typeclaw start` on the newer version, confirm `secrets.json` holds your credentials again, then downgrade. The release process is in [AGENTS.md](https://github.com/typeclaw/typeclaw/blob/main/AGENTS.md#release).
 
 </Accordion>
 

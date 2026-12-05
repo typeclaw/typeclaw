@@ -347,7 +347,7 @@ Use `user` (a platform user id) to direct-message a person, or `workspace` + `ch
 
 Ask which person or conversation should receive it (use the speaker's own user id if they mean themselves), write `lastWords.notice` (only an `owner` or `trusted` session may change it; the `noticeTarget` guard blocks others, so tell a lower-trust speaker to ask the operator), and tell them it takes effect for the next unexpected death, without a restart. Mention that the notice arrives only once the agent is running again.
 
-## typevault (experimental)
+## typevault
 
 ```json
 "typevault": { "enabled": true, "promptPort": 8976 }
@@ -357,7 +357,7 @@ Ask which person or conversation should receive it (use the speaker's own user i
 
 ### When the user asks "turn on TypeVault" / "move my secrets into the vault"
 
-Follow **Editing `typeclaw.json` safely**: set `typevault.enabled` to `true`, commit, and tell them: "Edited `typevault` — restart-required. Run `typeclaw restart` (host stage)." Mention that it is experimental. If the installed TypeClaw predates `typevault` (the field is missing from `typeclaw.schema.json`), say it needs an upgrade first.
+Follow **Editing `typeclaw.json` safely**: set `typevault.enabled` to `true`, commit, and tell them: "Edited `typevault` — restart-required. Run `typeclaw restart` (host stage)." If the installed TypeClaw predates `typevault` (the field is missing from `typeclaw.schema.json`), say it needs an upgrade first.
 
 ### The `vault_request` secret page
 

@@ -31,8 +31,19 @@ export function typevaultDir(agentDir: string): string {
   return join(agentDir, TYPEVAULT_VAULT_RELATIVE_DIR)
 }
 
+// typevault 1.0 keeps each named vault under `vaults/<name>/`; the agent's is
+// always this one (typevaultEnv pins it). An agent vault still in the pre-1.0
+// root layout is moved there by typevault itself on its first open.
+export const TYPEVAULT_VAULT_NAME = 'default'
+
+export function defaultVaultDir(agentDir: string): string {
+  return join(typevaultDir(agentDir), 'vaults', TYPEVAULT_VAULT_NAME)
+}
+
 export function vaultExists(agentDir: string): boolean {
-  return existsSync(join(typevaultDir(agentDir), 'owner.json'))
+  return (
+    existsSync(join(defaultVaultDir(agentDir), 'owner.json')) || existsSync(join(typevaultDir(agentDir), 'owner.json'))
+  )
 }
 
 // typevault lets one machine at a time use a vault's private state, and names
@@ -72,7 +83,9 @@ export function clearLegacyDaemonClaims(agentDir: string): void {
 // The environment every typevault call runs under. The agent's vault is opened
 // as typevault's "global" vault at an explicit TYPEVAULT_DIR, so nothing
 // depends on the process cwd, and every ambient TYPEVAULT_* variable is
-// dropped so an operator's own grant or key can never leak in.
+// dropped so an operator's own grant or key can never leak in. The vault name
+// is pinned: the CLI runs in the agent folder, where Bun loads `.env`, and a
+// TYPEVAULT_VAULT there must not send provisioning to another vault.
 export function typevaultEnv(agentDir: string, base: NodeJS.ProcessEnv = process.env): Record<string, string> {
   const env: Record<string, string> = {}
   for (const [key, value] of Object.entries(base)) {
@@ -82,6 +95,7 @@ export function typevaultEnv(agentDir: string, base: NodeJS.ProcessEnv = process
   env.TYPEVAULT_DIR = typevaultDir(agentDir)
   env.TYPEVAULT_GLOBAL = '1'
   env.TYPEVAULT_HOST_ID = TYPEVAULT_HOST_ID
+  env.TYPEVAULT_VAULT = TYPEVAULT_VAULT_NAME
   return env
 }
 
@@ -184,12 +198,12 @@ export function grantAccess(agentDir: string, grant: string): Promise<Access> {
   return createClient({ grant, global: true, dir: typevaultDir(agentDir), env: typevaultEnv(agentDir) })
 }
 
-// typevault keys a vault's private state by the hash of its directory path, so
-// a client with a different config root still finds the socket for the same
-// TYPEVAULT_DIR under `<configRoot>/typevault/checkouts/<hash>/run/`.
+// typevault keys a vault's private state by the hash of the named vault's
+// directory, so a client with a different config root still finds the socket
+// for the same vault under `<configRoot>/typevault/checkouts/<hash>/run/`.
 export function agentSocketPath(agentDir: string, configRoot: string): string {
   const checkout = createHash('sha256')
-    .update(resolve(typevaultDir(agentDir)), 'utf8')
+    .update(resolve(defaultVaultDir(agentDir)), 'utf8')
     .digest('hex')
     .slice(0, 16)
   return join(configRoot, 'typevault', 'checkouts', checkout, 'run', 'agent.sock')
