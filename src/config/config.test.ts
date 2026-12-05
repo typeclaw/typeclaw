@@ -2588,9 +2588,9 @@ describe('plugin config layout', () => {
   })
 
   test('withDefaultPlugins adds the bundled GWS plugin without mutating config plugins', () => {
-    expect(withDefaultPlugins([])).toEqual(['typeclaw-gws-multi-account@^0.3.4'])
+    expect(withDefaultPlugins([])).toEqual(['typeclaw-gws-multi-account@^0.6.1'])
     expect(withDefaultPlugins(['typeclaw-plugin-foo'])).toEqual([
-      'typeclaw-gws-multi-account@^0.3.4',
+      'typeclaw-gws-multi-account@^0.6.1',
       'typeclaw-plugin-foo',
     ])
   })
