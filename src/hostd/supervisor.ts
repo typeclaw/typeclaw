@@ -36,6 +36,9 @@ export type Supervisor = {
     cwd: string
     build?: boolean
     currentHostDaemon?: CurrentHostDaemon
+    // Re-checked once the lifecycle lock is held, so a request observed before
+    // a concurrent stop or start cannot undo it.
+    stillWanted?: () => Promise<boolean>
   }) => Promise<Response>
 }
 
@@ -58,10 +61,31 @@ export function buildSupervisor({
   reserveLock = reserveAgentOperationLock,
 }: SupervisorBuildOptions): Supervisor {
   return {
-    scheduleRestart: async ({ containerName, cwd, build = false, currentHostDaemon }): Promise<Response> => {
+    scheduleRestart: async ({
+      containerName,
+      cwd,
+      build = false,
+      currentHostDaemon,
+      stillWanted,
+    }): Promise<Response> => {
       if (isStopped()) return { ok: false, reason: 'daemon stopping' }
       const reservation = await reserveLock({ agentDir: cwd, operation: 'restart' })
       if (!reservation.ok) return { ok: false, reason: reservation.reason }
+      if (stillWanted) {
+        // Shutdown can begin while the predicate awaits Docker.
+        let wanted = false
+        try {
+          wanted = (await stillWanted()) && !isStopped()
+        } finally {
+          if (!wanted) await reservation.release().catch(() => {})
+        }
+        if (!wanted) {
+          return {
+            ok: false,
+            reason: isStopped() ? 'daemon stopping' : 'agent state changed before the restart could start',
+          }
+        }
+      }
       onLog({ kind: 'restart-scheduled', containerName, build })
       void runRestart(reservation.lease, reservation.release)
       return { ok: true }

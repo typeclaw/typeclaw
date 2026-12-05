@@ -288,6 +288,12 @@ function formatLog(event: DaemonLogEvent | SupervisorLogEvent): string {
       return `[hostd] skipped persisted registration ${event.containerName}: ${event.reason}`
     case 'container-exited':
       return `[hostd] ${event.containerName}: ${event.reason}`
+    case 'auto-restart-scheduled':
+      return `[hostd] ${event.containerName} died (exit ${event.exitCode}); restarting it`
+    case 'auto-restart-refused':
+      return `[hostd] ${event.containerName} died but could not be restarted: ${event.reason}`
+    case 'auto-restart-suspended':
+      return `[hostd] ${event.containerName} died again after ${event.restarts} restarts in ${event.windowMinutes} minutes; leaving it stopped (run \`typeclaw start\` once the cause is fixed)`
     case 'restart-scheduled':
       return `[hostd] restart scheduled for ${event.containerName}${event.build ? ' (with rebuild)' : ''}`
     case 'restart-completed':
