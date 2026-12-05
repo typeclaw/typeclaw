@@ -55,6 +55,26 @@ function fakeExec(alive: Set<string> = new Set()): DockerExec {
   }
 }
 
+// Docker view of a registered container that has stopped; `exit` is read on
+// every inspect so a test can make each probe observe a different death.
+function stoppedExec(
+  name: string,
+  exit: () => { exitCode: number; oomKilled: boolean; finishedAt: string },
+): DockerExec {
+  return async (args) => {
+    if (args[0] === 'ps') return { exitCode: 0, stdout: `${name}\n`, stderr: '' }
+    if (args[0] === 'inspect') {
+      const { exitCode, oomKilled, finishedAt } = exit()
+      return {
+        exitCode: 0,
+        stdout: `${'a'.repeat(64)}|false|${oomKilled}|${exitCode}|6442450944|${finishedAt}|2026-12-02T18:28:04Z\n`,
+        stderr: '',
+      }
+    }
+    return { exitCode: 1, stdout: '', stderr: 'unknown command' }
+  }
+}
+
 function kakaoBlock(accountId: string): KakaoChannelBlock {
   return {
     currentAccount: accountId,
@@ -511,6 +531,234 @@ describe('startDaemon', () => {
     daemon = await startDaemon({ exec: fakeExec(), gcIntervalMs: 1_000_000 })
 
     await expect(startDaemon({ exec: fakeExec(), gcIntervalMs: 1_000_000 })).rejects.toThrow(/already listening/)
+  })
+
+  test('GC restarts a registered container that died with a non-zero exit, once per death', async () => {
+    // given: a registered container that Docker reports OOM-killed
+    const restartCalls: Array<{ containerName: string; cwd: string }> = []
+    const events: string[] = []
+    daemon = await startDaemon({
+      exec: stoppedExec('coder', () => ({ exitCode: 137, oomKilled: true, finishedAt: '2026-12-05T15:32:23Z' })),
+      gcIntervalMs: 20,
+      onLog: (event) => {
+        if (event.kind.startsWith('auto-restart')) events.push(event.kind)
+      },
+      restart: async ({ containerName, cwd }) => {
+        restartCalls.push({ containerName, cwd })
+        return { ok: true }
+      },
+    })
+
+    // when: GC probes it on several ticks
+    await send({ kind: 'register', containerName: 'coder', cwd: '/agent/coder' })
+
+    // then: the one death schedules exactly one restart
+    await waitFor(() => restartCalls.length === 1)
+    await expectStable(() => restartCalls.length > 1, {
+      durationMs: 80,
+      description: 'the same death restarted more than once',
+    })
+    expect(restartCalls).toEqual([{ containerName: 'coder', cwd: '/agent/coder' }])
+    expect(events).toEqual(['auto-restart-scheduled'])
+  })
+
+  test('GC leaves a container that exited cleanly stopped', async () => {
+    const restartCalls: string[] = []
+    daemon = await startDaemon({
+      exec: stoppedExec('coder', () => ({ exitCode: 0, oomKilled: false, finishedAt: '2026-12-05T15:32:23Z' })),
+      gcIntervalMs: 20,
+      restart: async ({ containerName }) => {
+        restartCalls.push(containerName)
+        return { ok: true }
+      },
+    })
+
+    await send({ kind: 'register', containerName: 'coder', cwd: '/agent/coder' })
+
+    await expectStable(() => restartCalls.length > 0, {
+      durationMs: 80,
+      description: 'a clean exit was auto-restarted',
+    })
+  })
+
+  test('GC stops auto-restarting a crash-looping container', async () => {
+    // given: a container that dies again after every restart
+    let deaths = 1
+    const restartCalls: string[] = []
+    const suspended: number[] = []
+    daemon = await startDaemon({
+      exec: stoppedExec('coder', () => ({
+        exitCode: 1,
+        oomKilled: false,
+        finishedAt: `2026-12-05T15:32:${String(deaths).padStart(2, '0')}Z`,
+      })),
+      gcIntervalMs: 20,
+      onLog: (event) => {
+        if (event.kind === 'auto-restart-suspended') suspended.push(event.restarts)
+      },
+      restart: async ({ containerName }) => {
+        restartCalls.push(containerName)
+        deaths += 1
+        return { ok: true }
+      },
+    })
+
+    // when: GC observes a new death on each tick
+    await send({ kind: 'register', containerName: 'coder', cwd: '/agent/coder' })
+
+    // then: restarts stop at the limit and the suspension is logged
+    await waitFor(() => suspended.length > 0)
+    expect(restartCalls).toEqual(['coder', 'coder', 'coder'])
+    expect(suspended[0]).toBe(3)
+  })
+
+  test('an explicit stop that lands during restart preflight cancels the auto-restart', async () => {
+    // given: GC has seen the death and the restart is held in preflight
+    const gate = deferred()
+    let preflights = 0
+    const restartCalls: string[] = []
+    daemon = await startDaemon({
+      exec: stoppedExec('coder', () => ({ exitCode: 137, oomKilled: true, finishedAt: '2026-12-05T15:32:23Z' })),
+      gcIntervalMs: 20,
+      restartPreflight: async () => {
+        preflights += 1
+        await gate.promise
+        return null
+      },
+      restart: async ({ containerName }) => {
+        restartCalls.push(containerName)
+        return { ok: true }
+      },
+    })
+    await send({ kind: 'register', containerName: 'coder', cwd: '/agent/coder' })
+    await waitFor(() => preflights === 1)
+
+    // when: the operator stops the agent before preflight finishes
+    expect((await send({ kind: 'deregister', containerName: 'coder' })).ok).toBe(true)
+    gate.resolve()
+
+    // then: the stale observation does not start it again
+    await expectStable(() => restartCalls.length > 0, {
+      durationMs: 80,
+      description: 'auto-restart undid an explicit stop',
+    })
+  })
+
+  test('an exit observed before a replacement registered does not restart the replacement', async () => {
+    // given: GC's inspect of the dead container is still pending
+    const inspect = deferred()
+    let inspects = 0
+    const restartCalls: string[] = []
+    daemon = await startDaemon({
+      exec: async (args) => {
+        if (args[0] === 'ps') return { exitCode: 0, stdout: 'coder\n', stderr: '' }
+        inspects += 1
+        if (inspects > 1) {
+          return {
+            exitCode: 0,
+            stdout: `${'b'.repeat(64)}|true|false|0|0|0001-01-01T00:00:00Z|2026-12-05T15:40:00Z\n`,
+            stderr: '',
+          }
+        }
+        await inspect.promise
+        return {
+          exitCode: 0,
+          stdout: `${'a'.repeat(64)}|false|true|137|6442450944|2026-12-05T15:32:23Z|2026-12-02T18:28:04Z\n`,
+          stderr: '',
+        }
+      },
+      gcIntervalMs: 20,
+      restart: async ({ containerName }) => {
+        restartCalls.push(containerName)
+        return { ok: true }
+      },
+    })
+    await send({ kind: 'register', containerName: 'coder', cwd: '/agent/coder' })
+    await waitFor(() => inspects === 1)
+
+    // when: a replacement registers, then the stale inspect reports the old death
+    await send({ kind: 'register', containerName: 'coder', cwd: '/agent/coder' })
+    inspect.resolve()
+
+    // then: the replacement is left running
+    await expectStable(() => restartCalls.length > 0, {
+      durationMs: 80,
+      description: 'a stale exit restarted the replacement',
+    })
+  })
+
+  test('an auto-restart only stops the exact run it observed dead', async () => {
+    const restartCalls: Array<{ containerId: string; finishedAt: string } | undefined> = []
+    daemon = await startDaemon({
+      exec: stoppedExec('coder', () => ({ exitCode: 137, oomKilled: true, finishedAt: '2026-12-05T15:32:23Z' })),
+      gcIntervalMs: 20,
+      restart: async ({ expectedExit }) => {
+        restartCalls.push(expectedExit)
+        return { ok: true }
+      },
+    })
+
+    await send({ kind: 'register', containerName: 'coder', cwd: '/agent/coder' })
+
+    await waitFor(() => restartCalls.length === 1)
+    expect(restartCalls[0]).toEqual({ containerId: 'a'.repeat(64), finishedAt: '2026-12-05T15:32:23Z' })
+  })
+
+  test('a restart RPC cannot supply the internal stillWanted predicate', async () => {
+    const restartCalls: string[] = []
+    daemon = await startDaemon({
+      exec: fakeExec(new Set(['coder'])),
+      gcIntervalMs: 1_000_000,
+      restart: async ({ containerName }) => {
+        restartCalls.push(containerName)
+        return { ok: true }
+      },
+    })
+    await send({ kind: 'register', containerName: 'coder', cwd: '/agent/coder' })
+
+    // when: a request carries a non-function stillWanted field
+    const smuggled = { kind: 'restart', containerName: 'coder', stillWanted: true } as never
+    expect((await send(smuggled)).ok).toBe(true)
+    await waitFor(() => restartCalls.length === 1)
+
+    // then: the lifecycle lease was released, so the next restart is accepted
+    expect((await send({ kind: 'restart', containerName: 'coder' })).ok).toBe(true)
+    await waitFor(() => restartCalls.length === 2)
+  })
+
+  test('a refused or failing auto-restart is retried on a later GC tick', async () => {
+    // given: preflight throws once, then refuses once (e.g. lock contention), then passes
+    let preflights = 0
+    const restartCalls: string[] = []
+    const refusals: string[] = []
+    daemon = await startDaemon({
+      exec: stoppedExec('coder', () => ({ exitCode: 137, oomKilled: true, finishedAt: '2026-12-05T15:32:23Z' })),
+      gcIntervalMs: 20,
+      onLog: (event) => {
+        if (event.kind === 'auto-restart-refused') refusals.push(event.reason)
+      },
+      restartPreflight: async () => {
+        preflights += 1
+        if (preflights === 1) throw new Error('lock dir unavailable')
+        if (preflights === 2) return { ok: false, reason: 'agent is busy' }
+        return null
+      },
+      restart: async ({ containerName }) => {
+        restartCalls.push(containerName)
+        return { ok: true }
+      },
+    })
+
+    // when: GC keeps observing the same death
+    await send({ kind: 'register', containerName: 'coder', cwd: '/agent/coder' })
+
+    // then: both failures are logged and the third attempt restarts it once
+    await waitFor(() => restartCalls.length === 1)
+    expect(refusals).toEqual(['lock dir unavailable', 'agent is busy'])
+    await expectStable(() => restartCalls.length > 1, {
+      durationMs: 80,
+      description: 'the same death restarted more than once',
+    })
   })
 
   test('restart RPC ACKs and invokes the supervisor with the registered cwd', async () => {
@@ -1036,6 +1284,267 @@ describe('startDaemon', () => {
     expect(list.ok).toBe(true)
     if (!list.ok) return
     expect((list.result as ListResult).registrations).toHaveLength(0)
+  })
+
+  test('fatal broker auth after the container died keeps the registration and lets GC restart it', async () => {
+    // given: a brokered registration whose container has since been OOM-killed
+    const startCalls: PortbrokerStartInput[] = []
+    const stopCalls: Array<{ name: string; reason: string }> = []
+    const portbroker: PortbrokerCallbacks = {
+      start: async (input) => {
+        startCalls.push(input)
+      },
+      stop: async (name, reason) => {
+        stopCalls.push({ name, reason })
+      },
+      forwardedPorts: () => [],
+    }
+    const restartCalls: string[] = []
+    let gcEnabled = false
+    const exec = stoppedExec('coder', () => ({ exitCode: 137, oomKilled: true, finishedAt: '2026-12-05T15:32:23Z' }))
+    daemon = await startDaemon({
+      exec: async (args) => (gcEnabled || args[0] !== 'ps' ? exec(args) : { exitCode: 1, stdout: '', stderr: '' }),
+      gcIntervalMs: 20,
+      portbroker,
+      restart: async ({ containerName }) => {
+        restartCalls.push(containerName)
+        return { ok: true }
+      },
+    })
+    await send({
+      kind: 'register',
+      containerName: 'coder',
+      cwd: '/agent/coder',
+      wsHostPort: 12345,
+      portForward: { allow: '*' },
+      brokerToken: 'T1',
+    })
+
+    // when: the broker's reconnect is rejected before GC has probed the dead container
+    startCalls[0]?.onFatalAuthFailure?.({ brokerToken: 'T1', reason: 'invalid token' })
+    await waitFor(() => stopCalls.length === 1)
+
+    // then: only the broker is retired; the registration survives for GC to restart
+    expect(stopCalls).toEqual([{ name: 'coder', reason: 'fatal-auth' }])
+    expect(existsSync(registrationFilePath('coder'))).toBe(true)
+    gcEnabled = true
+    await waitFor(() => restartCalls.length === 1)
+    expect(restartCalls).toEqual(['coder'])
+  })
+
+  test('fatal broker auth keeps the registration when Docker cannot inspect the container', async () => {
+    const startCalls: PortbrokerStartInput[] = []
+    const stopCalls: string[] = []
+    const portbroker: PortbrokerCallbacks = {
+      start: async (input) => {
+        startCalls.push(input)
+      },
+      stop: async (_name, reason) => {
+        stopCalls.push(reason)
+      },
+      forwardedPorts: () => [],
+    }
+    daemon = await startDaemon({
+      exec: async () => ({ exitCode: 1, stdout: '', stderr: 'Cannot connect to the Docker daemon' }),
+      gcIntervalMs: 1_000_000,
+      portbroker,
+    })
+    await send({
+      kind: 'register',
+      containerName: 'coder',
+      cwd: '/agent/coder',
+      wsHostPort: 12345,
+      portForward: { allow: '*' },
+      brokerToken: 'T1',
+    })
+
+    startCalls[0]?.onFatalAuthFailure?.({ brokerToken: 'T1', reason: 'invalid token' })
+
+    await waitFor(() => stopCalls.length === 1)
+    expect(stopCalls).toEqual(['fatal-auth'])
+    expect(existsSync(registrationFilePath('coder'))).toBe(true)
+  })
+
+  test('a fatal-auth decision left pending by an inconclusive inspect is resolved by the next GC probe', async () => {
+    // given: Docker cannot answer the fatal-auth inspect, then GC sees the container running
+    const startCalls: PortbrokerStartInput[] = []
+    let inspects = 0
+    const portbroker: PortbrokerCallbacks = {
+      start: async (input) => {
+        startCalls.push(input)
+      },
+      stop: async () => {},
+      forwardedPorts: () => [],
+    }
+    let gcEnabled = false
+    daemon = await startDaemon({
+      exec: async (args) => {
+        if (args[0] === 'ps')
+          return gcEnabled ? { exitCode: 0, stdout: 'coder\n', stderr: '' } : { exitCode: 1, stdout: '', stderr: '' }
+        inspects += 1
+        if (inspects === 1) return { exitCode: 1, stdout: '', stderr: 'docker unavailable' }
+        return {
+          exitCode: 0,
+          stdout: `${'a'.repeat(64)}|true|false|0|0|0001-01-01T00:00:00Z|2026-12-05T15:40:00Z\n`,
+          stderr: '',
+        }
+      },
+      gcIntervalMs: 20,
+      portbroker,
+    })
+    await send({
+      kind: 'register',
+      containerName: 'coder',
+      cwd: '/agent/coder',
+      wsHostPort: 12345,
+      portForward: { allow: '*' },
+      brokerToken: 'T1',
+    })
+    startCalls[0]?.onFatalAuthFailure?.({ brokerToken: 'T1', reason: 'invalid token' })
+    await waitFor(() => inspects === 1)
+    await expectStable(() => !existsSync(registrationFilePath('coder')), {
+      durationMs: 60,
+      description: 'an inconclusive inspect dropped the registration',
+    })
+
+    // when: Docker answers again
+    gcEnabled = true
+
+    // then: the conclusive probe drops the stale registration
+    await waitFor(() => !existsSync(registrationFilePath('coder')))
+  })
+
+  test('a newer registration supersedes a pending fatal-auth decision', async () => {
+    const startCalls: PortbrokerStartInput[] = []
+    let inspects = 0
+    const portbroker: PortbrokerCallbacks = {
+      start: async (input) => {
+        startCalls.push(input)
+      },
+      stop: async () => {},
+      forwardedPorts: () => [],
+    }
+    let gcEnabled = false
+    daemon = await startDaemon({
+      exec: async (args) => {
+        if (args[0] === 'ps')
+          return gcEnabled ? { exitCode: 0, stdout: 'coder\n', stderr: '' } : { exitCode: 1, stdout: '', stderr: '' }
+        inspects += 1
+        if (inspects === 1) return { exitCode: 1, stdout: '', stderr: 'docker unavailable' }
+        return {
+          exitCode: 0,
+          stdout: `${'a'.repeat(64)}|true|false|0|0|0001-01-01T00:00:00Z|2026-12-05T15:40:00Z\n`,
+          stderr: '',
+        }
+      },
+      gcIntervalMs: 20,
+      portbroker,
+    })
+    const registration = {
+      kind: 'register' as const,
+      containerName: 'coder',
+      cwd: '/agent/coder',
+      wsHostPort: 12345,
+      portForward: { allow: '*' as const },
+      brokerToken: 'T1',
+    }
+    await send(registration)
+    startCalls[0]?.onFatalAuthFailure?.({ brokerToken: 'T1', reason: 'invalid token' })
+    await waitFor(() => inspects === 1)
+
+    // when: the agent re-registers before Docker answers again
+    await send({ ...registration, brokerToken: 'T2' })
+    gcEnabled = true
+    await waitFor(() => inspects >= 3)
+
+    // then: the old decision does not drop the new registration
+    await expectStable(() => !existsSync(registrationFilePath('coder')), {
+      durationMs: 60,
+      description: 'a stale fatal-auth decision dropped a newer registration',
+    })
+  })
+
+  test('deregister completes while the fatal-auth Docker inspect never answers', async () => {
+    const startCalls: PortbrokerStartInput[] = []
+    let inspects = 0
+    const portbroker: PortbrokerCallbacks = {
+      start: async (input) => {
+        startCalls.push(input)
+      },
+      stop: async () => {},
+      forwardedPorts: () => [],
+    }
+    daemon = await startDaemon({
+      exec: (args) => {
+        if (args[0] !== 'inspect') return Promise.resolve({ exitCode: 0, stdout: '', stderr: '' })
+        inspects += 1
+        return new Promise(() => {})
+      },
+      gcIntervalMs: 1_000_000,
+      portbroker,
+    })
+    await send({
+      kind: 'register',
+      containerName: 'coder',
+      cwd: '/agent/coder',
+      wsHostPort: 12345,
+      portForward: { allow: '*' },
+      brokerToken: 'T1',
+    })
+    startCalls[0]?.onFatalAuthFailure?.({ brokerToken: 'T1', reason: 'invalid token' })
+    await waitFor(() => inspects === 1)
+
+    expect((await send({ kind: 'deregister', containerName: 'coder' })).ok).toBe(true)
+    expect(existsSync(registrationFilePath('coder'))).toBe(false)
+  })
+
+  test('a fatal-auth inspect that resolves after a same-token re-register does not delete it', async () => {
+    // given: a fatal auth whose Docker inspect is still pending
+    const startCalls: PortbrokerStartInput[] = []
+    const inspect = deferred()
+    let inspects = 0
+    const portbroker: PortbrokerCallbacks = {
+      start: async (input) => {
+        startCalls.push(input)
+      },
+      stop: async () => {},
+      forwardedPorts: () => [],
+    }
+    daemon = await startDaemon({
+      exec: async (args) => {
+        if (args[0] !== 'inspect') return { exitCode: 0, stdout: '', stderr: '' }
+        inspects += 1
+        await inspect.promise
+        return {
+          exitCode: 0,
+          stdout: `${'a'.repeat(64)}|true|false|0|0|0001-01-01T00:00:00Z|2026-12-05T15:40:00Z\n`,
+          stderr: '',
+        }
+      },
+      gcIntervalMs: 1_000_000,
+      portbroker,
+    })
+    const registration = {
+      kind: 'register' as const,
+      containerName: 'coder',
+      cwd: '/agent/coder',
+      wsHostPort: 12345,
+      portForward: { allow: '*' as const },
+      brokerToken: 'T1',
+    }
+    await send(registration)
+    startCalls[0]?.onFatalAuthFailure?.({ brokerToken: 'T1', reason: 'invalid token' })
+    await waitFor(() => inspects === 1)
+
+    // when: the agent re-registers with the same token, then the old inspect answers "running"
+    await send(registration)
+    inspect.resolve()
+
+    // then: the stale result does not tear down the new registration
+    await expectStable(() => !existsSync(registrationFilePath('coder')), {
+      durationMs: 60,
+      description: 'stale fatal-auth inspect deleted a newer registration',
+    })
   })
 
   test('stale fatal auth (T_old) does not delete a freshly re-registered T_new', async () => {

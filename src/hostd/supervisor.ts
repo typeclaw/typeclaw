@@ -4,6 +4,7 @@ import {
   reserveAgentOperationLock,
   type ReserveAgentOperationLock,
 } from '@/container/agent-operation-lock'
+import type { ExpectedExit } from '@/container/stop'
 
 import type { Response } from './protocol'
 
@@ -19,6 +20,8 @@ export type SupervisorRestart = (input: {
   // instead of over the socket — see CurrentHostDaemon docs in src/container.
   currentHostDaemon?: CurrentHostDaemon
   operationLease?: AgentOperationLease
+  // Set by automatic restarts: stop only the run that was observed dead.
+  expectedExit?: ExpectedExit
 }) => Promise<{ ok: true } | { ok: false; reason: string }>
 
 export type SupervisorOptions = {
@@ -36,6 +39,10 @@ export type Supervisor = {
     cwd: string
     build?: boolean
     currentHostDaemon?: CurrentHostDaemon
+    // Re-checked once the lifecycle lock is held, so a request observed before
+    // a concurrent stop or start cannot undo it.
+    stillWanted?: () => boolean
+    expectedExit?: ExpectedExit
   }) => Promise<Response>
 }
 
@@ -58,10 +65,30 @@ export function buildSupervisor({
   reserveLock = reserveAgentOperationLock,
 }: SupervisorBuildOptions): Supervisor {
   return {
-    scheduleRestart: async ({ containerName, cwd, build = false, currentHostDaemon }): Promise<Response> => {
+    scheduleRestart: async ({
+      containerName,
+      cwd,
+      build = false,
+      currentHostDaemon,
+      stillWanted,
+      expectedExit,
+    }): Promise<Response> => {
       if (isStopped()) return { ok: false, reason: 'daemon stopping' }
       const reservation = await reserveLock({ agentDir: cwd, operation: 'restart' })
       if (!reservation.ok) return { ok: false, reason: reservation.reason }
+      // Shutdown can begin while the reservation is pending.
+      let wanted = false
+      try {
+        wanted = !isStopped() && (stillWanted?.() ?? true)
+      } finally {
+        if (!wanted) await reservation.release().catch(() => {})
+      }
+      if (!wanted) {
+        return {
+          ok: false,
+          reason: isStopped() ? 'daemon stopping' : 'agent state changed before the restart could start',
+        }
+      }
       onLog({ kind: 'restart-scheduled', containerName, build })
       void runRestart(reservation.lease, reservation.release)
       return { ok: true }
@@ -74,6 +101,7 @@ export function buildSupervisor({
             build,
             operationLease: lease,
             ...(currentHostDaemon ? { currentHostDaemon } : {}),
+            ...(expectedExit ? { expectedExit } : {}),
           })
           if (result.ok) onLog({ kind: 'restart-completed', containerName })
           else onLog({ kind: 'restart-failed', containerName, reason: result.reason })
