@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 
 import { createClient, parseEntryName } from 'typevault'
 
@@ -12,7 +13,14 @@ import { SecretsBackend } from '@/secrets/storage'
 
 import { isTypevaultMarker, typevaultMarkerText } from './envelope-store'
 import { reconcileTypevault } from './lifecycle'
-import { readSecretsEntry, TYPEVAULT_STATE_RELATIVE_DIR, typevaultDir, typevaultEnv } from './vault'
+import {
+  defaultVaultDir,
+  readSecretsEntry,
+  runtimeConfigRoot,
+  TYPEVAULT_STATE_RELATIVE_DIR,
+  typevaultDir,
+  typevaultEnv,
+} from './vault'
 
 const ORIGINAL = `${JSON.stringify(
   {
@@ -51,10 +59,22 @@ function snapshot(root: string): Record<string, string> {
 }
 
 function entryFile(dir: string): string {
-  const entries = join(typevaultDir(dir), 'entries')
+  const entries = join(defaultVaultDir(dir), 'entries')
   const [name] = readdirSync(entries)
   if (name === undefined) throw new Error('no entry file')
   return join(entries, name)
+}
+
+// Puts a vault back in the layout typevault 0.x wrote: its files at the root of
+// .typevault/, and its private state under the checkout keyed by that root.
+function toRootLayout(dir: string): void {
+  const named = defaultVaultDir(dir)
+  for (const name of readdirSync(named)) renameSync(join(named, name), join(typevaultDir(dir), name))
+  rmSync(join(typevaultDir(dir), 'vaults'), { recursive: true })
+  const checkouts = join(runtimeConfigRoot(dir), 'typevault', 'checkouts')
+  const key = (path: string) => createHash('sha256').update(resolve(path), 'utf8').digest('hex').slice(0, 16)
+  mkdirSync(checkouts, { recursive: true })
+  renameSync(join(checkouts, key(named)), join(checkouts, key(typevaultDir(dir))))
 }
 
 afterEach(async () => {
@@ -134,6 +154,44 @@ describe('reconcileTypevault', () => {
     })
   })
 
+  test('a dormant vault still in the typevault 0.x layout is resumed, not refused', async () => {
+    // given a disabled agent whose vault, with an entry of its own, predates the named-vault layout
+    const dir = await agentWith(ORIGINAL)
+    await reconcileTypevault(dir, true)
+    const before = await createClient({ direct: true, global: true, dir: typevaultDir(dir), env: typevaultEnv(dir) })
+    await before.set({
+      name: parseEntryName('typevault://example/login'),
+      tier: 'runtime',
+      fields: { $default: { type: 'secret', value: 'kept' } },
+    })
+    await reconcileTypevault(dir, false)
+    toRootLayout(dir)
+    expect(existsSync(join(typevaultDir(dir), 'owner.json'))).toBe(true)
+    const edited = ORIGINAL.replace('fw-original', 'fw-edited-while-disabled')
+    writeFileSync(join(dir, 'secrets.json'), edited)
+
+    // when it is enabled again, then the vault moves to the new layout and keeps its entries
+    expect(await reconcileTypevault(dir, true)).toEqual({ action: 'resumed' })
+    expect(existsSync(join(defaultVaultDir(dir), 'owner.json'))).toBe(true)
+    const after = await createClient({ direct: true, global: true, dir: typevaultDir(dir), env: typevaultEnv(dir) })
+    expect((await after.get(parseEntryName('typevault://example/login'), 'test')).fields['$default']).toMatchObject({
+      value: 'kept',
+    })
+    expect(await reconcileTypevault(dir, true)).toEqual({ action: 'unchanged' })
+    expect(await readSecretsEntry(dir)).toBe(edited)
+  })
+
+  test('a vault selector in the agent folder cannot point provisioning at another vault', async () => {
+    const dir = await agentWith(ORIGINAL)
+    writeFileSync(join(dir, '.env'), 'TYPEVAULT_VAULT=other\n')
+
+    expect(await reconcileTypevault(dir, true)).toEqual({ action: 'enabled' })
+
+    expect(existsSync(join(defaultVaultDir(dir), 'owner.json'))).toBe(true)
+    expect(existsSync(join(typevaultDir(dir), 'vaults', 'other'))).toBe(false)
+    expect(await readSecretsEntry(dir)).toBe(ORIGINAL)
+  })
+
   test('an already-enabled agent is left as is', async () => {
     const dir = await agentWith(ORIGINAL)
     await reconcileTypevault(dir, true)
@@ -152,13 +210,13 @@ describe('reconcileTypevault', () => {
 
     expect(result.action).toBe('skipped')
     expect(secretsText(dir)).toBe(ORIGINAL)
-    expect(existsSync(join(typevaultDir(dir), 'owner.json'))).toBe(true)
+    expect(existsSync(join(defaultVaultDir(dir), 'owner.json'))).toBe(true)
   })
 
   test('a lost owner.json never re-initializes the vault, enabled or not', async () => {
     const dir = await agentWith(ORIGINAL)
     await reconcileTypevault(dir, true)
-    rmSync(join(typevaultDir(dir), 'owner.json'))
+    rmSync(join(defaultVaultDir(dir), 'owner.json'))
     const identityFile = join(dir, TYPEVAULT_STATE_RELATIVE_DIR, 'config', 'typevault', 'identity.json')
     const before = { vault: snapshot(typevaultDir(dir)), identity: readFileSync(identityFile, 'utf8') }
 
@@ -170,7 +228,7 @@ describe('reconcileTypevault', () => {
     expect(whileEnabled.action).toBe('skipped')
     expect(afterDisable.action).toBe('skipped')
     expect(snapshot(typevaultDir(dir))).toEqual(before.vault)
-    expect(existsSync(join(typevaultDir(dir), 'owner.json'))).toBe(false)
+    expect(existsSync(join(defaultVaultDir(dir), 'owner.json'))).toBe(false)
     expect(readFileSync(identityFile, 'utf8')).toBe(before.identity)
   })
 

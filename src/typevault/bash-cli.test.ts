@@ -80,9 +80,12 @@ test("a project's own CLI in model bash joins and reads the project's vault with
 
   // when
   const joined = await cli(typevaultCliPath(), ['join'], project, bash)
-  const line = joined.stdout.trim().split(' ')
+  const publicKey = joined.stdout
+    .trim()
+    .split(' ')
+    .find((word) => word.startsWith('tvp1:'))
   await cli(typevaultCliPath(), ['tier', 'add', 'ci'], project, owner)
-  await cli(typevaultCliPath(), ['member', 'add', 'bot', line[4] ?? '', '--tier', 'ci'], project, owner)
+  await cli(typevaultCliPath(), ['member', 'add', 'bot', publicKey ?? '', '--tier', 'ci'], project, owner)
   await cli(
     typevaultCliPath(),
     ['set', 'typevault://deploy', '--tier', 'ci', '--preset', 'api_key', '--stdin'],
@@ -94,7 +97,7 @@ test("a project's own CLI in model bash joins and reads the project's vault with
 
   // then
   expect(joined.code).toBe(0)
-  expect(joined.stdout).toStartWith('typevault member add bot tvp1:')
+  expect(joined.stdout).toStartWith('typevault --vault default member add bot tvp1:')
   expect(listed.stderr).toBe('')
   expect(listed.stdout).toContain('deploy')
 })
@@ -131,6 +134,35 @@ test("the project identity model bash holds cannot open the agent's vault", asyn
 })
 
 // Grants need the typevault daemon, which does not run on the Windows CI runner.
+test.skipIf(process.platform === 'win32')(
+  "an inherited vault selector does not turn the agent vault's grant away",
+  async () => {
+    // given: a live member grant, and a TYPEVAULT_VAULT the container inherited from the agent's .env
+    const { agent, project } = await setup()
+    agents.push(agent)
+    await ensureRoleTiers(agent, ['member'])
+    await (
+      await openVault(agent)
+    ).set({
+      name: parseEntryName('typevault://deploy'),
+      tier: 'member',
+      fields: { $default: { type: 'secret', value: 'deploy-key-value' } },
+    })
+    const token = await vaultAdmin(agent).grant({ tiers: ['member'], ttl: '5m', label: 'test:selector' })
+
+    // when
+    const listed = await cli(typevaultBashCliPath(), ['ls'], project, {
+      ...bashVaultAccess(agent, token).env,
+      XDG_CONFIG_HOME: runtimeConfigRoot(agent),
+      TYPEVAULT_VAULT: 'other',
+    })
+
+    // then
+    expect(listed.stderr).toBe('')
+    expect(listed.stdout).toContain('deploy')
+  },
+)
+
 test.skipIf(process.platform === 'win32')(
   "a command launched by `typevault run` never receives the session's grant",
   async () => {

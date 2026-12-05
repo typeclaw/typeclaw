@@ -1,4 +1,5 @@
 import { typevaultCliPath } from './cli-path'
+import { TYPEVAULT_VAULT_NAME } from './vault'
 
 // The `typevault` command in model bash. Its grant and vault reach bash under
 // TypeClaw's own names, so a project's own typevault CLI (`bun typevault` in a
@@ -8,6 +9,9 @@ const env = process.env
 if (env.TYPECLAW_VAULT_DIR) {
   env.TYPEVAULT_DIR = env.TYPECLAW_VAULT_DIR
   env.TYPEVAULT_GLOBAL = '1'
+  // A TYPEVAULT_VAULT inherited from the agent's .env would select another
+  // vault than the one the grant was issued for, and typevault refuses that.
+  env.TYPEVAULT_VAULT = TYPEVAULT_VAULT_NAME
 }
 if (env.TYPECLAW_VAULT_GRANT) env.TYPEVAULT_GRANT = env.TYPECLAW_VAULT_GRANT
 // Set only for unsandboxed exec cron jobs, which reach the daemon's socket at
