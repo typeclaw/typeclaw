@@ -24,29 +24,10 @@ export const webFetchTool = defineTool({
   name: 'web_fetch',
   label: 'Web Fetch',
   description:
-    'Fetch a single HTTP(S) URL and return the body, optionally compacted by a strategy. ' +
-    'Use this when the user references a specific URL or when web_search surfaced a result you need to read in full. ' +
-    'If `spawn_subagent` is available to you, PREFER delegating to the `scout` subagent by default: spawn it whenever you expect more than one fetch, an "across multiple sources" task, or any search-then-fetch loop. Scout runs the noisy fetching in its own context window and returns a distilled, citation-backed answer, keeping bulky page bodies out of yours. Only call this tool directly for a single known URL whose content you will cite immediately — or whenever you cannot spawn subagents (e.g. you are yourself a subagent), in which case fetch here. ' +
-    'Outbound requests use a DNS-rebinding-safe transport that validates and pins every redirect hop. ' +
-    'For Akamai Bot Manager specifically, it auto-warms the session: a first-request 403 that sets bot-manager ' +
-    'cookies (_abck/bm_sz/…) is absorbed and replayed once, which returns 200 on many Akamai-fronted sites ' +
-    '(disable with `antibotWarmup: "off"`). It still does NOT solve JavaScript challenges, behavioural ' +
-    'fingerprinting (mouse/scroll/timing), interactive CAPTCHAs, or IP-reputation blocks — a 403 from those ' +
-    'layers is expected and unrecoverable from this tool. ' +
-    'Strategy guide:\n' +
-    '- "readability": extract article content as markdown (blogs, docs, news). Default for HTML — when auto-detected, ' +
-    'a linear DOM-complexity preflight (5 MiB scan, 20,000 tags, 256 nesting levels) runs before Readability; a ' +
-    'Readability miss (e.g. a JS app shell with no visible content) is rescued by scanning for a bounded schema.org ' +
-    'Article/NewsArticle/BlogPosting JSON-LD block before giving up; if neither yields meaningful text the error says ' +
-    'browser retrieval may be needed. Passing `strategy: "readability"` explicitly skips adaptive JSON-LD/classification ' +
-    "and returns Readability's result as-is, even when empty, but still shares parser and deterministic visibility safety checks.\n" +
-    '- "jq": query JSON APIs (npm registry, GitHub API). Pass `query` (e.g. ".items[].name").\n' +
-    '- "selector": extract text from elements matching a CSS selector. Pass `selector` (e.g. ".price").\n' +
-    '- "grep": filter lines by regex with optional `before`/`after` context. Pass `pattern`.\n' +
-    '- "snapshot": indented semantic tree of the page (forms, headings, links).\n' +
-    '- "raw": no processing.\n' +
-    'If `strategy` is omitted, it is inferred from content-type. JSON responses require explicit `strategy: "jq"` (or "raw"). ' +
-    'Private, mixed-address, and non-HTTP(S) targets are rejected.',
+    'Fetch one HTTP(S) URL, including a search result you need in full. Rejects private, mixed-address, and non-HTTP(S) targets. ' +
+    'If `spawn_subagent` is available, prefer `scout` for multiple fetches, sources, or search-and-fetch loops. Fetch directly for one known URL or when you cannot spawn. ' +
+    'Choose `strategy` or let content type decide. HTML defaults to adaptive article Markdown extraction; use the `browser` subagent if needed and available. Explicit `readability` skips adaptive fallback and can return empty output. ' +
+    'Use `jq` with `query` or `raw` for JSON; `selector` with `selector` for CSS; `grep` with `pattern` and optional context for matching lines; `snapshot` for the semantic tree; `raw` for an unchanged body.',
   parameters: Type.Object({
     url: Type.String({
       description: 'URL to fetch (http:// or https://). Bare hostnames are rewritten to https://.',
@@ -74,10 +55,7 @@ export const webFetchTool = defineTool({
     antibotWarmup: Type.Optional(
       Type.Union([Type.Literal('auto'), Type.Literal('off')], {
         description:
-          'Akamai Bot Manager warmup. "auto" (default): if the first request is a 403 that sets bot-manager cookies ' +
-          '(_abck/bm_sz/…), absorb them and replay once — many Akamai-fronted sites (e.g. Coupang) only serve content ' +
-          'on the second, cookie-bearing request. "off": disable the replay; a bot-manager 403 then surfaces as the ' +
-          'normal HTTP 403 error (use to confirm the block without the warmup).',
+          'Akamai Bot Manager only. Defaults to `auto`; use `off` to disable warmup. Does not solve script challenges, behavioral checks, CAPTCHAs, or IP reputation blocks.',
       }),
     ),
   }),
