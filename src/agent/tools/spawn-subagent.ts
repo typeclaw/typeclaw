@@ -102,7 +102,7 @@ export function createSpawnSubagentTool(options: CreateSpawnSubagentToolOptions)
       }),
       prompt: Type.String({
         description:
-          'The full task description for the subagent. Use the [CONTEXT]/[GOAL]/[REQUEST] structure described in the system prompt. The subagent does not see the parent conversation; everything it needs must be in this string, including what the user asked for and the end state they want. Add no limits that neither the user nor your instructions set.',
+          "Write a self-contained brief; the subagent cannot see this conversation. Include `[CONTEXT]`, `[GOAL]` (the user's request and desired end state), and `[REQUEST]` (work and deliverable). Do not invent limits.",
       }),
       description: Type.Optional(
         Type.String({
@@ -112,26 +112,21 @@ export function createSpawnSubagentTool(options: CreateSpawnSubagentToolOptions)
       run_in_foreground: Type.Optional(
         Type.Boolean({
           description:
-            'Request a FOREGROUND (synchronous) spawn: the tool blocks until the subagent finishes and returns its final message inline. ' +
-            'When omitted (the default) from a top-level session, the spawn runs in the BACKGROUND — it returns a task_id immediately and a system-reminder arrives when it completes; do NOT poll subagent_output. ' +
-            'The runtime may override your request and always states which mode it used and why in the tool result: ' +
-            'a deep-profile subagent spawned from a top-level session is forced to the background (a foreground run would freeze this session while it works), ' +
-            'and a background spawn requested from a subagent session that cannot drain child results is degraded to foreground so the result still reaches you. ' +
-            'From a subagent session the default is foreground — which is what you need to fold a delegated result into your own output; ' +
-            'for PARALLEL fan-out, emit several foreground spawns in a SINGLE turn and their results return together.',
+            'Request `true` to block and return the result inline, or `false` for background. Defaults to background at top level and foreground inside a subagent. ' +
+            'Top-level `deep` spawns run in background; subagents unable to collect background results run children in foreground. For background work, use the returned `task_id` for reference and wait for the completion reminder; do not poll `subagent_output`. ' +
+            'Inside a subagent, parallel fan-out means several foreground spawns in one turn.',
         }),
       ),
       profile: Type.Optional(
         Type.String({
           description:
-            'Model profile to run this spawn on, overriding the subagent\'s default tier for this one task. Use "deep" for hard work that needs stronger reasoning (gnarly bugs, non-obvious refactors, failures that resisted a quick fix); omit (or "default") for routine work. Resolves against the configured model profiles; an unknown name falls back to default. Most useful on `operator` — leave it off unless the task clearly warrants a heavier model.',
+            "Override this spawn's configured model profile. Omit to keep the worker's usual profile; use `deep` only for hard work. Unknown profiles fall back to `default`.",
         }),
       ),
       review_skill: Type.Optional(
         Type.String({
           description:
-            'Explicit curated skill for reviewer: code-review, doc-review, plan-review, security-audit, writing-review, data-review, or general. ' +
-            'Valid only for reviewer. Choose only when the review domain is explicit; omit for ambiguous tasks so the reviewer selects dynamically.',
+            'For `reviewer` only: `code-review`, `doc-review`, `plan-review`, `security-audit`, `writing-review`, `data-review`, or `general`. Set only for a clear domain; otherwise let the reviewer choose.',
         }),
       ),
       review_identity: Type.Optional(
@@ -574,14 +569,9 @@ export function spawnSubagentDescription(registry: SubagentRegistry): string {
   const publicNames = publicSubagentNames(registry)
   const available = publicNames.length > 0 ? publicNames.join(', ') : '(none registered yet)'
   return (
-    `Spawn a subagent to do focused work on your behalf. Use this when a task is heavy enough to deserve a fresh context window (research fan-out) ` +
-    `or long-running enough that you want to keep the conversation moving while it runs (delegate-and-converse). ` +
+    'Delegate focused work only when it is heavy enough to deserve a fresh context window or long enough that the conversation should keep moving while it runs. ' +
     `Available subagents: ${available}. ` +
-    `The default mode depends on the caller's origin: a top-level session defaults to background (the tool returns a task_id immediately and a system-reminder arrives when the subagent completes — do NOT poll subagent_output), while a subagent session defaults to foreground so the result folds into your own output. ` +
-    `Pass run_in_foreground=true to force a blocking inline result, or run_in_foreground=false to request background. ` +
-    `The runtime may override the mode and states which it used and why in the tool result (a deep-profile subagent is forced to the background from a top-level session; a background request from a subagent that cannot drain child results degrades to foreground). ` +
-    `The delegation chain is depth-limited: a subagent you spawn may itself delegate once more, but no deeper — ` +
-    `keep your delegation tree shallow.`
+    'A subagent you spawn may delegate once more, but no deeper.'
   )
 }
 
