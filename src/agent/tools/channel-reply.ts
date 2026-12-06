@@ -59,14 +59,8 @@ export function createChannelReplyTool({
     name: 'channel_reply',
     label: 'Channel Reply',
     description:
-      'Reply in the current conversation. This is your default way to respond to a channel session — ' +
-      'addressing fields (adapter, workspace, chat, thread) are filled in from the session origin, so ' +
-      'you only supply the text. For work belonging to another conversation, use `channel_session_search` ' +
-      'then `channel_handoff` so its owning session answers with current context. ' +
-      'On success the result carries adapter-reported posted-message ids (`messageId` and `messageIds` ' +
-      'in send order) when available. For follow-ups, reuse `channel_reply` or the existing ' +
-      '`channel_send` thread/root coordinates; a returned id starts a thread only where the adapter ' +
-      'accepts a message id as `thread` (e.g. a new top-level Slack post).',
+      'Reply here by default; the session supplies the address and thread. For work elsewhere, use `channel_session_search` then `channel_handoff`. ' +
+      'Receipts include available `messageId`/`messageIds` in send order. Follow up here with `channel_reply`; do not use posted IDs as thread coordinates unless the adapter accepts them, as Slack does.',
     parameters: Type.Object({
       text: Type.Optional(
         Type.String({
@@ -92,24 +86,21 @@ export function createChannelReplyTool({
           }),
           {
             description:
-              'Optional files to attach. Slack folds `text` into the first file as a caption (single message). Discord uploads files separately and may post `text` as a follow-up message; uploaded files land in channel root even when replying inside a thread (upstream limitation).',
+              'Attach files with or without `text`. Slack bot uses `text` as the first file caption. Discord bot uploads files to the channel root even in threads and posts `text` separately.',
             minItems: 1,
           },
         ),
       ),
       continue_after_reply: Type.Boolean({
         description:
-          'REQUIRED on every channel_reply — you must explicitly choose, there is no default. Set `true` when this reply is a mid-turn status update (e.g. "working on it…") and you still have MORE WORK to do THIS turn — fetching data, running a tool, spawning a subagent, then replying again; `true` keeps the turn alive so that follow-up actually runs. ' +
-          'Set `false` when this reply is your final message for the turn (the common case). ' +
-          'This choice is mandatory precisely because a missing value used to default to ending the turn silently: a successful reply ends the turn unless `continue_after_reply` is `true`, so a `false` on an ack you meant to keep working from drops the work you promised. ' +
-          'Do not set `true` just to seem responsive; only when genuine multi-step work follows in the same turn.',
+          'Choose explicitly: `true` for an update with real work still to do this turn; `false` for the final reply. A successful reply with `false` ends the turn, even if it was only an acknowledgment.',
       }),
       resolve_review_thread: Type.Optional(
         Type.Boolean({
           description:
-            'GitHub PR review threads ONLY. On a TERMINAL (`continue_after_reply:false`) github PR review-thread reply that carries `text`, this is REQUIRED: you must set it to `true` or `false` and omitting it is rejected — you will be told to re-call with an explicit choice. (It stays a normal optional field everywhere else: ignored on Slack/Discord/Telegram/KakaoTalk and any non-github session, on github replies outside a review thread, on attachments-only replies, and on mid-turn `continue_after_reply:true` status updates — leave it unset there.) ' +
-            'Set `true` when your `text` acknowledges the concern is fixed/verified/addressed (e.g. "verified at <sha>", "thanks, that resolves it"): the runtime resolves the thread BEFORE posting, so the close-out actually happens in this same turn — a successful reply ends the turn, so a resolve deferred to "later" never runs. ' +
-            "Set `false` when the thread should stay open (partial fix, disagreement, mid-discussion). It is safe to set `true` by default: the runtime resolves ONLY if the thread's root comment is yours — it refuses (and blocks the reply) on a human reviewer's thread, so you never close someone else's open question. You need not pre-check authorship; let the runtime enforce ownership.",
+            'On terminal GitHub PR review-thread replies with `text`, choose `true` or `false`. Omit on mid-turn replies (`continue_after_reply: true`) and on other replies. ' +
+            "Set `true` only after verifying your own thread's concern is addressed; it resolves before posting. Set `false` to leave it open. " +
+            'Clear your own standing `CHANGES_REQUESTED` on this PR by formal approval (if enabled) or dismissal before resolving, unless the matching re-review round is already complete. A comment does not clear it.',
         }),
       ),
     }),
