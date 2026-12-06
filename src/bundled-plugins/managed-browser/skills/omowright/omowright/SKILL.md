@@ -7,7 +7,7 @@ description: Playwright-shaped browser automation library (OmOWright) for the sh
 
 OmOWright is a JavaScript library with the Playwright API shape (`page.goto`, `page.locator(ref).click()`, `page.mouse.wheel`, `page.keyboard.type`, `page.screenshot`). Write a short Bun script and run it with `bun`. Each script connects to the shared browser, so tabs, logins, and cookies survive between scripts. Snapshot refs do not.
 
-`$OMOWRIGHT_CDP_URL` holds the connection URL. If the variable is unset, this session's role cannot use the shared browser (it needs the `browser.shared` permission) or the browser failed to start; the operator log (`typeclaw logs`) names which. Do not try to start Chrome yourself.
+`$OMOWRIGHT_CDP_URL` holds the connection URL. The shared browser starts on the first connection. If the variable is unset, check the role's `browser.shared` permission. If the first connection fails with a WebSocket or handshake error, the shared browser is still starting: run the command again. If it keeps failing, check the operator log (`typeclaw logs`). Do not try to start Chrome yourself.
 
 ```js
 // save as /tmp/browse.mjs, run: bun /tmp/browse.mjs

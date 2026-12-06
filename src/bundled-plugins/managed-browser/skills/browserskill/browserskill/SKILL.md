@@ -5,7 +5,7 @@ description: BrowserSkill (bsk) CLI driving the shared TypeClaw browser through 
 
 # browserskill
 
-The `bsk` CLI talks to a daemon TypeClaw runs next to the shared browser; the BrowserSkill extension is preloaded and connected. `bsk` reaches that daemon through `$TYPECLAW_BSK_RELAY`; do not set `BSK_HOME` yourself. If the variable is unset, this session's role cannot use the shared browser (it needs the `browser.shared` permission) or the browser failed to start; the operator log (`typeclaw logs`) names which. Do not try to start Chrome yourself.
+The `bsk` CLI talks to a daemon TypeClaw runs next to the shared browser. Its first connection starts Chrome if needed and waits for the daemon, not the extension, so `bsk status --json` can diagnose a disconnected extension. `bsk` reaches that daemon through `$TYPECLAW_BSK_RELAY`; do not set `BSK_HOME` yourself. If the variable is unset, check the role's `browser.shared` permission. If the first connection fails with a WebSocket or handshake error, the shared browser is still starting: run the command again. If it keeps failing, check the operator log (`typeclaw logs`). Do not try to start Chrome yourself.
 
 ```bash
 bsk status --json                       # a connected browser must be listed
