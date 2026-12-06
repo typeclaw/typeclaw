@@ -19,6 +19,14 @@ const dispatch = async () => {
   throw new Error('no tool dispatch in raw boundary test')
 }
 
+// CI's dedicated sandbox job sets this so a missing prerequisite fails instead of skipping.
+test.skipIf(bwrapAvailable || process.env.TYPECLAW_REQUIRE_REAL_BWRAP !== '1')(
+  'real bwrap prerequisites are present when required',
+  () => {
+    throw new Error('TYPECLAW_REQUIRE_REAL_BWRAP=1 but Linux or bwrap is missing')
+  },
+)
+
 describe.skipIf(!bwrapAvailable)('codemode real bwrap boundary', () => {
   let dir: string
   let sessionId: string
@@ -142,6 +150,45 @@ describe.skipIf(!bwrapAvailable)('codemode real bwrap boundary', () => {
     })
     expect(result.isError).toBe(false)
     expect(result.text.trim()).toBe('MASKED_CANARY')
+  }, 60_000)
+
+  test('only a role no security guard can block gets a writable agent root', async () => {
+    const writeEach =
+      'for (const path of ["notes.txt", "typeclaw.json", "workspace/notes.txt"]) { try { require("node:fs").writeFileSync(path, "RAW"); print(path + " written") } catch (error) { print(path + " " + error.code) } }'
+
+    // given a trusted session, whose bash may write the agent root
+    origin = { kind: 'subagent', subagent: 'operator', parentSessionId: 'test', spawnedByRole: 'trusted' }
+    const trusted = await kernel.run(writeEach, { dispatch })
+
+    // then its raw cells keep the confined root
+    expect(trusted.isError).toBe(false)
+    expect(trusted.text.trim()).toBe('notes.txt EROFS\ntypeclaw.json EROFS\nworkspace/notes.txt written')
+
+    // given an owner session
+    origin = { kind: 'tui', sessionId }
+    const owner = await kernel.run(writeEach, { dispatch })
+
+    // then its raw cells still write the agent root
+    expect(owner.isError).toBe(false)
+    expect(owner.text.trim()).toEndWith('notes.txt written\ntypeclaw.json written\nworkspace/notes.txt written')
+  }, 60_000)
+
+  test('a confined trusted kernel keeps Git-control protection in a relocated layout', async () => {
+    // given a .gitstore layout whose config includes a file under the workspace
+    await mkdir(join(dir, '.gitstore'), { recursive: true })
+    await writeFile(join(dir, '.gitstore', 'config'), '[include]\n\tpath = ../workspace/git.inc\n')
+    await writeFile(join(dir, 'workspace', 'git.inc'), '[user]\n\tname = Alice\n')
+    origin = { kind: 'subagent', subagent: 'operator', parentSessionId: 'test', spawnedByRole: 'trusted' }
+
+    // when a trusted raw cell writes the include and an ordinary workspace file
+    const result = await kernel.run(
+      'for (const path of ["workspace/git.inc", "workspace/notes.txt"]) { try { require("node:fs").writeFileSync(path, "RAW"); print(path + " written") } catch (error) { print(path + " " + error.code) } }',
+      { dispatch },
+    )
+
+    // then the include stays read-only and the workspace stays writable
+    expect(result.isError).toBe(false)
+    expect(result.text.trim()).toBe('workspace/git.inc EROFS\nworkspace/notes.txt written')
   }, 60_000)
 
   test('a sandboxed cell batches wrapped reads without exposing intermediate content', async () => {
