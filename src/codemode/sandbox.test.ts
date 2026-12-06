@@ -4,6 +4,8 @@ import { join } from 'node:path'
 
 import { buildBuiltinPiToolOverrides } from '@/agent/plugin-tools'
 import type { SessionOrigin } from '@/agent/session-origin'
+import { createBudgetState } from '@/agent/tool-result-budget'
+import { createReviewerSubagent } from '@/bundled-plugins/reviewer/reviewer'
 import { createPermissionService } from '@/permissions/permissions'
 import { createHookBus } from '@/plugin'
 import { sessionTmpDir } from '@/sandbox/session-tmp'
@@ -197,6 +199,100 @@ describe.skipIf(!bwrapAvailable)('codemode real bwrap boundary', () => {
       )
     } finally {
       await readOnly.dispose()
+    }
+  }, 60_000)
+
+  test('a fenced session gets codemode with a read-only kernel and a still-fenced tool.bash', async () => {
+    // given an owner-spawned session whose bash carries the reviewer fence
+    origin = { kind: 'tui', sessionId }
+    const wrappers = {
+      agentDir: dir,
+      sessionId,
+      hooks: createHookBus(),
+      permissions,
+      getOrigin: () => origin,
+      bashPolicy: { kind: 'readonly-reviewer' } as const,
+    }
+    const tools = buildBuiltinPiToolOverrides(wrappers)
+    const activeNames = ['bash', 'read']
+    const runtime = registerCodemodeTool({
+      settings: { enabled: true, origins: ['tui'] },
+      tools,
+      activeNames,
+      getActiveNames: () => activeNames,
+      wrappers,
+    })
+    if (runtime === undefined) throw new Error('codemode did not register')
+    try {
+      const tool = tools.find((definition) => definition.name === 'codemode')
+      if (tool === undefined) throw new Error('missing codemode definition')
+
+      // when a cell writes raw and through bash, then reads through both tools
+      const result = await tool.execute(
+        'codemode-readonly',
+        {
+          code:
+            'try { require("node:fs").writeFileSync("notes.txt", "RAW"); print("written") } catch (error) { print(error.code) }' +
+            '; print((await tool.bash({command:"touch notes.txt"})).isError === true)' +
+            '; print((await tool.read({path:"public/input.txt"})).content[0].text)' +
+            '; print((await tool.bash({command:"cat public/input.txt"})).content[0].text)',
+        },
+        undefined,
+        undefined,
+        testContext(dir),
+      )
+
+      // then the kernel is read-only, the fence still refuses mutation, and reads work
+      const [output] = result.content
+      expect((output?.type === 'text' ? output.text : '').replace(/^\[codemode:[^\n]*\]\n/, '')).toBe(
+        'EROFS\ntrue\nordinary content\nordinary content\n',
+      )
+    } finally {
+      await runtime.dispose()
+    }
+  }, 60_000)
+
+  test("repeated print-only cells exhaust the reviewer's tool-result budget", async () => {
+    // given the reviewer's budgeted tool names with a small cap
+    const reviewerBudget = createReviewerSubagent().toolResultBudget
+    if (reviewerBudget === undefined) throw new Error('reviewer has no budget')
+    const wrappers = {
+      agentDir: dir,
+      sessionId,
+      hooks: createHookBus(),
+      permissions,
+      getOrigin: () => origin,
+      bashPolicy: { kind: 'readonly-reviewer' } as const,
+    }
+    const tools = buildBuiltinPiToolOverrides(wrappers)
+    const activeNames = ['bash', 'read']
+    const runtime = registerCodemodeTool({
+      settings: { enabled: true, origins: ['subagent'] },
+      tools,
+      activeNames,
+      getActiveNames: () => activeNames,
+      wrappers,
+      budget: { ...reviewerBudget, maxTotalBytes: 1500 },
+      budgetState: createBudgetState(),
+    })
+    if (runtime === undefined) throw new Error('codemode did not register')
+    try {
+      const tool = tools.find((definition) => definition.name === 'codemode')
+      if (tool === undefined) throw new Error('missing codemode definition')
+      const cell = () =>
+        tool.execute('codemode-budget', { code: 'print("x".repeat(1000))' }, undefined, undefined, testContext(dir))
+
+      // when cells with no nested tool calls print past the cap
+      const first = await cell()
+      const second = await cell()
+      const third = await cell()
+
+      // then the cell that crosses the cap still returns, and the next one is refused
+      expect(first.details).not.toMatchObject({ budgetExhausted: true })
+      expect(second.details).not.toMatchObject({ budgetExhausted: true })
+      expect(third.details).toMatchObject({ budgetExhausted: true })
+    } finally {
+      await runtime.dispose()
     }
   }, 60_000)
 

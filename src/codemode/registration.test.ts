@@ -55,7 +55,7 @@ describe('codemode session registration', () => {
     await rm(dir, { recursive: true, force: true })
   })
 
-  test('the real reviewer policy prevents codemode registration despite enabled subagent origin', async () => {
+  test('the fenced reviewer registers codemode when its origin is enabled', async () => {
     const reviewer = createReviewerSubagent()
     const result = await createSessionWithDispose({
       origin: { kind: 'subagent', subagent: 'renamed', parentSessionId: 'test' },
@@ -65,8 +65,7 @@ describe('codemode session registration', () => {
     })
     try {
       expect(result.session.getActiveToolNames()).toContain('bash')
-      expect(result.session.getActiveToolNames()).not.toContain('codemode')
-      expect(result.session.getToolDefinition('codemode')).toBeUndefined()
+      expect(result.session.getActiveToolNames()).toContain('codemode')
     } finally {
       await result.dispose()
       result.session.dispose()

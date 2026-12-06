@@ -3,7 +3,6 @@ import { join } from 'node:path'
 
 import { z } from 'zod'
 
-import type { WrapSystemToolOptions } from '@/agent/plugin-tools'
 import type { SessionOrigin } from '@/agent/session-origin'
 import { MANAGED_CONFIG_FILES } from '@/config/config-commits'
 
@@ -32,17 +31,15 @@ export function codemodeEnabledForSession(options: {
   readonly settings: z.infer<typeof codemodeConfigSchema>
   readonly origin: SessionOrigin | undefined
   readonly tools: readonly string[]
-  readonly bashPolicy?: WrapSystemToolOptions['bashPolicy']
   readonly linkedConfig?: boolean
 }): boolean {
-  // Raw JavaScript is arbitrary code, just like unrestricted bash. The command
-  // fence is NOT a filesystem policy and cannot be enforced on JavaScript.
-  // Use the wrapper's actual policy source, never a list of subagent names.
+  // Raw JavaScript is arbitrary code, just like bash, so it needs active bash.
+  // A bash command fence cannot be enforced on JavaScript; such a session gets
+  // a read-only kernel instead (see registerCodemodeTool).
   return (
     (options.settings.enabled ?? options.linkedConfig !== true) &&
     options.origin !== undefined &&
     options.settings.origins.includes(options.origin.kind) &&
-    options.tools.includes('bash') &&
-    options.bashPolicy === undefined
+    options.tools.includes('bash')
   )
 }

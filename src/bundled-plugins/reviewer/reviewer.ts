@@ -276,7 +276,7 @@ If none of the listed skills fit the target, load \`general\`. Keep the skill-se
       // diffs and multiple files plus web sources; lower than operator (1MB)
       // because we are read-only and producing analysis, not building.
       maxTotalBytes: 512_000,
-      toolNames: ['read', 'grep', 'find', 'ls', 'bash', 'web_search', 'web_fetch', 'load_skill'],
+      toolNames: ['read', 'grep', 'find', 'ls', 'bash', 'web_search', 'web_fetch', 'load_skill', 'codemode'],
     },
   }
 }
