@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
+import { accessSync, constants, existsSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
 import lockfile from 'proper-lockfile'
@@ -55,6 +55,13 @@ export async function reconcileTypevault(
     }
     return skipped(
       "This agent's installed TypeClaw cannot read the TypeVault layout this version writes, so secrets.json and .typevault/ were left as they are. They are reconciled on the first start after the agent runs a TypeClaw that depends on typevault 1.x.",
+    )
+  }
+  // The lock and every vault change write into the agent folder; a folder this
+  // user cannot write would only exhaust the lock's retries before failing.
+  if (!isWritable(agentDir)) {
+    return skipped(
+      'The agent folder is not writable by the current user, so secrets.json and the TypeVault vault were left as they are.',
     )
   }
   const release = await lockfile.lock(secretsPath, ASYNC_LOCK_OPTIONS)
@@ -153,6 +160,15 @@ function installedPackageVersion(entry: string, name: string): string | undefine
     if (parsed.name === name) return typeof parsed.version === 'string' ? parsed.version : undefined
   }
   return undefined
+}
+
+function isWritable(dir: string): boolean {
+  try {
+    accessSync(dir, constants.W_OK)
+    return true
+  } catch {
+    return false
+  }
 }
 
 function isMarkerFile(secretsPath: string): boolean {

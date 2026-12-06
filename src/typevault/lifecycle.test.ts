@@ -1,6 +1,16 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -301,6 +311,25 @@ describe('reconcileTypevault', () => {
       )
       expect((await reconcileTypevault(dir, false)).action).toBe('skipped')
       expect(isTypevaultMarker(secretsText(dir))).toBe(true)
+    },
+  )
+
+  // Directory permissions are how this makes the folder read-only; Windows and root ignore them.
+  test.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'an agent folder this user cannot write is left as is, without waiting on the lock',
+    async () => {
+      const dir = await agentWith(ORIGINAL)
+      chmodSync(dir, 0o555)
+      let result: Awaited<ReturnType<typeof reconcileTypevault>>
+      try {
+        result = await reconcileTypevault(dir, true)
+      } finally {
+        chmodSync(dir, 0o755)
+      }
+
+      expect(result).toMatchObject({ action: 'skipped', warning: expect.stringContaining('not writable') })
+      expect(secretsText(dir)).toBe(ORIGINAL)
+      expect(existsSync(typevaultDir(dir))).toBe(false)
     },
   )
 
