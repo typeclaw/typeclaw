@@ -69,6 +69,8 @@ For a passkey, focus the site's passkey button with your browser driver without 
 
 When a secret is missing from this agent's vault, call `vault_request` with the entry name, a preset (`api_key`, `password`, ...) and a reason. Send the user the returned link **and** match code, and tell them to check the code on the page before submitting. Never ask them to paste a secret into chat. The value is stored in your role's tier when they submit; check with `typevault ls`. For a secret missing from a project's vault, ask that vault's owner to store it there instead: `vault_request` always stores in this agent's vault.
 
+Only a migrated, enabled vault gets an automatic secret-page tunnel. If its link returns 502, ask the operator to check `typeclaw logs`: the runtime refuses to send the request to a listener it cannot verify as TypeVault. Operator-configured tunnels use their own upstream.
+
 If `vault_request` says the page has no public URL yet, its tunnel is still starting; try again in a moment. If it says the tunnel is down, do not wait for it: tell the user you cannot open a secret link right now and why.
 
 For a secret you need only once (a one-time code, a short-lived token), don't store it: call `vault_request` with `ephemeral: true`, send the link and match code, then run the command it returns in bash, e.g. `typevault request typevault://deploy-otp --id <id> --ephemeral -- ./confirm.sh`. It waits for the user to submit, then puts the value once into that command's env, named like `run` would name it (`--env NAME` picks the default field's variable). Nothing is written to the vault, so keep the value inside that command.

@@ -5,7 +5,7 @@ import { CORE_PERMISSIONS } from '@/permissions/builtins'
 import { defineTool } from '@/plugin'
 import { formatCommand } from '@/sandbox/quote'
 import { activeTunnelState, useActiveTunnel } from '@/tunnels/active'
-import { promptTunnelStatus, typevaultPromptTunnel, type PromptTunnelStatus } from '@/typevault/prompt-tunnel'
+import { promptTunnelName, promptTunnelStatus, type PromptTunnelStatus } from '@/typevault/prompt-tunnel'
 import { agentSocketPath, isRoleTier, runtimeConfigRoot } from '@/typevault/vault'
 
 import { vaultRuntime } from './runtime'
@@ -24,10 +24,10 @@ export type RequestStatus = 'opened' | 'tunnel-missing' | 'tunnel-starting' | 't
 // The secret-page tunnel starts on its first request, so start it and wait
 // for its URL before reading its status. Aborting ends the wait, not the tunnel.
 export async function promptTunnelUrl(signal?: AbortSignal): Promise<PromptTunnelStatus> {
-  const config = getConfig()
-  const tunnel = typevaultPromptTunnel(config)
-  if (tunnel !== undefined) await useActiveTunnel(tunnel.name, signal)
-  return promptTunnelStatus(config, activeTunnelState)
+  const runtime = vaultRuntime()
+  const name = runtime && promptTunnelName(getConfig(), runtime.agentDir)
+  if (name !== undefined) await useActiveTunnel(name, signal)
+  return promptTunnelStatus(name, activeTunnelState)
 }
 
 export function createVaultRequestTool(tunnelUrl: typeof promptTunnelUrl = promptTunnelUrl) {
