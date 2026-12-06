@@ -19,19 +19,11 @@ export function createChannelHandoffTool({ router, sessionId }: CreateChannelHan
     name: 'channel_handoff',
     label: 'Channel Handoff',
     description:
-      'Hand a result or request to the session that owns ANOTHER conversation, on any adapter. First use ' +
-      '`channel_session_search` to find its target by conversation name, topic, or participant. When the work ' +
-      'belongs there, hand it off instead of posting there from this session (reading it with `channel_read` is fine ' +
-      'when that read is allowed; a speaker denied the read stays on this handoff path even when the search finds nothing). ' +
-      'The session that owns that conversation receives your `text` as a private note from ' +
-      'the user, reads its own latest messages, and then decides what to post, so newer requests there are not ' +
-      'answered with a stale result. Your `text` is not posted verbatim: write what was done and what is left, ' +
-      'not a finished channel message. It acts on behalf of the user who asked you this turn, with their permissions ' +
-      'in the target conversation, without gaining authority over their source role. No recent participation is required. ' +
-      'A pull request in a watched GitHub repo is a target even with no live session (adapter `github`, ' +
-      'workspace `owner/repo`, chat `pr:<N>`); hand PR review requests there, because only the PR session can post a formal review. ' +
-      'After a successful handoff, briefly tell the user here that it was passed on. ' +
-      'Not available in a turn that was itself started by a handoff (reply with `channel_reply` there).',
+      'Hand a result or request to the session that owns ANOTHER conversation, on any adapter. Not available in a turn that was itself started by a handoff (reply with `channel_reply` there). ' +
+      'Find the target first with `channel_session_search` by conversation name, topic, or participant. When the work belongs there, hand it off instead of posting there yourself (`channel_read` is fine when allowed; a speaker denied the read stays on this path even when search finds nothing). ' +
+      "Your `text` is a private brief of what was done and what is left, not a message to post verbatim; the target reads its latest messages before deciding what to post, and acts with the requester's permissions there without gaining authority over their source role. No recent participation is required. " +
+      'A PR in a watched GitHub repo is a target even with no live session (adapter `github`, workspace `owner/repo`, chat `pr:<N>`); hand PR review requests there, because only the PR session can post a formal review. ' +
+      'After a successful handoff, briefly tell the user here.',
     parameters: Type.Object({
       adapter: Type.Union(
         ADAPTER_IDS.map((a) => Type.Literal(a)),
