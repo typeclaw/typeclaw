@@ -7,7 +7,7 @@ import { wrapSystemTool } from '@/agent/plugin-tools'
 import { wrapToolDefinitionWithBudget, type BudgetState, type ToolResultBudget } from '@/agent/tool-result-budget'
 import { noopPermissionService } from '@/permissions/permissions'
 
-import { codemodeEnabledForSession, linkedManagedConfig, type codemodeConfigSchema } from './config'
+import { codemodeEnabledForSession, type codemodeConfigSchema } from './config'
 import { createCodemodeDispatch } from './dispatch'
 import { CODEMODE_LIMITS, CodemodeError } from './protocol'
 import { createSandboxedCodemodeKernel } from './sandbox'
@@ -24,16 +24,6 @@ export const CODEMODE_PROMPT_HINT =
   'JavaScript bindings persist in this session until idle expiry, authority changes, or kernel failure. ' +
   'Only printed/displayed output is returned. Await all work; no background cells, install helpers, or Python cells.'
 
-let warnedLinkedConfig = false
-
-function warnLinkedConfigOnce(): void {
-  if (warnedLinkedConfig) return
-  warnedLinkedConfig = true
-  console.warn(
-    '[codemode] off by default here: typeclaw.json or cron.json is a symlink, and raw cells could edit its target past the config guards. Replace it with a regular file, or set codemode.enabled to true to opt in.',
-  )
-}
-
 export function registerCodemodeTool(options: {
   readonly settings: z.infer<typeof codemodeConfigSchema>
   readonly tools: ToolDefinition[]
@@ -49,14 +39,8 @@ export function registerCodemodeTool(options: {
       origin: options.wrappers.getOrigin?.(),
       tools: options.getActiveNames(),
       bashPolicy: options.wrappers.bashPolicy,
-      linkedConfig: linkedManagedConfig(options.wrappers.agentDir),
     })
-  if (!eligible()) {
-    if (options.settings.enabled === undefined && linkedManagedConfig(options.wrappers.agentDir)) {
-      warnLinkedConfigOnce()
-    }
-    return undefined
-  }
+  if (!eligible()) return undefined
   const kernel = createSandboxedCodemodeKernel({
     getGithubSelf: options.wrappers.getGithubSelf,
     agentDir: options.wrappers.agentDir,
