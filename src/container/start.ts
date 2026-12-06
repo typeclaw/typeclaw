@@ -48,6 +48,7 @@ import { refreshPackageJson } from '@/init/packagejson'
 import { reconcilePluginDeps } from '@/init/reconcile-plugin-deps'
 import { linkedAgentPackageRefusal, runBunUpdate, type UpdateRunner } from '@/init/run-bun-install'
 import { linkWindowsDevTypeclaw, resolveBunLinkedPackage, type RunBunLink } from '@/init/windows-dev-link'
+import { runStartupMigrations } from '@/migrations'
 import { SESSION_TMP_ROOT } from '@/sandbox/session-tmp'
 import {
   provisionGithubCliStore,
@@ -652,9 +653,30 @@ async function runStart({
     // The config is read again: the install can take long enough for an operator
     // to change typevault or githubCli, and the housekeeping must follow that.
     const credentialConfig = await loadTypeclawConfig(cwd)
-    const typevaultReconcile = await reconcileTypevault(cwd, credentialConfig.typevault.enabled, {
-      runtimeReadsVault: agentRuntimeReadsVault(cwd),
+    // A legacy auth.json becomes secrets.json first, so the vault takes the
+    // agent's real credentials instead of an empty store. compose start reaches
+    // each agent only through here, never through the CLI entry's own pass.
+    runStartupMigrations(cwd, (message) => {
+      const warning = `typeclaw: ${message}`
+      if (streamOutput) process.stderr.write(`${warning}\n`)
+      else onWarning?.(warning)
     })
+    // An auth.json still here means the import above failed. Until it succeeds,
+    // nothing may write credentials into secrets.json: sealing it into the vault
+    // would hide auth.json from the next import, and a refreshed GitHub CLI store
+    // would turn a transient failure into a lasting conflict. Disabling the vault
+    // only restores secrets.json, so it still runs.
+    const legacyImportPending = existsSync(join(cwd, 'auth.json'))
+    const typevaultReconcile =
+      legacyImportPending && credentialConfig.typevault.enabled
+        ? ({
+            action: 'skipped',
+            warning:
+              'auth.json could not be imported into secrets.json (see the migration warning above), so the vault was left as it is. Resolve it and run typeclaw start again.',
+          } as const)
+        : await reconcileTypevault(cwd, credentialConfig.typevault.enabled, {
+            runtimeReadsVault: agentRuntimeReadsVault(cwd),
+          })
     if (typevaultReconcile.action === 'refused') return { ok: false, reason: `TypeVault: ${typevaultReconcile.reason}` }
     if (typevaultReconcile.action === 'skipped') {
       const warning = `TypeVault: ${typevaultReconcile.warning}`
@@ -665,13 +687,20 @@ async function runStart({
       const removalFailure = removeGithubCliStore(cwd)
       if (removalFailure !== null) return { ok: false, reason: removalFailure }
     }
-    const githubCliWarning = credentialConfig.githubCli.importHostAuth
-      ? await refreshGithubCliStore(
-          cwd,
-          resolveGithubCliDeniedRoots(cwd, credentialConfig),
-          provisionGithubCliStoreForAgent,
-        )
-      : null
+    if (legacyImportPending && credentialConfig.githubCli.importHostAuth) {
+      const warning =
+        'typeclaw: the host GitHub CLI login was not copied into secrets.json while auth.json is still unimported; it is copied on the first start after the import succeeds.'
+      if (streamOutput) process.stderr.write(`${warning}\n`)
+      else onWarning?.(warning)
+    }
+    const githubCliWarning =
+      credentialConfig.githubCli.importHostAuth && !legacyImportPending
+        ? await refreshGithubCliStore(
+            cwd,
+            resolveGithubCliDeniedRoots(cwd, credentialConfig),
+            provisionGithubCliStoreForAgent,
+          )
+        : null
     if (githubCliWarning !== null) {
       if (streamOutput) process.stderr.write(githubCliWarning)
       else onWarning?.(githubCliWarning.trim())
