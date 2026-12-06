@@ -173,6 +173,33 @@ describe.skipIf(!bwrapAvailable)('codemode real bwrap boundary', () => {
     expect(owner.text.trim()).toEndWith('notes.txt written\ntypeclaw.json written\nworkspace/notes.txt written')
   }, 60_000)
 
+  test('a read-only kernel writes only /tmp, even for an owner', async () => {
+    // given an owner, whose ordinary kernel writes the agent root
+    origin = { kind: 'tui', sessionId }
+    const readOnly = createSandboxedCodemodeKernel({
+      agentDir: dir,
+      sessionId,
+      permissions,
+      getOrigin: () => origin,
+      readOnly: true,
+    })
+    try {
+      // when raw code writes the agent root, the workspace and /tmp
+      const result = await readOnly.run(
+        'for (const path of ["notes.txt", "typeclaw.json", "workspace/notes.txt", "/tmp/scratch.txt"]) { try { require("node:fs").writeFileSync(path, "RAW"); print(path + " written") } catch (error) { print(path + " " + error.code) } }',
+        { dispatch },
+      )
+
+      // then only /tmp is writable
+      expect(result.isError).toBe(false)
+      expect(result.text.trim()).toBe(
+        'notes.txt EROFS\ntypeclaw.json EROFS\nworkspace/notes.txt EROFS\n/tmp/scratch.txt written',
+      )
+    } finally {
+      await readOnly.dispose()
+    }
+  }, 60_000)
+
   test('a confined trusted kernel keeps Git-control protection in a relocated layout', async () => {
     // given a .gitstore layout whose config includes a file under the workspace
     await mkdir(join(dir, '.gitstore'), { recursive: true })

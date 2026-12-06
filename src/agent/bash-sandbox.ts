@@ -118,6 +118,10 @@ export type BashSandboxRequest = {
   // Gives a root-writable role the confined agent root instead. Git-control
   // protection and the linked-package check still follow the role.
   readonly confineAgentRoot?: boolean
+  // Binds the whole agent root read-only, writable zones included; only the
+  // session /tmp stays writable. For a session whose bash has a command fence,
+  // where raw code must not write past what the fenced commands may write.
+  readonly readOnly?: boolean
   readonly boundary?: BashSandboxBoundary
   readonly network?: SandboxNetwork
 }
@@ -180,7 +184,7 @@ export async function prepareBashSandbox(options: BashSandboxRequest): Promise<P
       files,
     })
     const rootWriteRole = canWriteAgentRootInSandbox(permissions, origin)
-    const writableRoot = options.confineAgentRoot !== true && rootWriteRole
+    const writableRoot = options.readOnly !== true && options.confineAgentRoot !== true && rootWriteRole
     const linkedPackage = rootWriteRole ? [] : symlinkedAgentPackageEntries(agentDir)
     if (linkedPackage.length > 0) {
       throw new SandboxPolicyError(
@@ -242,7 +246,7 @@ export async function prepareBashSandbox(options: BashSandboxRequest): Promise<P
         agentDir,
         canWriteAgentRoot: writableRoot,
         masks: maskTargets,
-        writable,
+        writable: options.readOnly === true ? { dirs: [], files: [] } : writable,
         protected: protectedZones,
       }),
       ...(options.reveal === undefined ? {} : { reveal: options.reveal }),
