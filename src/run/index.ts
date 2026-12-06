@@ -97,7 +97,7 @@ import { createStream, type Stream } from '@/stream'
 import { createTui as createTuiDefault, type TuiOptions } from '@/tui'
 import { createTunnelManager, type TunnelManager, type TunnelManagerOptions } from '@/tunnels'
 import { setActiveTunnelManager } from '@/tunnels/active'
-import { promptTunnelRoutePath, runtimeTunnels } from '@/typevault/prompt-tunnel'
+import { runtimeTunnels } from '@/typevault/prompt-tunnel'
 import { deliverChannelWakes } from '@/watches/channel'
 import { WakeDispatcher, renderWatchReminder } from '@/watches/delivery'
 import { createBundledProbeRegistry, createProbeRunner } from '@/watches/runner'
@@ -149,6 +149,7 @@ export type StartAgentOptions = {
   stream?: Stream
   createChannelManager?: ChannelManagerFactory
   createTunnelManager?: TunnelManagerFactory
+  runtimeTunnels?: typeof runtimeTunnels
   // The container-stage capability bag. Defaults to createRuntimeCapabilities()
   // over the real env + <cwd>/secrets.json. Injectable so tests can supply a
   // fake secrets provider without touching process.env.
@@ -223,6 +224,7 @@ async function startAgentRuntime(
     stream = createStream(),
     createChannelManager: createChannelManagerFor = createChannelManager,
     createTunnelManager: createTunnelManagerFor = createTunnelManager,
+    runtimeTunnels: runtimeTunnelsFor = runtimeTunnels,
     caps = createRuntimeCapabilities(process.env, join(cwd, 'secrets.json')),
     exportGithubCliStore = exportGithubCliStoreForAgent,
     refreshProviderOAuth = refreshProviderOAuthForAgent,
@@ -491,8 +493,10 @@ async function startAgentRuntime(
     rolesProvider: () => getConfig().roles,
   })
 
+  const routes = await runtimeTunnelsFor(getConfig(), cwd, port)
+  registerBootCleanup(routes.stop)
   const tunnelManager: TunnelManager = createTunnelManagerFor({
-    tunnels: runtimeTunnels(getConfig()),
+    tunnels: routes.tunnels,
     stream,
     resolveChannelUpstreamPort: (name) => {
       if (name === 'github') return getConfig().channels.github?.webhookPort ?? null
@@ -500,12 +504,12 @@ async function startAgentRuntime(
     },
     resolveRoutePath: (tunnel) => {
       if (tunnel.for.kind === 'channel' && tunnel.for.name === 'github') return MANAGED_WEBHOOK_ROUTE
-      return promptTunnelRoutePath(getConfig(), tunnel)
+      return routes.routePath(tunnel)
     },
     // Tunnels the runtime adds for its own in-process consumers (the TypeVault
     // secret page) start when that consumer first needs them. Operator-configured
     // tunnels serve outside traffic, so they start at boot.
-    resolveStartOnDemand: (tunnel) => !getConfig().tunnels.some((entry) => entry.name === tunnel.name),
+    resolveStartOnDemand: (tunnel) => routes.routePath(tunnel) !== undefined,
   })
   // Registered before publishing: once published, a turn can start an
   // on-demand tunnel, and a later boot failure must still stop it.
@@ -1253,24 +1257,31 @@ async function startAgentRuntime(
     // rejection cannot strand process-global listeners or plugin-owned handles
     // into the next `startAgent`.
     try {
-      stopResourceSampler()
-      stopSessionTmpSweeper?.()
-      scheduler?.stop()
-      cronConsumer.stop()
-      subagentConsumer.stop()
-      server.stop(true)
-      await stopWatches()
-      void disposeMaterializedSkills(pluginRuntime)
-      tunnelBridge.stop()
-      subagentCompletionBridge.stop()
-      prVerdictActivityBridge.stop()
-      setReviewObserver(null)
-      setReviewCoverageCapture(null)
-      setReviewOutputObserver(null)
-      await lastWords?.close()
-      await stopCodingAgents()
-      setActiveTunnelManager(undefined)
-      await tunnelManager.stop()
+      try {
+        stopResourceSampler()
+        stopSessionTmpSweeper?.()
+        scheduler?.stop()
+        cronConsumer.stop()
+        subagentConsumer.stop()
+        server.stop(true)
+        await stopWatches()
+        void disposeMaterializedSkills(pluginRuntime)
+        tunnelBridge.stop()
+        subagentCompletionBridge.stop()
+        prVerdictActivityBridge.stop()
+        setReviewObserver(null)
+        setReviewCoverageCapture(null)
+        setReviewOutputObserver(null)
+        await lastWords?.close()
+        await stopCodingAgents()
+      } finally {
+        setActiveTunnelManager(undefined)
+        try {
+          await tunnelManager.stop()
+        } finally {
+          routes.stop()
+        }
+      }
       await recoveryDispatcher?.stop()
       await channelManager.stop()
       await mcpManager?.closeAll()

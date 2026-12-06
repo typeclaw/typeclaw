@@ -39,7 +39,7 @@ A crashed `cloudflared` restarts with short backoff and turns `permanently-faile
 Cloudflare rate-limits Quick Tunnel creation per public IP (HTTP 429, error 1015), so `cloudflare-quick` tunnels in one agent share a single `cloudflared` process and URL where they can:
 
 - The GitHub channel tunnel takes paths under `/typeclaw/v1/github/`.
-- When `typevault.enabled` is on and you have not configured your own tunnel to `typevault.promptPort`, the secret-page tunnel TypeVault adds for itself takes paths under `/r/`. A tunnel you configured to that port keeps its own host.
+- When TypeVault is enabled, `secrets.json` has been migrated, and you have not configured your own prompt tunnel, the secret-page tunnel TypeVault adds for itself takes paths under `/r/`. A tunnel you configured to that port keeps its own host. Only the implicit route uses a relay: it returns 502 rather than forwarding to a non-vault listener. A healthy tunnel means the relay is reachable, not that a secret page has been opened.
 
 When both share a process, every other path gets 404. A tunnel alone in its process keeps plain whole-host forwarding: a GitHub-only or TypeVault-only quick tunnel sends every path to its upstream, as before. Every tunnel in the shared process reports the same URL, and its health reflects only its own upstream. Restarts and the rate-limit backoff above apply to the shared process, so all of its tunnels wait and come back together, and each gets the new URL.
 

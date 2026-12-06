@@ -14,9 +14,13 @@ import {
   BROWSERSKILL_PASSKEY_CONFLICT,
   createPasskeyTool,
 } from '@/bundled-plugins/managed-browser'
+import { __resetConfigForTesting, getConfig, reloadConfig } from '@/config/config'
 import { createPermissionService } from '@/permissions'
+import { setActiveTunnelManager } from '@/tunnels/active'
+import type { TunnelState } from '@/tunnels/types'
 import { typevaultBashCliPath, typevaultCliPath } from '@/typevault/cli-path'
 import { reconcileTypevault } from '@/typevault/lifecycle'
+import { runtimeTunnels } from '@/typevault/prompt-tunnel'
 import {
   agentSocketPath,
   ensureRoleTiers,
@@ -51,7 +55,7 @@ const cronOrigin = (scheduledByRole: string) => ({
 // does not run on the Windows CI runner.
 beforeEach(async () => {
   if (process.platform === 'win32') return
-  dir = await mkdtemp(join(tmpdir(), 'typeclaw-typevault-request-'))
+  dir = await mkdtemp(join(tmpdir(), 'tv-'))
   writeFileSync(join(dir, 'secrets.json'), '{"version":2,"providers":{},"channels":{},"mcp":{}}\n')
   await reconcileTypevault(dir, true)
   await ensureRoleTiers(dir, ['owner', 'trusted', 'member', 'guest'])
@@ -84,17 +88,91 @@ beforeEach(async () => {
 afterEach(async () => {
   activateVaultRuntime(undefined)
   if (process.platform === 'win32') return
-  await Bun.spawn([process.execPath, typevaultCliPath(), 'daemon', 'stop'], {
+  await stopDaemon()
+  await rm(dir, { recursive: true, force: true })
+})
+
+function stopDaemon() {
+  return Bun.spawn([process.execPath, typevaultCliPath(), 'daemon', 'stop'], {
     env: typevaultEnv(dir),
     stdout: 'ignore',
     stderr: 'ignore',
   }).exited
-  await rm(dir, { recursive: true, force: true })
-})
+}
 
 const ctx = () => ({ signal: undefined, sessionId: 's1', agentDir: dir, logger })
 
 describe.skipIf(process.platform === 'win32')('vault_request', () => {
+  test('the implicit link starts on demand and never sends page bytes to a foreign listener', async () => {
+    writeFileSync(join(dir, 'typeclaw.json'), JSON.stringify({ typevault: { enabled: true, promptPort } }))
+    reloadConfig(dir)
+    const routes = await runtimeTunnels(getConfig(), dir)
+    const origin = `http://127.0.0.1:${routes.tunnels[0]?.upstreamPort}`
+    const states: TunnelState[] = []
+    setActiveTunnelManager({
+      snapshot: () => states,
+      async use(name) {
+        if (!routes.tunnels.some((tunnel) => tunnel.name === name && routes.routePath(tunnel))) return null
+        const ready: TunnelState = {
+          name,
+          provider: 'cloudflare-quick',
+          for: { kind: 'manual' },
+          status: 'healthy',
+          url: origin,
+          lastUrlAt: null,
+          detail: '',
+        }
+        states.push(ready)
+        return ready
+      },
+    })
+    let received = 0
+    const listen = () =>
+      Bun.listen({
+        hostname: '127.0.0.1',
+        port: promptPort,
+        socket: {
+          data(_, bytes) {
+            received += bytes.length
+          },
+        },
+      })
+    let foreign = listen()
+    try {
+      // The private RPC daemon is genuine and live; it hasn't opened a page.
+      await grants.tokenFor('s1', 'member')
+      const visit = (url: string) => fetch(url, { signal: AbortSignal.timeout(10000), keepalive: false })
+      expect((await visit(`${origin}/r/unknown`)).status).toBe(502)
+      expect(received).toBe(0)
+      foreign.stop(true)
+
+      const tool = createVaultRequestTool()
+      const result = await tool.execute(
+        tool.parameters.parse({ name: 'typevault://resend', reason: 'send the digest' }),
+        ctx(),
+      )
+      const { link, code } = result.details as { link: string; code: string }
+      expect(new URL(link).origin).toBe(origin)
+      const page = await visit(link)
+      if (process.platform === 'linux') {
+        expect(page.status).toBe(200)
+        expect(await page.text()).toContain(code)
+        expect(await submitSecret(link, 'resend', 'submitted-through-relay')).toBe(204)
+        // The URL and relay are unchanged after another service takes the port.
+        expect(await stopDaemon()).toBe(0)
+        foreign = listen()
+        expect((await visit(link)).status).toBe(502)
+        expect(received).toBe(0)
+      } else {
+        expect(page.status).toBe(502)
+      }
+    } finally {
+      foreign.stop(true)
+      routes.stop()
+      setActiveTunnelManager(undefined)
+      __resetConfigForTesting()
+    }
+  }, 30_000)
   test('opens a one-time page and serves its link from the tunnel origin', async () => {
     const tool = createVaultRequestTool(async () => ({ status: 'ready', url: 'https://agent.example.com' }))
 
