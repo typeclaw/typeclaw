@@ -353,11 +353,11 @@ Ask which person or conversation should receive it (use the speaker's own user i
 "typevault": { "enabled": true, "promptPort": 8976 }
 ```
 
-`enabled` (default `false`) keeps the agent's `secrets.json` (provider keys, channel tokens, MCP logins) in the agent's own TypeVault vault instead of a plaintext file. **Restart-required**: the move happens in `typeclaw start`. Setting it back to `false` and restarting restores `secrets.json` from the vault; anything else stored in the vault stays there for the next time it is enabled. `.env` is never touched. While enabled, `secrets.json` only holds a marker; never edit it or `.typevault/` by hand.
+`enabled` (default `true`) keeps the agent's `secrets.json` (provider keys, channel tokens, MCP logins) in the agent's own TypeVault vault instead of a plaintext file. **Restart-required**: the move happens on the next successful `typeclaw start`, and that start can skip it (it then prints a `TypeVault:` warning and keeps `secrets.json`); the runtime uses the vault only once `secrets.json` holds the marker. Setting it back to `false` and restarting restores `secrets.json` from the vault; anything else stored in the vault stays there for the next time it is enabled. `.env` is never touched. While enabled, `secrets.json` only holds a marker; never edit it or `.typevault/` by hand.
 
 ### When the user asks "turn on TypeVault" / "move my secrets into the vault"
 
-Follow **Editing `typeclaw.json` safely**: set `typevault.enabled` to `true`, commit, and tell them: "Edited `typevault` — restart-required. Run `typeclaw restart` (host stage)." If the installed TypeClaw predates `typevault` (the field is missing from `typeclaw.schema.json`), say it needs an upgrade first.
+Unless `typeclaw.json` sets `typevault.enabled` to `false`, the vault is already configured to turn on at the next successful `typeclaw start`; say so, and have them check that start's output for a `TypeVault:` warning before telling them the secrets have moved. Otherwise follow **Editing `typeclaw.json` safely**: set `typevault.enabled` to `true`, commit, and tell them: "Edited `typevault` — restart-required. Run `typeclaw restart` (host stage)." If the installed TypeClaw predates `typevault` (the field is missing from `typeclaw.schema.json`), say it needs an upgrade first.
 
 ### The `vault_request` secret page
 
