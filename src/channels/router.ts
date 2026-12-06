@@ -127,7 +127,13 @@ import {
   type ReadCapability,
   type WriteCapability,
 } from './schema'
-import { checkHandoffAccess, createSessionHandoff, type ChannelHandoffResult } from './session-handoff'
+import {
+  checkHandoffAccess,
+  createSessionHandoff,
+  findHandoffSource,
+  type ChannelHandoffResult,
+  type HandoffSession,
+} from './session-handoff'
 import {
   createSessionSearch,
   type SessionActivity,
@@ -770,6 +776,21 @@ export type ConfigForAdapter = (adapter: ChannelKey['adapter']) => ChannelAdapte
 export type { ChannelHandoffResult } from './session-handoff'
 
 const CONVERSATION_ORIGIN_WINDOW_MS = 30 * 60_000
+// Replies to an agent-initiated message often arrive hours later (a DM read the
+// next morning), so this outlives the participant-based origin window.
+const OUTREACH_ORIGIN_WINDOW_MS = 24 * 60 * 60_000
+// Kept past the window so an explicit reply to an expired outreach is still
+// recognized and hands back nowhere, instead of falling to a newer one.
+const OUTREACH_ORIGIN_RETENTION_MS = 7 * 24 * 60 * 60_000
+type OutreachOrigin = {
+  // Checked against the replier's access when the source session is gone.
+  readonly source: HandoffSession
+  // An exact reply names its outreach by posted id; a thread reply by thread.
+  // Grows with the agent's own later posts in that conversation (see send).
+  readonly postedIds: Set<string>
+  readonly thread: string | null
+  readonly at: number
+}
 
 type QueuedInbound = {
   room?: InboundMessage['room']
@@ -799,6 +820,9 @@ type QueuedInbound = {
   githubReviewRound?: GithubReviewFollowupRound
   githubReviewThreadCloseout?: GithubReviewThreadCloseout
   routingNote?: string
+  // The outreach this reply selected (null: none or ambiguous); bound to the
+  // turn that answers it by bindTurnOutreach.
+  outreach?: OutreachOrigin | null
   handoff?: true
 }
 
@@ -1898,7 +1922,12 @@ export type ChannelRouter = {
   // posting there blind. Routed as a synthetic inbound authored by the source
   // turn's requester, so it queues behind any running turn and re-checks the
   // requester's target role without linking identities across platforms.
-  handoff: (args: { fromSessionId: string; target: ChannelKey; text: string }) => Promise<ChannelHandoffResult>
+  // `outreach` targets the conversation this one was opened from (see the outreach origin note).
+  handoff: (args: {
+    fromSessionId: string
+    target: ChannelKey | 'outreach'
+    text: string
+  }) => Promise<ChannelHandoffResult>
   searchSessions: (args: SessionSearchArgs) => SessionSearchTarget[]
   injectSubagentCompletionReminder: (args: {
     parentSessionId: string
@@ -2253,6 +2282,12 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
   const onRestart = options.onRestart
   const newestRunningChildSubagentStartedAt = options.newestRunningChildSubagentStartedAt ?? (() => null)
   const liveSessions = new Map<string, LiveSession>()
+  // Keyed by conversation (thread ignored): a reply may land in a thread under
+  // the agent's root post.
+  const outreachOrigins = new Map<string, OutreachOrigin[]>()
+  // The outreach a conversation's note referred to, by live session key, so
+  // `channel_handoff` can resolve the `outreach` target at call time.
+  const notedOutreach = new Map<string, OutreachOrigin>()
   const unsubscribeJournalFailure = inboundJournal.subscribeFailure((error) => {
     // Abort the SDK's active loop synchronously, not session.abort() (which waits
     // for that loop). A failed admission can occur inside another turn's fetch.
@@ -6315,7 +6350,8 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
         if (batch.length > 0) live.answeringChat = true
         else if (reminders.some((r) => r.kind !== 'retry' || r.todoContinuation === true || r.completionCheck === true))
           live.answeringChat = false
-        const text = composeTurnPrompt(observed, batch, {
+        const shownOutreachKeys: string[] = []
+        const text = composeTurnPrompt(observed, bindTurnOutreach(live, batch, shownOutreachKeys), {
           adapter: live.key.adapter,
           loopGuardActive: live.loopGuardActive,
           groupChatNudge: live.multiHumanGroup,
@@ -6502,6 +6538,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
                   .catch((error) => logger.error(`[channels] account-change transfer failed: ${describeError(error)}`))
                 throw new Error('Channel turn account identity changed before dispatch')
               }
+              for (const key of shownOutreachKeys) live.originHintedKeys.add(key)
             },
             onAttemptFailed: (attempt) => {
               logger.warn(
@@ -7317,15 +7354,19 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
 
       updateLoopGuard(live, event)
 
-      const originNote = !synthetic ? takeConversationOriginNote(live, event) : undefined
+      const participantNote = !synthetic ? takeConversationOriginNote(live, event) : undefined
+      // Selected even when the participant hint wins, so the reply never
+      // inherits an earlier turn's hand-back target.
+      const outreach = !synthetic ? (selectOutreach(live, event) ?? null) : undefined
       live.lastInboundIsDm = event.isDm
       enqueue(
         live,
-        originNote !== undefined
-          ? { ...event, routingNote: [event.routingNote, originNote].filter((n) => n !== undefined).join('\n') }
+        participantNote !== undefined
+          ? { ...event, routingNote: [event.routingNote, participantNote].filter((n) => n !== undefined).join('\n') }
           : event,
         engageReaction,
         admission.inputId,
+        outreach,
       )
 
       // Start showing "typing..." the moment we know we're going to engage,
@@ -7475,10 +7516,12 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     event: InboundMessage,
     engageReaction: WaitingReactionHandle | null,
     inputId: string,
+    outreach?: OutreachOrigin | null,
   ): void => {
     clearQueuedEngageReactions(live)
     live.promptQueue.push({
       inputId,
+      ...(outreach !== undefined ? { outreach } : {}),
       text: event.text,
       ...(event.referenceContext !== undefined ? { referenceContext: event.referenceContext } : {}),
       ...(event.attachments !== undefined && event.attachments.length > 0 ? { attachments: event.attachments } : {}),
@@ -8668,6 +8711,17 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
       const fields = `source=${source} turn=${turnCount} rate=${rateCount}/${SEND_RATE_WINDOW_MS}ms text_len=${textLen}`
       logger[level](`[channels] ${live.keyId} send ${fields}${warn}`)
     }
+
+    const postedIds = [...(messageIds ?? []), ...(messageId !== undefined ? [messageId] : [])]
+    if (source === 'tool' && opts?.authorSessionId !== undefined) recordOutreach(opts.authorSessionId, msg, postedIds)
+    // The agent's later posts in a conversation with a bound outreach anchor that
+    // outreach too, so a reply to one of them still hands back.
+    const boundOutreach = live !== undefined ? notedOutreach.get(live.keyId) : undefined
+    if (
+      boundOutreach !== undefined &&
+      (opts?.authorSessionId === undefined || opts.authorSessionId === live?.sessionId)
+    )
+      for (const id of postedIds) boundOutreach.postedIds.add(id)
 
     return {
       ok: true,
@@ -10181,6 +10235,162 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     return { kind: 'delivered', keyId: live.keyId }
   }
 
+  const conversationKeyId = (key: Pick<ChannelKey, 'adapter' | 'workspace' | 'chat'>): string =>
+    channelKeyId({ adapter: key.adapter, workspace: key.workspace, chat: key.chat, thread: null })
+
+  // A conversation the agent opens from another session starts cold: whoever
+  // answers there is a different person than the requester, so the
+  // participant-based origin note never fires and "pass this back" has nowhere
+  // to go. Remember where each outreach came from.
+  const recordOutreach = (authorSessionId: string, target: OutboundMessage, messageIds: readonly string[]): void => {
+    const source = [...liveSessions.values()].find((s) => s.sessionId === authorSessionId && !s.destroyed)
+    if (source === undefined) return
+    const conversation = conversationKeyId(target)
+    if (conversation === conversationKeyId(source.key)) return
+    const at = now()
+    for (const [key, entries] of outreachOrigins) {
+      const retained = entries.filter((entry) => at - entry.at <= OUTREACH_ORIGIN_RETENTION_MS)
+      if (retained.length === 0) outreachOrigins.delete(key)
+      else outreachOrigins.set(key, retained)
+    }
+    outreachOrigins.set(conversation, [
+      ...(outreachOrigins.get(conversation) ?? []),
+      {
+        source: {
+          sessionId: '',
+          key: source.key,
+          keyId: source.keyId,
+          destroyed: false,
+          currentTurnHandoff: false,
+          lastTurnHandoff: false,
+          draining: false,
+          currentTurnAuthorId: null,
+          lastTurnAuthorId: null,
+          currentTurnAuthorAdapter: source.key.adapter,
+          lastTurnAuthorAdapter: source.key.adapter,
+          participants: [],
+          ...(source.room !== undefined ? { room: source.room } : {}),
+          lastInboundIsDm: source.lastInboundIsDm,
+        },
+        postedIds: new Set(messageIds),
+        thread: target.thread ?? null,
+        at,
+      },
+    ])
+  }
+
+  const outreachVisibleTo = (live: LiveSession, event: InboundMessage, entry: OutreachOrigin) => {
+    const sourceLive = liveSessions.get(entry.source.keyId)
+    return checkHandoffAccess({
+      source: {
+        ...live,
+        currentTurnAuthorId: event.authorId,
+        currentTurnAuthorAdapter: event.adapter,
+        currentTurnHandoff: false,
+        lastTurnHandoff: false,
+      },
+      target: sourceLive !== undefined && !sourceLive.destroyed ? sourceLive : entry.source,
+      permissions,
+    }).ok
+  }
+
+  // The note carries no source coordinates or requester: it is persisted in
+  // this session's history, which later turns (including handed-off ones)
+  // replay. The `outreach` handoff target resolves the source at call time,
+  // under that turn's own access check. Several requesters can reach one
+  // conversation: an exact reply picks its outreach, then a thread reply does,
+  // otherwise all candidates must share one source. Access is checked only
+  // after that, so a denied or ambiguous reply never falls to another requester.
+  const selectOutreach = (live: LiveSession, event: InboundMessage): OutreachOrigin | undefined => {
+    const isFresh = (entry: OutreachOrigin) => now() - entry.at <= OUTREACH_ORIGIN_WINDOW_MS
+    // A native thread (Discord) is its own conversation keyed by the thread id,
+    // which is the id of the parent-channel message that opened it.
+    const parentChat = event.room?.parentChat
+    const opener =
+      parentChat !== undefined
+        ? (outreachOrigins.get(conversationKeyId({ ...live.key, chat: parentChat })) ?? []).filter((entry) =>
+            entry.postedIds.has(live.key.chat),
+          )
+        : []
+    const all = [...opener, ...(outreachOrigins.get(conversationKeyId(live.key)) ?? [])]
+    const replyTo = event.replyToBotMessageId
+    const thread = event.thread
+    // Slack reports a reply in a bot-rooted thread as a reply to the root
+    // (`thread_ts`), so that id anchors the thread, not one message.
+    const explicitReply = replyTo && replyTo !== thread ? replyTo : undefined
+    const exact = explicitReply !== undefined ? all.filter((entry) => entry.postedIds.has(explicitReply)) : []
+    // A reply to a message no record knows (evicted, or from before a restart)
+    // names no outreach; falling back could pick a different requester.
+    if (explicitReply !== undefined && exact.length === 0) return undefined
+    const threaded = thread ? all.filter((entry) => entry.thread === thread || entry.postedIds.has(thread)) : []
+    // Likewise a reply in a thread rooted at an agent post no record knows.
+    if (replyTo && replyTo === thread && threaded.length === 0) return undefined
+    // An anchored reply keeps its anchor even once expired, and its ambiguity is
+    // judged over every retained match, so an expired one never makes another
+    // look unique. Only an unanchored reply limits itself to eligible records.
+    // A native thread's opener anchors the whole thread, so it and any outreach
+    // posted inside are judged together like a thread match.
+    const anchored = exact.length > 0 ? exact : threaded.length > 0 ? threaded : opener.length > 0 ? all : []
+    const candidates = anchored.length > 0 ? anchored : all.filter(isFresh)
+    if (new Set(candidates.map((entry) => entry.source.keyId)).size !== 1) return undefined
+    const outreach = candidates[candidates.length - 1]!
+    if (!isFresh(outreach)) return undefined
+    return outreachVisibleTo(live, event, outreach) ? outreach : undefined
+  }
+
+  const OUTREACH_ORIGIN_NOTE =
+    '[runtime note: you messaged this conversation from another one, at the request of someone there. ' +
+    'If someone here asks you to reply to or pass something back to that requester, call `channel_handoff` ' +
+    'with `outreach: true` so the session that owns that conversation answers with its current context.]'
+
+  // The hand-back target belongs to the turn: replies admitted while a turn
+  // runs wait for their own turn, and a batch whose replies disagree has none.
+  // The one-time note rides on the reply that bound it and counts as shown only
+  // at dispatch (`shown` is committed in beforeAttempt), so a reply withdrawn
+  // or stopped before `session.prompt` never uses it up.
+  const bindTurnOutreach = (
+    live: LiveSession,
+    batch: readonly QueuedInbound[],
+    shown: string[],
+  ): readonly QueuedInbound[] => {
+    const selections = batch.flatMap((item) => (item.outreach !== undefined ? [item.outreach] : []))
+    if (selections.length === 0) return batch
+    for (const [key, entry] of notedOutreach) {
+      if (now() - entry.at > OUTREACH_ORIGIN_WINDOW_MS) notedOutreach.delete(key)
+    }
+    const last = selections[selections.length - 1]!
+    if (last === null || selections.some((entry) => entry?.source.keyId !== last.source.keyId)) {
+      notedOutreach.delete(live.keyId)
+      return batch
+    }
+    notedOutreach.set(live.keyId, last)
+    const at = batch.findLastIndex((item) => item.outreach === last)
+    // Only the router sets routingNote on a real reply: one already there is the
+    // participant origin hint, which wins, so the reply never gets two targets.
+    if (live.originHintedKeys.has(last.source.keyId) || batch[at]!.routingNote !== undefined) return batch
+    shown.push(last.source.keyId)
+    return batch.map((item, i) =>
+      i === at
+        ? { ...item, routingNote: [item.routingNote, OUTREACH_ORIGIN_NOTE].filter((n) => n !== undefined).join('\n') }
+        : item,
+    )
+  }
+
+  const handoffWithOutreach: ChannelRouter['handoff'] = async (args) => {
+    if (args.target !== 'outreach') return handoff({ ...args, target: args.target })
+    const from = findHandoffSource(liveSessions, args.fromSessionId)
+    const outreach = from !== undefined ? notedOutreach.get(from.keyId) : undefined
+    if (outreach === undefined || now() - outreach.at > OUTREACH_ORIGIN_WINDOW_MS)
+      return {
+        ok: false,
+        code: 'no-outreach-origin',
+        error: 'this conversation has no recent outreach from another conversation',
+      }
+    const result = await handoff({ ...args, target: outreach.source.key, coldTarget: outreach.source })
+    // Tool results replay like the note, so the source stays out of them too.
+    return result.ok ? { ok: true, target: 'the conversation this one was opened from' } : result
+  }
+
   // Only shared namespaces identify the same person across conversations.
   // Check the NEW inbound author, not the session's previous turn owner.
   const takeConversationOriginNote = (live: LiveSession, event: InboundMessage): string | undefined => {
@@ -10900,7 +11110,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     hasOutstandingGithubReviewThreadCloseout,
     markTurnSkipped,
     clearSticky,
-    handoff,
+    handoff: handoffWithOutreach,
     searchSessions,
     reserveRestartHandoff,
     resumeRestartHandoff,

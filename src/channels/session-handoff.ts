@@ -35,6 +35,7 @@ export type ChannelHandoffResult =
         | 'same-conversation'
         | 'no-requester'
         | 'target-not-live'
+        | 'no-outreach-origin'
         | 'requester-unknown-in-target'
         | 'would-elevate'
         | 'denied'
@@ -139,12 +140,19 @@ export function createSessionHandoff(options: {
   now: () => number
   configForAdapter: ConfigForAdapter
 }) {
-  return async (args: { fromSessionId: string; target: ChannelKey; text: string }): Promise<ChannelHandoffResult> => {
+  return async (args: {
+    fromSessionId: string
+    target: ChannelKey
+    text: string
+    // Used when no live session owns the target; routing the handoff starts one.
+    coldTarget?: HandoffSession
+  }): Promise<ChannelHandoffResult> => {
     const targetId = channelKeyId(args.target)
     const access = checkHandoffAccess({
       source: findHandoffSource(options.sessions, args.fromSessionId),
       target:
         options.sessions.get(targetId) ??
+        args.coldTarget ??
         githubPullRequestTarget(args.target, options.sessions, options.configForAdapter),
       permissions: options.permissions,
       allowPullRequestFallback: true,

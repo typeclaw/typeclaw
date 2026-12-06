@@ -8,6 +8,7 @@ import { SessionManager, type ExtensionToolContext } from '@earendil-works/pi-co
 import { createSessionWithDispose } from '@/agent'
 import type { SessionOrigin } from '@/agent/session-origin'
 import { createPermissionService, rolesConfigSchema, type RolesConfig } from '@/permissions'
+import type { HookBus } from '@/plugin'
 
 import { createChannelRouter, type CreateChannelRouterOptions } from './router'
 import { defaultHistoryConfig } from './schema'
@@ -48,6 +49,7 @@ export async function handoffFixture(
     roles?: RolesConfig
     claimHandler?: CreateChannelRouterOptions['claimHandler']
     githubRepos?: readonly string[]
+    hooks?: HookBus
   } = {},
 ) {
   const dir = await mkdtemp(join(tmpdir(), 'typeclaw-session-handoff-'))
@@ -108,13 +110,18 @@ export async function handoffFixture(
         }
         result.session.sessionManager.appendMessage(response)
       }
-      return { session: result.session, sessionId: state.id, dispose: result.dispose }
+      return {
+        session: result.session,
+        sessionId: state.id,
+        dispose: result.dispose,
+        ...(options.hooks !== undefined ? { hooks: options.hooks } : {}),
+      }
     },
   })
   for (const adapter of ['discord', 'discord-bot', 'slack-bot'] as const) {
     router.registerOutbound(adapter, async (message) => {
       sent.push(message)
-      return { ok: true, messageId: 'posted-message' }
+      return { ok: true, messageId: crypto.randomUUID() }
     })
   }
   const testing = router.__testing
