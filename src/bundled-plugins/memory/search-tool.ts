@@ -67,7 +67,7 @@ export type Matcher = (haystack: string) => boolean
 export function createMemorySearchTool(embedFn?: EmbedFn) {
   return defineTool({
     description:
-      'Search long-term memory and recent undreamed fragments by meaning and keywords (default mode: hybrid). Use mode: lexical for case-insensitive phrase-first search with token-OR fallback. Use asRegex: true for exact regex semantics without token fallback, or topic for one exact topic/reference slug; both bypass semantic search. If the semantic index is unavailable, the result reports lexical fallback. full: true returns complete bodies. Runtime-owned provenance from active topic citations is searchable but never embedded. `workspace`, `chat`, and `thread` scope both topics and recent fragments to matching captured origin IDs or names; legacy `where` remains an alias for `chat`. Scoped topic eligibility, lexical matching, and returned provenance use the same eligible active cited children. Unresolved citations remain explicit in unscoped results and never gain invented metadata.',
+      'Search long-term memory and recent undreamed fragments with `query` (hybrid by default) or look up one exact topic/reference slug with `topic`. Choose `mode: "lexical"` for case-insensitive phrase search with token-OR fallback, or `asRegex: true` for regex without fallback. `full: true` returns complete bodies. Filter topics and fragments by captured `workspace`, `chat` (`where` alias), or `thread` ID/name. Scoped lexical matches and provenance use the same eligible active citations. Unscoped results show unresolved citations without inferred metadata.',
     parameters: z.object({
       query: z.string().optional(),
       mode: z.enum(['hybrid', 'lexical']).default('hybrid'),

@@ -12,24 +12,12 @@ export function createReloadTool({ registry }: CreateReloadToolOptions) {
     name: 'reload',
     label: 'Reload',
     description:
-      'Reload typeclaw subsystems whose on-disk source has changed. Each reloadable is ' +
-      'all-or-nothing: invalid input leaves its live state unchanged and the failure reason is ' +
-      "reported in that scope's result. Boot-only config fields (port, mounts, memory.idleMs) " +
-      'are reported as restart-required. Safe to call any time. ' +
-      'Without a scope arg, runs every non-destructive registered reloadable in registration ' +
-      'order so later scopes observe earlier swaps (e.g. cron sees a freshly-loaded plugins ' +
-      'registry). Provider credential invalidation recreates every live channel session, so it ' +
-      'runs only with an explicit scope="providers" after credentials change. With a scope arg, ' +
-      'runs only that one reloadable.',
+      'Reload changed on-disk subsystems without restarting. Invalid input leaves that scope unchanged; boot-only settings still require a restart. Omit `scope` to run registered scopes in order except `providers`. Explicit `providers` recreates live channel sessions; use it only after credentials change.',
     parameters: Type.Object({
       scope: Type.Optional(
         Type.String({
           description:
-            'Optional reload scope name. Common scopes: "config" (typeclaw.json), ' +
-            '"plugins" (re-resolve and re-run plugin factories), "skills" (read-only diagnostic ' +
-            'reporting which skills are visible to a new session), "cron" (cron.json). ' +
-            'Use "providers" only after provider credentials change. Omit to reload all ' +
-            'non-destructive scopes.',
+            'Name one scope to reload, such as `config`, `plugins`, or `cron`. Where available, `skills` reports visibility for new sessions; it does not refresh active sessions.',
         }),
       ),
     }),
