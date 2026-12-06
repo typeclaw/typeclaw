@@ -206,8 +206,10 @@ describe('managed-template checks tolerate CRLF line endings', () => {
 
   test('Dockerfile with CRLF is not reported as divergent', async () => {
     const cwd = makeAgentDir()
-    const lf = buildDockerfile(loadConfigSync(cwd).docker.file, {
+    const config = loadConfigSync(cwd)
+    const lf = buildDockerfile(config.docker.file, {
       baseImageVersion: resolveBaseImageVersion(cwd),
+      typevault: config.typevault.enabled,
     })
     writeFileSync(join(cwd, DOCKERFILE), lf.replace(/\n/g, '\r\n'), 'utf8')
 

@@ -96,7 +96,7 @@ let root: string
 
 // Pin the host locale to non-CJK so refreshDockerfile()/start() (which call
 // hostLocaleIsCjk() for cjkFonts: 'auto') produce output that matches the
-// bare buildDockerfile() these tests compare against, regardless of the test
+// bare buildDockerfile(undefined, { typevault: true }) these tests compare against, regardless of the test
 // machine's actual locale (a CJK CI runner would otherwise diverge).
 const SAVED_LOCALE_ENV: Record<string, string | undefined> = {}
 const LOCALE_ENV_VARS = ['LC_ALL', 'LC_CTYPE', 'LANG'] as const
@@ -1466,7 +1466,7 @@ describe('refreshDockerfile', () => {
       await refreshDockerfile(dir)
 
       const updated = await readFile(join(dir, 'Dockerfile'), 'utf8')
-      expect(updated).toBe(buildDockerfile())
+      expect(updated).toBe(buildDockerfile(undefined, { typevault: true }))
       expect(updated).not.toBe(stale)
       expect(updated).toMatch(/apt-get[\s\S]+install[\s\S]+\bgit\b/)
     } finally {
@@ -1480,7 +1480,7 @@ describe('refreshDockerfile', () => {
       await refreshDockerfile(dir)
 
       const written = await readFile(join(dir, 'Dockerfile'), 'utf8')
-      expect(written).toBe(buildDockerfile())
+      expect(written).toBe(buildDockerfile(undefined, { typevault: true }))
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
@@ -2673,7 +2673,8 @@ process.exit(0)`,
   test('warns and continues without replacing persisted GitHub CLI credentials when refresh fails', async () => {
     await writeDockerfile(root)
     await writePackageJson(root, { typeclaw: '^0.1.0' })
-    await writeTypeclawConfig(root, { githubCli: { importHostAuth: true } })
+    // The raw secrets.json is the store under test, so it stays a plain file.
+    await writeTypeclawConfig(root, { githubCli: { importHostAuth: true }, typevault: { enabled: false } })
     const persisted = '{"version":2,"githubCli":{"hosts":"existing-good-store"}}\n'
     await writeFile(join(root, 'secrets.json'), persisted)
     const { exec, calls } = fakeDockerExec({ imageExists: true, container: { exists: false } })
@@ -2707,7 +2708,7 @@ process.exit(0)`,
   test('stays silent when a GitHub CLI refresh fails for an agent that never had a persisted store', async () => {
     await writeDockerfile(root)
     await writePackageJson(root, { typeclaw: '^0.1.0' })
-    await writeTypeclawConfig(root, { githubCli: { importHostAuth: true } })
+    await writeTypeclawConfig(root, { githubCli: { importHostAuth: true }, typevault: { enabled: false } })
     await writeFile(join(root, 'secrets.json'), '{"version":2,"channels":{}}\n')
     const { exec } = fakeDockerExec({ imageExists: true, container: { exists: false } })
     const stderr = spyOn(process.stderr, 'write').mockImplementation(() => true)
@@ -2738,7 +2739,7 @@ process.exit(0)`,
   test('warns when a GitHub CLI refresh fails and secrets.json cannot be read at all', async () => {
     await writeDockerfile(root)
     await writePackageJson(root, { typeclaw: '^0.1.0' })
-    await writeTypeclawConfig(root, { githubCli: { importHostAuth: true } })
+    await writeTypeclawConfig(root, { githubCli: { importHostAuth: true }, typevault: { enabled: false } })
     await writeFile(join(root, 'secrets.json'), 'not json\n')
     const { exec } = fakeDockerExec({ imageExists: true, container: { exists: false } })
     const warnings: string[] = []
@@ -2764,6 +2765,8 @@ process.exit(0)`,
   })
 
   test('excludes the agent folder from Spotlight without warning when it succeeds', async () => {
+    // The vault is not what this covers; keep its startup warning out of the asserted list.
+    await writeTypeclawConfig(root, { typevault: { enabled: false } })
     await writeDockerfile(root)
     await writePackageJson(root, { typeclaw: '^0.1.0' })
     const { exec } = fakeDockerExec({ imageExists: true, container: { exists: false } })
@@ -2792,6 +2795,8 @@ process.exit(0)`,
   })
 
   test('still starts and warns with the manual fix when the Spotlight exclusion API is unavailable', async () => {
+    // The vault is not what this covers; keep its startup warning out of the asserted list.
+    await writeTypeclawConfig(root, { typevault: { enabled: false } })
     await writeDockerfile(root)
     await writePackageJson(root, { typeclaw: '^0.1.0' })
     const { exec, calls } = fakeDockerExec({ imageExists: true, container: { exists: false } })
@@ -2849,7 +2854,7 @@ process.exit(0)`,
   test('returns warnings instead of writing them while a parent renderer owns the terminal', async () => {
     await writeDockerfile(root)
     await writePackageJson(root, { typeclaw: '^0.1.0' })
-    await writeTypeclawConfig(root, { githubCli: { importHostAuth: true } })
+    await writeTypeclawConfig(root, { githubCli: { importHostAuth: true }, typevault: { enabled: false } })
     await writeFile(join(root, 'secrets.json'), '{"version":2,"githubCli":{"hosts":"existing-good-store"}}\n')
     const { exec } = fakeDockerExec({ imageExists: true, container: { exists: false } })
     const stderr = spyOn(process.stderr, 'write').mockImplementation(() => true)
@@ -2944,9 +2949,10 @@ process.exit(0)`,
     expect(result.ok).toBe(true)
     expect(calls.some((call) => call.args[0] === 'run')).toBe(true)
     expect(provisionCalls).toBe(0)
-    const persisted = JSON.parse(await readFile(join(root, 'secrets.json'), 'utf8')) as Record<string, unknown>
-    expect(persisted['githubCli']).toBeUndefined()
-    expect(persisted['mcp']).toEqual({ keep: { accessToken: 'x' } })
+    // Read through the backend: with the vault on, the store lives in the vault.
+    const store = new SecretsBackend(join(root, 'secrets.json'))
+    expect(store.tryReadGithubCliSync()).toBeUndefined()
+    expect(store.tryReadMcpSync()).toEqual({ keep: { accessToken: 'x' } })
   })
 
   // Directory permissions are how this forces the removal to fail; Windows and root ignore them.
@@ -2993,6 +2999,37 @@ process.exit(0)`,
     await writeDockerfile(root)
     await writePackageJson(root, { typeclaw: '0.54.0' })
     await writeTypeclawConfig(root, { typevault: { enabled: true } })
+    const secrets = '{"version":2,"providers":{},"channels":{},"mcp":{"keep":{"accessToken":"x"}}}\n'
+    await writeFile(join(root, 'secrets.json'), secrets)
+    await installRuntime(root, '0.12.0')
+    const { exec } = fakeDockerExec({ imageExists: true, container: { exists: false } })
+    const warnings: string[] = []
+
+    // when
+    const result = await start({
+      cwd: root,
+      preferredHostPort: 8973,
+      streamOutput: false,
+      onWarning: (warning) => warnings.push(warning),
+      exec,
+      allocatePort: deterministicAllocator,
+      ensureDeps: noEnsureDeps,
+      autoUpgrade: noAutoUpgrade,
+      ...bypassVerify,
+    })
+
+    // then
+    expect(result.ok).toBe(true)
+    expect(await readFile(join(root, 'secrets.json'), 'utf8')).toBe(secrets)
+    expect(existsSync(join(root, '.typevault'))).toBe(false)
+    expect(warnings).toContainEqual(expect.stringContaining('cannot read the TypeVault layout'))
+  })
+
+  test('with no TypeVault setting, leaves secrets.json alone for an agent pinned to a TypeClaw before typevault 1.x', async () => {
+    // given: the default (vault on), and an installed runtime that still depends on typevault 0.x
+    await writeDockerfile(root)
+    await writePackageJson(root, { typeclaw: '0.54.0' })
+    await writeTypeclawConfig(root)
     const secrets = '{"version":2,"providers":{},"channels":{},"mcp":{"keep":{"accessToken":"x"}}}\n'
     await writeFile(join(root, 'secrets.json'), secrets)
     await installRuntime(root, '0.12.0')
@@ -3399,7 +3436,7 @@ process.exit(0)`,
     // then: the Dockerfile on disk was refreshed even though docker build never ran
     expect(result.ok).toBe(true)
     const onDisk = await readFile(join(root, 'Dockerfile'), 'utf8')
-    expect(onDisk).toBe(buildDockerfile(undefined, { baseImageVersion: '0.1.0' }))
+    expect(onDisk).toBe(buildDockerfile(undefined, { baseImageVersion: '0.1.0', typevault: true }))
     expect(onDisk).not.toContain('FROM stale')
   })
 
@@ -3471,7 +3508,9 @@ process.exit(0)`,
     expect(result.ok).toBe(true)
     const buildCall = calls.find((c) => isBuildCall(c.args))
     expect(buildCall).toBeDefined()
-    expect(buildCall!.dockerfileSnapshot).toBe(buildDockerfile(undefined, { baseImageVersion: '0.1.0' }))
+    expect(buildCall!.dockerfileSnapshot).toBe(
+      buildDockerfile(undefined, { baseImageVersion: '0.1.0', typevault: true }),
+    )
     expect(buildCall!.dockerfileSnapshot).not.toContain('FROM stale')
   })
 
@@ -3585,6 +3624,8 @@ process.exit(0)`,
   })
 
   test('warns without blocking startup when Docker retains a replaced image', async () => {
+    // The vault is not what this covers; keep its startup warning out of the asserted list.
+    await writeTypeclawConfig(root, { typevault: { enabled: false } })
     await writeDockerfile(root)
     await writePackageJson(root, { typeclaw: '^0.1.0' })
     const warnings: string[] = []
@@ -3792,6 +3833,8 @@ process.exit(0)`,
   })
 
   test('builder removal failure warns but does not block the managed build', async () => {
+    // The vault is not what this covers; keep its startup warning out of the asserted list.
+    await writeTypeclawConfig(root, { typevault: { enabled: false } })
     await writeFile(join(root, 'Dockerfile'), 'FROM stale\n# no git\n')
     await writePackageJson(root, { typeclaw: '^0.1.0' })
     const warnings: string[] = []
@@ -4348,7 +4391,7 @@ process.exit(0)`,
     expect(headAfter).toBe(headBefore)
     // and: the Dockerfile on disk is the fresh template
     expect(await readFile(join(root, 'Dockerfile'), 'utf8')).toBe(
-      buildDockerfile(undefined, { baseImageVersion: '0.1.0' }),
+      buildDockerfile(undefined, { baseImageVersion: '0.1.0', typevault: true }),
     )
   })
 
@@ -4356,7 +4399,7 @@ process.exit(0)`,
     // given: an agent folder where .gitignore is already at the latest template
     await gitInit(root)
     await writeFile(join(root, '.gitignore'), buildGitignore())
-    await writeFile(join(root, 'Dockerfile'), buildDockerfile())
+    await writeFile(join(root, 'Dockerfile'), buildDockerfile(undefined, { typevault: true }))
     await writePackageJson(root, { typeclaw: '^0.1.0' })
     await runGit(root, ['add', '.gitignore', 'package.json'])
     await runGit(root, ['commit', '-m', 'initial'])
@@ -4385,7 +4428,7 @@ process.exit(0)`,
     // `workspaces` field, packages/.gitkeep does not exist
     await gitInit(root)
     await writeFile(join(root, '.gitignore'), buildGitignore())
-    await writeFile(join(root, 'Dockerfile'), buildDockerfile())
+    await writeFile(join(root, 'Dockerfile'), buildDockerfile(undefined, { typevault: true }))
     await writePackageJsonPreMigration(root, { typeclaw: '^0.1.0' })
     await runGit(root, ['add', '.gitignore', 'package.json'])
     await runGit(root, ['commit', '-m', 'initial'])
@@ -4421,7 +4464,7 @@ process.exit(0)`,
   test('migration is idempotent: a second start on the migrated folder does not create another commit', async () => {
     await gitInit(root)
     await writeFile(join(root, '.gitignore'), buildGitignore())
-    await writeFile(join(root, 'Dockerfile'), buildDockerfile())
+    await writeFile(join(root, 'Dockerfile'), buildDockerfile(undefined, { typevault: true }))
     await writePackageJsonPreMigration(root, { typeclaw: '^0.1.0' })
     await runGit(root, ['add', '.gitignore', 'package.json'])
     await runGit(root, ['commit', '-m', 'initial'])
@@ -4467,7 +4510,7 @@ process.exit(0)`,
     // re-tracks the shipped default.
     await gitInit(root)
     await writeFile(join(root, '.gitignore'), buildGitignore())
-    await writeFile(join(root, 'Dockerfile'), buildDockerfile())
+    await writeFile(join(root, 'Dockerfile'), buildDockerfile(undefined, { typevault: true }))
     await writePackageJson(root, { typeclaw: '^0.1.0' })
     await writeFile(
       join(root, 'typeclaw.json'),
@@ -4515,7 +4558,7 @@ process.exit(0)`,
     // given: typeclaw.json is already canonical
     await gitInit(root)
     await writeFile(join(root, '.gitignore'), buildGitignore())
-    await writeFile(join(root, 'Dockerfile'), buildDockerfile())
+    await writeFile(join(root, 'Dockerfile'), buildDockerfile(undefined, { typevault: true }))
     await writePackageJson(root, { typeclaw: '^0.1.0' })
     await writeFile(
       join(root, 'typeclaw.json'),
@@ -4555,7 +4598,7 @@ process.exit(0)`,
     // and bun.lock is now dirty (typical after upgrading the typeclaw CLI)
     await gitInit(root)
     await writeFile(join(root, '.gitignore'), buildGitignore())
-    await writeFile(join(root, 'Dockerfile'), buildDockerfile())
+    await writeFile(join(root, 'Dockerfile'), buildDockerfile(undefined, { typevault: true }))
     await writePackageJson(root, { typeclaw: '^0.1.0' })
     await writeFile(join(root, 'bun.lock'), '{"lockfileVersion":1,"workspaces":{}}\n')
     await runGit(root, ['add', '.gitignore', 'package.json', 'packages/.gitkeep', 'bun.lock'])
@@ -5166,7 +5209,7 @@ process.exit(0)`,
   test('auto-commits package.json and bun.lock atomically when both drift', async () => {
     await gitInit(root)
     await writeFile(join(root, '.gitignore'), buildGitignore())
-    await writeFile(join(root, 'Dockerfile'), buildDockerfile())
+    await writeFile(join(root, 'Dockerfile'), buildDockerfile(undefined, { typevault: true }))
     await writePackageJson(root, { typeclaw: '^0.1.0' })
     await writeFile(join(root, 'bun.lock'), '{"lockfileVersion":1}\n')
     await runGit(root, ['add', '.gitignore', 'package.json', 'packages/.gitkeep', 'bun.lock'])
@@ -5200,7 +5243,7 @@ process.exit(0)`,
   test('does not commit dependency files when they are clean', async () => {
     await gitInit(root)
     await writeFile(join(root, '.gitignore'), buildGitignore())
-    await writeFile(join(root, 'Dockerfile'), buildDockerfile())
+    await writeFile(join(root, 'Dockerfile'), buildDockerfile(undefined, { typevault: true }))
     await writePackageJson(root, { typeclaw: '^0.1.0' })
     await writeFile(join(root, 'bun.lock'), '{"lockfileVersion":1}\n')
     await runGit(root, ['add', '.gitignore', 'package.json', 'packages/.gitkeep', 'bun.lock'])
@@ -5250,7 +5293,7 @@ process.exit(0)`,
     // also drifted independently
     await gitInit(root)
     await writeFile(join(root, '.gitignore'), buildGitignore())
-    await writeFile(join(root, 'Dockerfile'), buildDockerfile())
+    await writeFile(join(root, 'Dockerfile'), buildDockerfile(undefined, { typevault: true }))
     await writePackageJsonPreMigration(root, { typeclaw: '^0.1.0' })
     await writeFile(join(root, 'bun.lock'), '{"lockfileVersion":1}\n')
     await runGit(root, ['add', '.gitignore', 'package.json', 'bun.lock'])
@@ -5643,7 +5686,10 @@ process.exit(0)`,
 
   test('forceBuild=false skips build entirely when image already exists', async () => {
     // given: a Dockerfile already matching the current template, so refreshDockerfile is a no-op
-    await writeFile(join(root, 'Dockerfile'), buildDockerfile(undefined, { baseImageVersion: '0.1.0' }))
+    await writeFile(
+      join(root, 'Dockerfile'),
+      buildDockerfile(undefined, { baseImageVersion: '0.1.0', typevault: true }),
+    )
     await writePackageJson(root, { typeclaw: '^0.1.0' })
     const { exec, calls } = fakeDockerExec({ imageExists: true, container: { exists: false } })
 
@@ -5685,14 +5731,19 @@ process.exit(0)`,
     expect(result.built).toBe(true)
     const buildCall = calls.find((c) => isBuildCall(c.args))
     expect(buildCall).toBeDefined()
-    expect(buildCall!.dockerfileSnapshot).toBe(buildDockerfile(undefined, { baseImageVersion: '0.1.0' }))
+    expect(buildCall!.dockerfileSnapshot).toBe(
+      buildDockerfile(undefined, { baseImageVersion: '0.1.0', typevault: true }),
+    )
     expect(buildCall!.dockerfileSnapshot).not.toContain('FROM stale')
   })
 
   test('rebuilds when the existing image carries an older entrypoint shim, even with an up-to-date Dockerfile', async () => {
     // given: a failed upgrade build left the refreshed Dockerfile on disk and the
     // pre-upgrade image tagged
-    await writeFile(join(root, 'Dockerfile'), buildDockerfile(undefined, { baseImageVersion: '0.1.0' }))
+    await writeFile(
+      join(root, 'Dockerfile'),
+      buildDockerfile(undefined, { baseImageVersion: '0.1.0', typevault: true }),
+    )
     await writePackageJson(root, { typeclaw: '^0.1.0' })
     const { exec, calls } = fakeDockerExec({
       imageExists: true,
@@ -5722,7 +5773,10 @@ process.exit(0)`,
 
   test('skips build when the on-disk Dockerfile already matches the template and the image exists', async () => {
     // given: a Dockerfile already at the rendered-template value and an existing image
-    await writeFile(join(root, 'Dockerfile'), buildDockerfile(undefined, { baseImageVersion: '0.1.0' }))
+    await writeFile(
+      join(root, 'Dockerfile'),
+      buildDockerfile(undefined, { baseImageVersion: '0.1.0', typevault: true }),
+    )
     await writePackageJson(root, { typeclaw: '^0.1.0' })
     const { exec, calls } = fakeDockerExec({ imageExists: true, container: { exists: false } })
 
@@ -5934,6 +5988,8 @@ process.exit(0)`,
   })
 
   test('warns, removes a stale container with unavailable logs, and launches its replacement', async () => {
+    // The vault is not what this covers; keep its startup warning out of the asserted list.
+    await writeTypeclawConfig(root, { typevault: { enabled: false } })
     await writeDockerfile(root)
     await writePackageJson(root, { typeclaw: '^0.1.0' })
     const fake = fakeDockerExec({
@@ -6540,6 +6596,8 @@ process.exit(0)`,
   })
 
   test('retries a docker run conflict when the failed-run corpse has permanently unavailable logs', async () => {
+    // The vault is not what this covers; keep its startup warning out of the asserted list.
+    await writeTypeclawConfig(root, { typevault: { enabled: false } })
     await writeDockerfile(root)
     await writePackageJson(root, { typeclaw: '^0.1.0' })
     const corpseId = 'c'.repeat(64)
@@ -7513,7 +7571,7 @@ describe('start autoUpgrade integration', () => {
   test('commits package.json + bun.lock under "Upgrade typeclaw to X.Y.Z" when autoUpgrade rewrote spec', async () => {
     await gitInit(root)
     await writeFile(join(root, '.gitignore'), buildGitignore())
-    await writeFile(join(root, 'Dockerfile'), buildDockerfile())
+    await writeFile(join(root, 'Dockerfile'), buildDockerfile(undefined, { typevault: true }))
     await writePackageJson(root, { typeclaw: '^0.1.0' })
     await writeFile(join(root, 'bun.lock'), '{"lockfileVersion":1}\n')
     await runGit(root, ['add', '.gitignore', 'package.json', 'packages/.gitkeep', 'bun.lock'])
@@ -7547,7 +7605,7 @@ describe('start autoUpgrade integration', () => {
   test('commits under "Upgrade typeclaw to X.Y.Z" for reinstall-needed (not just spec-rewritten)', async () => {
     await gitInit(root)
     await writeFile(join(root, '.gitignore'), buildGitignore())
-    await writeFile(join(root, 'Dockerfile'), buildDockerfile())
+    await writeFile(join(root, 'Dockerfile'), buildDockerfile(undefined, { typevault: true }))
     await writePackageJson(root, { typeclaw: '^0.1.0' })
     await writeFile(join(root, 'bun.lock'), '{"lockfileVersion":1}\n')
     await runGit(root, ['add', '.gitignore', 'package.json', 'packages/.gitkeep', 'bun.lock'])
@@ -7577,7 +7635,7 @@ describe('start autoUpgrade integration', () => {
   test('uses "Update dependencies" when autoUpgrade is a no-op (no upgrade attribution)', async () => {
     await gitInit(root)
     await writeFile(join(root, '.gitignore'), buildGitignore())
-    await writeFile(join(root, 'Dockerfile'), buildDockerfile())
+    await writeFile(join(root, 'Dockerfile'), buildDockerfile(undefined, { typevault: true }))
     await writePackageJson(root, { typeclaw: '^0.1.0' })
     await writeFile(join(root, 'bun.lock'), '{"lockfileVersion":1}\n')
     await runGit(root, ['add', '.gitignore', 'package.json', 'packages/.gitkeep', 'bun.lock'])
