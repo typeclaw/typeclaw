@@ -1,7 +1,10 @@
 import { randomBytes } from 'node:crypto'
+import { once } from 'node:events'
 import { existsSync } from 'node:fs'
-import { mkdir, realpath, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises'
+import { connect } from 'node:net'
 import { dirname, join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 
 import { createAndOpenAnchoredDirectory } from '@/agent/tool-file-safety'
 import { getProcBindSafetyVerdict, resolveProcSelfExe } from '@/sandbox/availability'
@@ -11,7 +14,8 @@ import { rejectHardlinkAliases } from '@/sandbox/hidden-paths'
 import type { SandboxMount, SandboxProcStrategy } from '@/sandbox/policy'
 import { shellQuote } from '@/sandbox/quote'
 
-import { createBrowserSessions } from './agent-tabs'
+import { createBrowserSessions, type TargetObserver } from './agent-tabs'
+import { createChromeProcess } from './chrome-process'
 import { startSocksEgress } from './egress'
 import { BSK_BIN, CHROME_LAUNCHER, type BrowserConfig, extensionDir } from './registry'
 import { cdpWebSocketUrl, startCdpRelay, startTokenStreamRelay } from './relay'
@@ -21,11 +25,7 @@ import { devtoolsSocket, egressSocket, type SandboxEntryConfig } from './sandbox
 // a per-session directory over it), so the sockets stay out of bash. The profile
 // lives in the agent folder so logins survive restarts; it is masked from every
 // model tool as a runtime-owned secret dir.
-const RUN_DIR = '/tmp/typeclaw-browser'
-const READY_TIMEOUT_MS = 60_000
-const READY_POLL_MS = 250
-const RESTART_BACKOFF_MS = [1_000, 2_000, 5_000, 10_000, 30_000, 60_000] as const
-const HEALTHY_RESET_MS = 5 * 60_000
+const RUN_DIR_PREFIX = '/tmp/typeclaw-browser-'
 const TAB_REAP_INTERVAL_MS = 60_000
 
 export type ManagedBrowserLogger = { info: (m: string) => void; warn: (m: string) => void; error: (m: string) => void }
@@ -74,29 +74,31 @@ export async function startManagedBrowser(options: {
 }): Promise<ManagedBrowser> {
   const { agentDir, browser, logger } = options
   const filesDir = join(browserFilesRoot(agentDir), 'files')
+  await using setup = new AsyncDisposableStack()
+  const runDir = await mkdtemp(RUN_DIR_PREFIX)
+  setup.defer(() => rm(runDir, { recursive: true, force: true }))
   // Runtime-private: the daemon socket has no auth of its own, so bash reaches
   // it only through the token relay below, never by pointing BSK_HOME here.
-  const bskHome = browser.extensions.includes('browserskill') ? join(RUN_DIR, 'bsk') : undefined
-  await rm(RUN_DIR, { recursive: true, force: true })
-  await mkdir(join(RUN_DIR, 'home'), { recursive: true })
+  const bskHome = browser.extensions.includes('browserskill') ? join(runDir, 'bsk') : undefined
+  await mkdir(join(runDir, 'home'))
   if (bskHome !== undefined) await mkdir(bskHome, { recursive: true, mode: 0o700 })
   // Workspace is model-writable, so a component could be a planted symlink to
   // the agent root. Open each component no-follow and bind the held descriptor,
   // so Chrome gets exactly the directory validated here for the whole boot.
   const exchange = await createAndOpenAnchoredDirectory(filesDir)
+  setup.defer(() => exchange.close())
   const profileDir = join(agentDir, BROWSER_PROFILE_RELATIVE_DIR)
   const profile = await createAndOpenAnchoredDirectory(profileDir)
+  setup.defer(() => profile.close())
   // Bash skips the bounded per-call alias scan for the profile (see
   // isCanonicalSecretDir), so refuse a pre-existing alias here, before Chrome writes.
-  await rejectHardlinkAliases(profileDir).catch(async (error: unknown) => {
-    await profile.close()
-    throw error
-  })
+  await rejectHardlinkAliases(profileDir)
 
-  const egress = await startSocksEgress(egressSocket(RUN_DIR))
+  const egress = await startSocksEgress(egressSocket(runDir))
+  setup.defer(() => egress.close())
   const entry: SandboxEntryConfig = {
     chrome: CHROME_LAUNCHER,
-    runDir: RUN_DIR,
+    runDir,
     profileDir,
     downloadsDir: filesDir,
     extensionDirs: browser.extensions.map((id) => extensionDir(id)),
@@ -105,9 +107,34 @@ export async function startManagedBrowser(options: {
   }
   const launch = await buildLaunch(entry, filesDir, profileDir)
   const token = randomBytes(32).toString('hex')
-  const sessions = createBrowserSessions(devtoolsSocket(RUN_DIR))
-  const relay = await startCdpRelay({ token, upstreamSocket: devtoolsSocket(RUN_DIR), sessions: sessions.relay })
-  const observer = sessions.observe(cdpWebSocketUrl(relay.port, token))
+  const upstreamSocket = devtoolsSocket(runDir)
+  const sessions = createBrowserSessions(upstreamSocket)
+  let observer: TargetObserver | undefined
+  let bskLifetime: AbortSignal | undefined
+  const chrome = createChromeProcess({
+    spawn: () =>
+      Bun.spawn(launch.argv, { env: launch.env, stdio: ['ignore', 'ignore', 'pipe', exchange.fd, profile.fd] }),
+    socket: upstreamSocket,
+    logger,
+    onReady: (signal) => {
+      // The observer itself connects through the relay. Start it only after
+      // actual use so its own connection cannot wake an idle Chrome.
+      observer ??= sessions.observe(cdpUrl)
+      logger.info(`managed browser ready (engines: ${browser.engines.join(', ') || 'none'})`)
+      if (bskHome !== undefined) {
+        bskLifetime = signal
+        void reportBrowserSkill(bskHome, logger, signal)
+      }
+    },
+  })
+  const relay = await startCdpRelay({
+    token,
+    upstreamSocket,
+    sessions: sessions.relay,
+    ensureReady: chrome.ensureReady,
+  })
+  setup.defer(() => relay.close())
+  const cdpUrl = cdpWebSocketUrl(relay.port, token)
   const reaper = setInterval(() => {
     sessions.reap().then(
       ({ closed, failed }) => {
@@ -118,6 +145,7 @@ export async function startManagedBrowser(options: {
     )
   }, TAB_REAP_INTERVAL_MS)
   reaper.unref()
+  setup.defer(() => clearInterval(reaper))
   const bskRelay =
     bskHome === undefined
       ? undefined
@@ -125,39 +153,17 @@ export async function startManagedBrowser(options: {
           token,
           upstreamSocket: join(bskHome, 'run', 'daemon.sock'),
           describe: () => Bun.file(join(bskHome, 'daemon.json')).text(),
+          ensureReady: async () => {
+            await chrome.ensureReady()
+            await waitForBrowserSkillDaemon(bskHome, bskLifetime)
+          },
         })
-
-  let stopped = false
-  let child: ReturnType<typeof Bun.spawn> | undefined
-  const supervise = async (): Promise<void> => {
-    let attempt = 0
-    while (!stopped) {
-      const startedAt = Date.now()
-      child = Bun.spawn(launch.argv, { env: launch.env, stdio: ['ignore', 'ignore', 'pipe', exchange.fd, profile.fd] })
-      void waitUntilReady(devtoolsSocket(RUN_DIR)).then(
-        () => {
-          logger.info(`managed browser ready (engines: ${browser.engines.join(', ') || 'none'})`)
-          if (bskHome !== undefined) void reportBrowserSkill(bskHome, logger)
-        },
-        (error: unknown) => logger.warn(`managed browser not ready: ${String(error)}`),
-      )
-      const code = await child.exited
-      if (stopped) return
-      const stderr = await new Response(child.stderr as ReadableStream).text().catch(() => '')
-      if (Date.now() - startedAt > HEALTHY_RESET_MS) attempt = 0
-      const delay = RESTART_BACKOFF_MS[Math.min(attempt, RESTART_BACKOFF_MS.length - 1)]!
-      attempt += 1
-      logger.warn(
-        `managed browser exited with code ${code}; restarting in ${delay / 1000}s` +
-          (stderr.trim() === '' ? '' : `: ${stderr.trim().split('\n').slice(-3).join(' | ')}`),
-      )
-      await Bun.sleep(delay)
-    }
-  }
-  void supervise()
+  if (bskRelay !== undefined) setup.defer(() => bskRelay.close())
+  const resources = setup.move()
+  let stopping: Promise<void> | undefined
 
   return {
-    cdpUrl: cdpWebSocketUrl(relay.port, token),
+    cdpUrl,
     filesDir,
     bskRelay: bskRelay === undefined ? undefined : `127.0.0.1:${bskRelay.port}`,
     token,
@@ -170,13 +176,15 @@ export async function startManagedBrowser(options: {
       const closed = await sessions.end(sessionId)
       if (closed > 0) logger.info(`closed ${closed} browser tab(s) left open by session ${sessionId}`)
     },
-    stop: async () => {
-      stopped = true
-      observer.stop()
-      clearInterval(reaper)
-      child?.kill()
-      await Promise.allSettled([relay.close(), egress.close(), bskRelay?.close(), exchange.close(), profile.close()])
-    },
+    stop: () =>
+      (stopping ??= (async () => {
+        observer?.stop()
+        try {
+          await chrome.stop()
+        } finally {
+          await resources.disposeAsync()
+        }
+      })()),
   }
 }
 
@@ -185,9 +193,10 @@ async function buildLaunch(
   filesDir: string,
   profileDir: string,
 ): Promise<{ argv: string[]; env: Record<string, string> }> {
+  const { runDir } = entry
   const entryFile = await realpath(join(import.meta.dir, 'sandbox-entry.ts'))
   const mounts: SandboxMount[] = [
-    { type: 'bind', source: RUN_DIR, dest: RUN_DIR },
+    { type: 'bind', source: runDir, dest: runDir },
     // fd 3 is the anchored exchange directory passed in the spawn's stdio.
     { type: 'bind-fd', fd: 3, dest: filesDir },
     { type: 'bind-fd', fd: 4, dest: profileDir },
@@ -203,50 +212,64 @@ async function buildLaunch(
       proc,
       procSelfExe: resolveProcSelfExe(),
       mounts,
-      cwd: RUN_DIR,
-      env: { set: { HOME: join(RUN_DIR, 'home'), ...(display === undefined ? {} : { DISPLAY: display }) } },
+      cwd: runDir,
+      env: { set: { HOME: join(runDir, 'home'), ...(display === undefined ? {} : { DISPLAY: display }) } },
     },
   )
   return { argv, env: spawnEnv }
 }
 
-async function waitUntilReady(socket: string): Promise<void> {
-  const deadline = Date.now() + READY_TIMEOUT_MS
-  let lastError: unknown
-  while (Date.now() < deadline) {
-    try {
-      const response = await fetch('http://127.0.0.1/json/version', { unix: socket } as RequestInit)
-      if (response.ok) return
-      lastError = new Error(`DevTools answered ${response.status}`)
-    } catch (error) {
-      lastError = error
+async function waitForBrowserSkillDaemon(home: string, lifetime: AbortSignal | undefined): Promise<void> {
+  const timeout = AbortSignal.timeout(5_000)
+  const signal = lifetime === undefined ? timeout : AbortSignal.any([lifetime, timeout])
+  const metadata = Bun.file(join(home, 'daemon.json'))
+  while (!signal.aborted) {
+    if (await metadata.exists()) {
+      const socket = connect(join(home, 'run', 'daemon.sock'))
+      try {
+        await once(socket, 'connect', { signal })
+        return
+      } catch (error) {
+        if (!(error instanceof Error && 'code' in error && ['ENOENT', 'ECONNREFUSED'].includes(String(error.code)))) {
+          throw error
+        }
+      } finally {
+        socket.destroy()
+      }
     }
-    await Bun.sleep(READY_POLL_MS)
+    await delay(100, undefined, { signal })
   }
-  throw new Error(`DevTools did not answer within ${READY_TIMEOUT_MS / 1000}s (${String(lastError)})`)
+  signal.throwIfAborted()
 }
 
 // Operator-log only: a disconnected extension degrades one tool, so it never
 // becomes a channel message.
-async function reportBrowserSkill(bskHome: string, logger: ManagedBrowserLogger): Promise<void> {
-  for (let attempt = 0; attempt < 20; attempt++) {
-    const status = Bun.spawn([BSK_BIN, 'status', '--json'], {
-      env: { PATH: process.env['PATH'] ?? '/usr/local/bin:/usr/bin:/bin', BSK_HOME: bskHome, BSK_AUTO_START: '0' },
-      stdout: 'pipe',
-      stderr: 'ignore',
-    })
-    const out = await new Response(status.stdout).text()
-    await status.exited
-    try {
-      const parsed = JSON.parse(out) as { browsers?: unknown[] }
-      if ((parsed.browsers?.length ?? 0) > 0) {
-        logger.info('BrowserSkill extension connected')
-        return
+async function reportBrowserSkill(bskHome: string, logger: ManagedBrowserLogger, signal: AbortSignal): Promise<void> {
+  try {
+    for (let attempt = 0; attempt < 20; attempt++) {
+      signal.throwIfAborted()
+      const status = Bun.spawn([BSK_BIN, 'status', '--json'], {
+        env: { PATH: process.env['PATH'] ?? '/usr/local/bin:/usr/bin:/bin', BSK_HOME: bskHome, BSK_AUTO_START: '0' },
+        stdout: 'pipe',
+        stderr: 'ignore',
+        signal: AbortSignal.any([signal, AbortSignal.timeout(1_000)]),
+      })
+      const out = await new Response(status.stdout).text()
+      await status.exited
+      try {
+        const parsed = JSON.parse(out) as { browsers?: unknown[] }
+        if ((parsed.browsers?.length ?? 0) > 0) {
+          logger.info('BrowserSkill extension connected')
+          return
+        }
+      } catch {
+        // daemon not answering yet; retry below
       }
-    } catch {
-      // daemon not answering yet; retry below
+      await delay(1_000, undefined, { signal })
     }
-    await Bun.sleep(1_000)
+  } catch (error) {
+    if (!signal.aborted) logger.warn(`BrowserSkill status check failed: ${String(error)}`)
+    return
   }
   logger.warn('BrowserSkill extension did not connect to its daemon; bsk commands will fail until it does')
 }

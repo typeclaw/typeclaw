@@ -11,6 +11,9 @@ import { createTextMessageTap } from './ws-tap'
 // lower-privilege session cannot drive pages another role is logged into.
 
 const MAX_HEAD_BYTES = 64 * 1024
+// Leave time for session admission and CDP setup before agent-browser's
+// 30-second command deadline. Expiring a request does not cancel Chrome.
+const CDP_STARTUP_WAIT_MS = 20_000
 const BROWSER_PATH = /^\/devtools\/browser\/[^/?#]*/
 // A page connection is attached to its tab by the upgrade itself, with no attach command for the taps to see.
 const PAGE_PATH = /^\/devtools\/page\/([^/?#]+)/
@@ -28,6 +31,7 @@ export type CdpRelayOptions = {
   host?: string
   port?: number
   sessions?: CdpRelaySessions
+  ensureReady?: () => Promise<void>
 }
 
 // Per-session tokens grant the same access as `token`, and additionally let
@@ -59,6 +63,7 @@ export async function startCdpRelay(options: CdpRelayOptions): Promise<CdpRelay>
   const connections = new Map<string, Set<Socket>>()
   const holds = new TabHolds()
   const server = createServer((client) => handleClient(client, options, host, server, connections, holds))
+  const close = trackRelaySockets(server)
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject)
     server.listen(options.port ?? 0, host, () => resolve())
@@ -72,7 +77,7 @@ export async function startCdpRelay(options: CdpRelayOptions): Promise<CdpRelay>
     disconnect: (owner) => {
       for (const client of connections.get(owner) ?? []) client.destroy()
     },
-    close: () => closeServer(server),
+    close,
   }
 }
 
@@ -108,7 +113,20 @@ function handleClient(
       return
     }
     const relayPort = (server.address() as { port: number }).port
-    if (request.isUpgrade) {
+    if (owner !== undefined) trackConnection(connections, owner, client)
+    const forward = async (): Promise<void> => {
+      const ready = options.ensureReady?.()
+      if (!(await (ready === undefined ? true : readyBeforeDeadline(ready)))) {
+        client.end(
+          'HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n',
+        )
+        return
+      }
+      if (client.destroyed) return
+      if (!request.isUpgrade) {
+        await answerDiscovery(client, options.upstreamSocket, token, request.path, `${host}:${relayPort}`)
+        return
+      }
       const taps =
         owner === undefined || options.sessions === undefined
           ? undefined
@@ -122,19 +140,26 @@ function handleClient(
       if (taps !== undefined && page !== undefined) taps.attached(page)
       if (owner !== undefined && options.sessions !== undefined) {
         const sessions = options.sessions
-        trackConnection(connections, owner, client)
         sessions.onConnection(owner, true)
         client.once('close', () => sessions.onConnection(owner, false))
       }
-      const gate = owner === undefined ? undefined : options.sessions?.admit(owner)
-      if (gate === undefined) pipeUpgrade(client, options.upstreamSocket, request, rest, taps, holds)
-      else void gate.then(() => pipeUpgrade(client, options.upstreamSocket, request, rest, taps, holds))
-    } else {
-      void answerDiscovery(client, options.upstreamSocket, token, request.path, `${host}:${relayPort}`)
+      if (owner !== undefined) await options.sessions?.admit(owner)
+      if (!client.destroyed) pipeUpgrade(client, options.upstreamSocket, request, rest, taps, holds)
     }
+    void forward().catch(() => client.end('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'))
   }
   client.on('data', onData)
   client.on('error', () => client.destroy())
+}
+
+async function readyBeforeDeadline(ready: Promise<void>): Promise<boolean> {
+  const deadline = Promise.withResolvers<false>()
+  const timer = setTimeout(() => deadline.resolve(false), CDP_STARTUP_WAIT_MS)
+  try {
+    return await Promise.race([ready.then(() => true), deadline.promise])
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 type ParsedHead = {
@@ -561,6 +586,7 @@ export async function startTokenStreamRelay(options: {
   token: string
   upstreamSocket: string
   describe?: () => Promise<string>
+  ensureReady?: () => Promise<void>
 }): Promise<Omit<CdpRelay, 'disconnect' | 'holdTab' | 'driverUsesWebAuthn'>> {
   const server = createServer((client) => {
     let buffered = Buffer.alloc(0)
@@ -578,36 +604,48 @@ export async function startTokenStreamRelay(options: {
         client.destroy()
         return
       }
-      if (verb === 'describe' && options.describe !== undefined) {
-        options.describe().then(
-          (text) => client.end(text),
-          () => client.destroy(),
-        )
-        return
+      const forward = async (): Promise<void> => {
+        await options.ensureReady?.()
+        if (client.destroyed) return
+        if (verb === 'describe' && options.describe !== undefined) {
+          client.end(await options.describe())
+          return
+        }
+        const upstream = connect(options.upstreamSocket)
+        upstream.on('connect', () => {
+          const rest = buffered.subarray(newline + 1)
+          if (rest.length > 0) upstream.write(rest)
+          client.pipe(upstream)
+          upstream.pipe(client)
+          client.resume()
+        })
+        upstream.on('error', () => client.destroy())
+        upstream.on('close', () => client.destroy())
+        client.on('close', () => upstream.destroy())
       }
-      const upstream = connect(options.upstreamSocket)
-      upstream.on('connect', () => {
-        const rest = buffered.subarray(newline + 1)
-        if (rest.length > 0) upstream.write(rest)
-        client.pipe(upstream)
-        upstream.pipe(client)
-        client.resume()
-      })
-      upstream.on('error', () => client.destroy())
-      upstream.on('close', () => client.destroy())
-      client.on('close', () => upstream.destroy())
+      void forward().catch(() => client.destroy())
     }
     client.on('data', onData)
     client.on('error', () => client.destroy())
   })
+  const close = trackRelaySockets(server)
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject)
     server.listen(0, '127.0.0.1', () => resolve())
   })
   const address = server.address() as { port: number }
-  return { port: address.port, close: () => closeServer(server) }
+  return { port: address.port, close }
 }
 
-function closeServer(server: Server): Promise<void> {
-  return new Promise((resolve) => server.close(() => resolve()))
+function trackRelaySockets(server: Server): () => Promise<void> {
+  const sockets = new Set<Socket>()
+  server.on('connection', (socket) => {
+    sockets.add(socket)
+    socket.once('close', () => sockets.delete(socket))
+  })
+  return () =>
+    new Promise((resolve) => {
+      server.close(() => resolve())
+      for (const socket of sockets) socket.destroy()
+    })
 }

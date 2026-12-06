@@ -11,7 +11,10 @@ Fast browser automation CLI for AI agents. Chrome/Chromium via CDP with
 accessibility-tree snapshots and compact `@eN` element refs.
 
 The TypeClaw container ships with `agent-browser` preinstalled and Chromium
-already downloaded, so the CLI is ready to use out of the box.
+already downloaded, so the CLI is ready to use out of the box. When TypeClaw
+runs a shared browser for this agent, agent-browser drives it and it starts on
+the first connection: if that first command fails with a WebSocket or handshake
+error, the browser is still starting, so run the command again.
 
 ## Human-in-the-loop via the dashboard
 

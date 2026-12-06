@@ -5,7 +5,7 @@ description: Browser Use CLI for driving the shared TypeClaw browser from Python
 
 # browser-use
 
-The `browser-use` CLI runs a Python snippet with browser helpers pre-imported. `$BU_CDP_WS` points it at the shared browser. If the variable is unset, this session's role cannot use the shared browser (it needs the `browser.shared` permission) or the browser failed to start; the operator log (`typeclaw logs`) names which. Do not try to start Chrome yourself.
+The `browser-use` CLI runs a Python snippet with browser helpers pre-imported. `$BU_CDP_WS` points it at the shared browser, which starts on the first connection. If the variable is unset, check the role's `browser.shared` permission. If the first connection fails with a WebSocket or handshake error, the shared browser is still starting: run the command again. If it keeps failing, check the operator log (`typeclaw logs`). Do not try to start Chrome yourself.
 
 ```bash
 browser-use <<'PY'

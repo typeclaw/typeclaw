@@ -27,7 +27,7 @@ const SKILLS_ROOT = join(import.meta.dir, 'skills')
 export default definePlugin({
   plugin: async (ctx) => {
     // Boot snapshot: `browser` is restart-required, matching the image layers
-    // and the browser process started below.
+    // and the browser service configured below.
     const config = getConfig()
     const browser = config.browser
     const skillsDirs = browserSkillDirs(browser)
