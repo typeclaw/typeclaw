@@ -7,11 +7,11 @@ const origins = ['tui', 'channel', 'cron', 'subagent', 'system'] as const
 
 export const codemodeConfigSchema = z
   .object({
-    enabled: z.boolean().default(false),
+    enabled: z.boolean().default(true),
     origins: z.array(z.enum(origins)).default([...origins]),
   })
   .strict()
-  .default({ enabled: false, origins: [...origins] })
+  .default({ enabled: true, origins: [...origins] })
 
 export function codemodeEnabledForSession(options: {
   readonly settings: z.infer<typeof codemodeConfigSchema>

@@ -1,10 +1,10 @@
 ---
 title: Codemode kernel
-description: Opt-in persistent JavaScript cells with the model-bash sandbox and wrapped tool dispatch
+description: Default-on persistent JavaScript cells with the model-bash sandbox and wrapped tool dispatch
 icon: Code
 ---
 
-`codemode` batches independent tool calls into one model round trip and keeps intermediate results in a per-session Bun process. It is off by default.
+`codemode` batches independent tool calls into one model round trip and keeps intermediate results in a per-session Bun process. It is on by default; set `codemode.enabled` to `false` to turn it off.
 
 ## Configuration and eligibility
 

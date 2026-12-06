@@ -20,7 +20,7 @@ JSON Schema–validated. `typeclaw init` scaffolds a `$schema` pointer at `./nod
 | `portForward`              | `{ allow, deny? }`                                             | restart-required                             | auto port-forward allow/deny lists; default `{ allow: '*' }`                                                        |
 | `network`                  | `NetworkPolicy`                                                | restart-required                             | container egress filtering                                                                                          |
 | `sandbox`                  | `SandboxPolicy`                                                | restart-required                             | per-tool bwrap sandbox options                                                                                      |
-| `codemode`                 | `{ enabled, origins? }`                                        | restart-required                             | opt-in persistent JavaScript cells; requires active unrestricted bash                                               |
+| `codemode`                 | `{ enabled, origins? }`                                        | restart-required                             | persistent JavaScript cells, on by default; requires active unrestricted bash                                       |
 | `tunnels`                  | `Tunnel[]`                                                     | restart-required                             | public URLs (see [/concepts/architecture](/docs/concepts/architecture))                                             |
 | `roles`                    | `Record<name, Role>`                                           | `match` live, `permissions` restart-required | permission roles (see [/concepts/permissions-model](/docs/concepts/permissions-model))                              |
 | `docker.file`              | `DockerFileOptions`                                            | rebuild via `start`                          | Dockerfile feature toggles + append lines                                                                           |
@@ -63,7 +63,7 @@ Boolean, default `true`, reload-safe. When enabled, a successful model bash call
 }
 ```
 
-Default: disabled. When enabled, omitted `origins` permits `tui`, `channel`, `cron`, `subagent`, and `system`; `[]` permits none. Sessions without active bash or with a bash command policy are excluded regardless of configuration. The reviewer is therefore excluded in v1. Restart the agent after changing this block. A block still named `eval`, the field's former name, is renamed to `codemode` in place the next time TypeClaw reads the config.
+Default: enabled. Set `enabled` to `false` to turn it off. Omitted `origins` permits `tui`, `channel`, `cron`, `subagent`, and `system`; `[]` permits none. Sessions without active bash or with a bash command policy are excluded regardless of configuration. The reviewer is therefore excluded in v1. Restart the agent after changing this block. A block still named `eval`, the field's former name, is renamed to `codemode` in place the next time TypeClaw reads the config.
 
 See [Codemode kernel](/docs/internals/codemode) for helpers, limits, guard routing, and lifecycle.
 

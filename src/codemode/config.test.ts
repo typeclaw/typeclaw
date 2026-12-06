@@ -6,8 +6,14 @@ import { configSchema } from '@/config/config'
 import { codemodeEnabledForSession } from './config'
 
 describe('codemode eligibility', () => {
-  test('omitted configuration leaves unrestricted sessions disabled', () => {
+  test('omitted configuration enables unrestricted sessions', () => {
     const settings = configSchema.parse({}).codemode
+    const enabled = codemodeEnabledForSession({ settings, origin: { kind: 'tui', sessionId: 'test' }, tools: ['bash'] })
+    expect(enabled).toBe(true)
+  })
+
+  test('explicit opt-out disables unrestricted sessions', () => {
+    const settings = configSchema.parse({ codemode: { enabled: false } }).codemode
     const enabled = codemodeEnabledForSession({ settings, origin: { kind: 'tui', sessionId: 'test' }, tools: ['bash'] })
     expect(enabled).toBe(false)
   })

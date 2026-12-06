@@ -10,7 +10,7 @@ The kernel primitive for this is `bwrap(1)` (bubblewrap) — a setuid-less names
 
 ## Persistent codemode
 
-The opt-in [codemode kernel](/docs/internals/codemode) shares bash's policy preparation through `src/agent/bash-sandbox.ts`. It is offered only where bash is active without a command policy; reviewer sessions remain excluded. Its persistent Bun process uses an isolated network namespace and a validated stdio bridge. Each `tool.*` call dispatches through the session's final wrapped definition.
+The [codemode kernel](/docs/internals/codemode) shares bash's policy preparation through `src/agent/bash-sandbox.ts`. It is offered only where bash is active without a command policy; reviewer sessions remain excluded. Its persistent Bun process uses an isolated network namespace and a validated stdio bridge. Each `tool.*` call dispatches through the session's final wrapped definition.
 
 ## Brokered coding delegation
 
