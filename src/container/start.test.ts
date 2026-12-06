@@ -14,6 +14,7 @@ import { agentManifestsChanged, writeAgentManifestStamp } from '@/init/manifest-
 import { SESSION_TMP_ROOT } from '@/sandbox/session-tmp'
 import { SecretsBackend } from '@/secrets/storage'
 import { isWindows } from '@/shared'
+import { isTypevaultMarker } from '@/typevault/envelope-store'
 import { reconcileTypevault } from '@/typevault/lifecycle'
 
 import type { WithAgentOperationLock } from './agent-operation-lock'
@@ -2756,7 +2757,10 @@ process.exit(0)`,
     })
 
     expect(result.ok).toBe(true)
-    expect(warnings).toEqual([expect.stringContaining('Could not refresh GitHub CLI credentials')])
+    expect(warnings).toEqual([
+      expect.stringContaining('secrets file is not valid JSON'),
+      expect.stringContaining('Could not refresh GitHub CLI credentials'),
+    ])
   })
 
   test('excludes the agent folder from Spotlight without warning when it succeeds', async () => {
@@ -3113,6 +3117,170 @@ process.exit(0)`,
     expect(result.ok).toBe(true)
     expect(provisionCalls).toBe(0)
     expect(new SecretsBackend(join(root, 'secrets.json')).tryReadGithubCliSync()).toBeUndefined()
+  })
+
+  test('imports a legacy auth.json before moving secrets into the vault', async () => {
+    // given: an agent started directly (as compose start does) with only the pre-rename auth.json
+    await writeDockerfile(root)
+    await writePackageJson(root, { typeclaw: '^0.1.0' })
+    await writeTypeclawConfig(root, { typevault: { enabled: true } })
+    await installRuntime(root, '1.0.1')
+    await writeFile(
+      join(root, 'auth.json'),
+      JSON.stringify({ version: 1, llm: {}, channels: { 'discord-bot': { DISCORD_BOT_TOKEN: 'legacy-token' } } }),
+    )
+    const { exec } = fakeDockerExec({ imageExists: true, container: { exists: false } })
+
+    // when
+    const result = await start({
+      cwd: root,
+      preferredHostPort: 8973,
+      streamOutput: false,
+      onWarning: () => {},
+      exec,
+      allocatePort: deterministicAllocator,
+      ensureDeps: noEnsureDeps,
+      autoUpgrade: noAutoUpgrade,
+      ...bypassVerify,
+    })
+
+    // then: the legacy credentials are what the vault holds
+    expect(result.ok).toBe(true)
+    expect(existsSync(join(root, 'auth.json'))).toBe(false)
+    expect(isTypevaultMarker(await readFile(join(root, 'secrets.json'), 'utf8'))).toBe(true)
+    expect(new SecretsBackend(join(root, 'secrets.json')).tryReadChannelsSync()).toEqual({
+      'discord-bot': { token: { value: 'legacy-token' } },
+    })
+  })
+
+  test('leaves the vault alone while a legacy auth.json is still unimported, and imports it on a later start', async () => {
+    // given: the import cannot run, because secrets.json holds credentials of its own
+    await writeDockerfile(root)
+    await writePackageJson(root, { typeclaw: '^0.1.0' })
+    await writeTypeclawConfig(root, { typevault: { enabled: true } })
+    await writeFile(
+      join(root, 'auth.json'),
+      JSON.stringify({ version: 1, llm: {}, channels: { 'discord-bot': { DISCORD_BOT_TOKEN: 'legacy-token' } } }),
+    )
+    await writeFile(
+      join(root, 'secrets.json'),
+      '{"version":2,"providers":{},"channels":{},"mcp":{"keep":{"accessToken":"x"}}}\n',
+    )
+    const run = (warnings: string[]) =>
+      start({
+        cwd: root,
+        preferredHostPort: 8973,
+        streamOutput: false,
+        onWarning: (warning) => warnings.push(warning),
+        exec: fakeDockerExec({ imageExists: true, container: { exists: false } }).exec,
+        allocatePort: deterministicAllocator,
+        ensureDeps: noEnsureDeps,
+        autoUpgrade: noAutoUpgrade,
+        ...bypassVerify,
+      })
+
+    // when
+    const warnings: string[] = []
+    const first = await run(warnings)
+
+    // then: no marker, so nothing hides auth.json from the next import
+    expect(first.ok).toBe(true)
+    expect(isTypevaultMarker(await readFile(join(root, 'secrets.json'), 'utf8'))).toBe(false)
+    expect(existsSync(join(root, 'auth.json'))).toBe(true)
+    expect(warnings).toContainEqual(expect.stringContaining('auth.json could not be imported'))
+
+    // when: the operator clears the conflict and starts again
+    await rm(join(root, 'secrets.json'))
+    const second = await run([])
+
+    // then
+    expect(second.ok).toBe(true)
+    expect(existsSync(join(root, 'auth.json'))).toBe(false)
+    expect(new SecretsBackend(join(root, 'secrets.json')).tryReadChannelsSync()).toEqual({
+      'discord-bot': { token: { value: 'legacy-token' } },
+    })
+  })
+
+  test('defers the GitHub CLI copy while a legacy auth.json is unimported, and copies it after the import', async () => {
+    // given: opted in, and an import that cannot run yet because secrets.json holds credentials
+    await writeDockerfile(root)
+    await writePackageJson(root, { typeclaw: '^0.1.0' })
+    await writeTypeclawConfig(root, { githubCli: { importHostAuth: true } })
+    await writeFile(
+      join(root, 'auth.json'),
+      JSON.stringify({ version: 1, llm: {}, channels: { 'discord-bot': { DISCORD_BOT_TOKEN: 'legacy-token' } } }),
+    )
+    const blocking = '{"version":2,"providers":{},"channels":{},"mcp":{"keep":{"accessToken":"x"}}}\n'
+    await writeFile(join(root, 'secrets.json'), blocking)
+    let provisionCalls = 0
+    const run = () =>
+      start({
+        cwd: root,
+        preferredHostPort: 8973,
+        streamOutput: false,
+        onWarning: () => {},
+        exec: fakeDockerExec({ imageExists: true, container: { exists: false } }).exec,
+        allocatePort: deterministicAllocator,
+        ensureDeps: noEnsureDeps,
+        autoUpgrade: noAutoUpgrade,
+        ...bypassVerify,
+        provisionGithubCliStore: () => {
+          provisionCalls += 1
+          return { ok: true }
+        },
+      })
+
+    // when
+    expect((await run()).ok).toBe(true)
+
+    // then: nothing was written into secrets.json
+    expect(provisionCalls).toBe(0)
+    expect(await readFile(join(root, 'secrets.json'), 'utf8')).toBe(blocking)
+
+    // when: the conflict is cleared and the agent starts again
+    await rm(join(root, 'secrets.json'))
+    expect((await run()).ok).toBe(true)
+
+    // then
+    expect(existsSync(join(root, 'auth.json'))).toBe(false)
+    expect(provisionCalls).toBe(1)
+    expect(new SecretsBackend(join(root, 'secrets.json')).tryReadChannelsSync()).toEqual({
+      'discord-bot': { token: { value: 'legacy-token' } },
+    })
+  })
+
+  test('still restores secrets.json from the vault when disabling while a legacy auth.json is unimported', async () => {
+    // given: secrets in the vault, a leftover auth.json beside the marker, and the vault turned off
+    await writeDockerfile(root)
+    await writePackageJson(root, { typeclaw: '^0.1.0' })
+    const secrets = '{"version":2,"providers":{},"channels":{},"mcp":{"keep":{"accessToken":"x"}}}\n'
+    await writeFile(join(root, 'secrets.json'), secrets)
+    expect(await reconcileTypevault(root, true)).toEqual({ action: 'enabled' })
+    const legacy = JSON.stringify({
+      version: 1,
+      llm: {},
+      channels: { 'discord-bot': { DISCORD_BOT_TOKEN: 'legacy-token' } },
+    })
+    await writeFile(join(root, 'auth.json'), legacy)
+    await writeTypeclawConfig(root, { typevault: { enabled: false } })
+
+    // when
+    const result = await start({
+      cwd: root,
+      preferredHostPort: 8973,
+      streamOutput: false,
+      onWarning: () => {},
+      exec: fakeDockerExec({ imageExists: true, container: { exists: false } }).exec,
+      allocatePort: deterministicAllocator,
+      ensureDeps: noEnsureDeps,
+      autoUpgrade: noAutoUpgrade,
+      ...bypassVerify,
+    })
+
+    // then
+    expect(result.ok).toBe(true)
+    expect(await readFile(join(root, 'secrets.json'), 'utf8')).toBe(secrets)
+    expect(await readFile(join(root, 'auth.json'), 'utf8')).toBe(legacy)
   })
 
   test('copies the host GitHub CLI login when the agent opts in', async () => {
