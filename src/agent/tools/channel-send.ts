@@ -56,23 +56,9 @@ export function createChannelSendTool({
     name: 'channel_send',
     label: 'Channel Send',
     description:
-      'Post a message to an external messenger channel. Specify adapter, workspace, chat, and text. ' +
-      'For Discord guild channels, workspace is the guild id; for Slack team channels, workspace is ' +
-      'the team id (e.g. "T0ACME"). For DMs on either platform, workspace is the literal "@dm". ' +
-      'To direct-message a person, pass their platform user id as `user` instead of `workspace`/`chat`: the runtime ' +
-      'finds or opens the DM conversation, even one that never existed, and the receipt names its chat id. Find the ' +
-      "user id from the message author, the conversation's participants, or `channel_read` membership. Never put a " +
-      'user id in `chat`; `chat` is always a conversation id. ' +
-      'On failure (no adapter registered, or the adapter-level send failed), the call returns ' +
-      '{ ok: false, error }. On success it returns { ok: true } and, when reported, `messageId` ' +
-      '(an adapter-reported id of a posted message) and `messageIds` (reported posted-message ids in ' +
-      'send order). To continue the same conversation, reuse its existing `thread`/root coordinates ' +
-      'or use `channel_reply`. A returned id starts a thread only where the adapter accepts a message ' +
-      'id as `thread` (e.g. a new top-level Slack post); other adapters use different thread ids. ' +
-      'Some adapters do not report ids. ' +
-      'For work belonging to another conversation, prefer channel_session_search and channel_handoff so its live ' +
-      'owning session answers with current context. Post there directly only when no live session owns it and ' +
-      '`channel_read` of that conversation is allowed for this speaker; otherwise use the handoff path.',
+      'Post to an external conversation. Choose `adapter` and a conversation or DM target. Use `channel_reply` for this conversation. ' +
+      'Receipts name the target and available `messageId`/`messageIds` in send order. Reuse existing thread coordinates; a posted ID starts a thread only on adapters that accept it, such as Slack, not Discord. ' +
+      'For work elsewhere, prefer `channel_session_search` then `channel_handoff` when available. Post directly only if no live session owns it and the speaker may read it.',
     parameters: Type.Object({
       adapter: Type.Union(
         ADAPTER_IDS.map((a) => Type.Literal(a)),
@@ -95,7 +81,7 @@ export function createChannelSendTool({
       user: Type.Optional(
         Type.String({
           description:
-            'Platform user id of a person to direct-message (e.g. a Discord user snowflake or Slack "U0USER"). The runtime resolves or opens the DM conversation. Pass either `chat` or `user`; omit `thread` with `user`.',
+            'Platform user ID, never a `chat` ID. The adapter finds or opens the DM. Pass `user` instead of `chat`; omit `thread`. Find the ID in message authors, participants, or membership.',
           minLength: 1,
         }),
       ),
@@ -109,7 +95,7 @@ export function createChannelSendTool({
       text: Type.Optional(
         Type.String({
           description:
-            'The message body. Use Discord syntax `<@USER_ID>` for Discord mentions or Slack syntax `<@USER_ID>` for Slack mentions (Slack user ids start with "U"). Optional only when `attachments` is set; one of `text` or `attachments` must be present.',
+            'Message body. Supply `text`, `attachments`, or both. For Slack or Discord mentions use `<@USER_ID>` (Slack IDs start with `U`).',
           minLength: 1,
         }),
       ),
@@ -123,21 +109,19 @@ export function createChannelSendTool({
         Type.Array(
           Type.Object({
             path: Type.String({
-              description:
-                'Absolute path inside the agent container to the file to upload (e.g. "/agent/workspace/report.pdf"). The runtime reads the file just before the API call.',
+              description: 'Absolute file path inside the agent container.',
               minLength: 1,
             }),
             filename: Type.Optional(
               Type.String({
-                description:
-                  'Filename to display in the chat. Defaults to the basename of `path`. Useful when the on-disk name carries a tempdir suffix the user should not see.',
+                description: 'Display filename. Defaults to the basename of `path`.',
                 minLength: 1,
               }),
             ),
           }),
           {
             description:
-              "Optional files to upload alongside the text. Slack: `text` is sent as the first file's caption (single Slack message). Discord: each file is uploaded individually (no caption support upstream), then `text` is posted as a separate message; uploads land in the channel root even when `thread` is set.",
+              'Attach files with or without `text`. Slack bot uses `text` as the first file caption. Discord bot uploads files to the channel root even in threads and posts `text` separately.',
             minItems: 1,
           },
         ),
@@ -145,11 +129,8 @@ export function createChannelSendTool({
       resolve_review_thread: Type.Optional(
         Type.Boolean({
           description:
-            'GitHub review threads ONLY — ignored on every other adapter and on a github send that has no `thread`. ' +
-            'Set `true` to close out a review thread you authored once you have confirmed the new commits address your concern: pass the thread\'s root comment id as `thread`, an acknowledgement (e.g. "addressed in <sha> — resolving") as `text`, and this flag. ' +
-            'This is the post-push close-out path: a `pull_request.synchronize` recheck lists your unresolved threads, and you call this once per addressed thread. ' +
-            "Safe by default — the runtime resolves BEFORE posting and ONLY if the thread's root comment is yours, refusing (and blocking the send) on a human reviewer's thread. " +
-            'REQUIRED on a github PR review-thread send that has both a `thread` and `text`: pass `false` to post your reply while keeping the thread open (not addressed, partial fix, disagreement) — omitting it there is denied. Outside that scope (no `thread`, no `text`, or a non-github adapter) it may be left unset.',
+            'On GitHub PR review-thread sends with `text`, choose `true` or `false`. Omit elsewhere. For a verified fix to your own thread, pass its root comment ID as `thread`, an acknowledgment as `text`, and `true` to resolve before posting. After `pull_request.synchronize`, do this once per addressed thread listed for recheck. Use `false` to leave a thread open. ' +
+            'Unless the matching re-review round is already complete, clear your own standing `CHANGES_REQUESTED` on this PR before resolving: submit `APPROVE` when approval is enabled, otherwise dismiss it. A comment does not clear it.',
         }),
       ),
     }),

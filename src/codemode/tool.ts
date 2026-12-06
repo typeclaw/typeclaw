@@ -69,17 +69,9 @@ export function registerCodemodeTool(options: {
       name: 'codemode',
       label: 'codemode',
       description:
-        'Run a foreground JavaScript cell in a persistent, bash-sandboxed Bun kernel. ' +
-        'Use await tool.read/grep/find/ls/bash/write/edit/web_search/web_fetch with their normal arguments, ' +
-        "parallel(thunks) (up to 8 workers), print/display(value), and text(result, maxChars = 2000) to extract a result's text. " +
-        'Tool calls return the normal content/details object; print selected text, not whole results. ' +
-        'A failed tool call (a nonzero bash exit such as git grep with no match, a missing path, a denial) resolves with isError: true and the error text; check result.isError before using a result. ' +
-        'A tool.grep with zero matches is not a failure: it returns "No matches found". ' +
-        'Only refused or unavailable tools, invalid arguments, and cancellation reject. ' +
-        'tool.grep patterns are ripgrep regex: escape ( ) [ ] and . as \\\\(, lookaround is unsupported, and literal:true matches plain text. ' +
-        'Only active tools are callable; recursion, orchestration, posting, role changes and MCP dispatch are refused. ' +
-        '30s default, 60s hard maximum; timeout kills the kernel. Output is capped at 64 KiB / 1000 lines. ' +
-        'No background cells, package installation helpers or Python. Use await import(...) for modules.',
+        'Run foreground JavaScript in a persistent, sandboxed Bun kernel. Await active `tool.*` calls with their normal arguments. Use `parallel(thunks)` (up to 8 workers) and `text(result, maxChars = 2000)`; `print` or `display` only selected output. ' +
+        'Check `result.isError` for ordinary tool failures; only refused or unavailable calls, invalid arguments, and cancellation reject. `tool.grep` returns `No matches found` on zero matches; use `literal: true` for plain text. Ripgrep regex requires escaping metacharacters and does not support lookaround. ' +
+        'No recursive calls, orchestration, posting, role changes, or MCP dispatch. Timeout defaults to 30s, caps at 60s, and resets the kernel. Load modules with `await import(...)`.',
       parameters: Type.Object({
         code: Type.String({ maxLength: CODEMODE_LIMITS.codeBytes }),
         timeoutMs: Type.Optional(Type.Integer({ minimum: 1, maximum: CODEMODE_LIMITS.maxTimeoutMs })),
