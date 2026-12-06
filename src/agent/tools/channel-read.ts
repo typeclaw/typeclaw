@@ -45,17 +45,9 @@ export function createChannelReadTool({
     name: 'channel_read',
     label: 'Channel Read',
     description:
-      'Read from an external messenger channel you are NOT necessarily engaged in. Always specify `adapter` and `workspace`. ' +
-      'Three modes:\n' +
-      '- "history": fetch recent messages from `chat` (optionally a `thread`). Returns oldest-first; pass `cursor` to page further back. Use for "check the #general messages".\n' +
-      '- "message": fetch ONE message from `chat` by `message_id`. Use for "what do you think of <message id>".\n' +
-      '- "list": discover channels/chats in `workspace` (no `chat` needed). Use when you do not yet know a chat id.\n' +
-      'For Discord guild channels, `workspace` is the guild id; for Slack team channels, `workspace` is the team id (e.g. "T0ACME"); for DMs, "@dm". ' +
-      'For KakaoTalk, `workspace` is "@kakao-dm", "@kakao-group", or "@kakao-open" (open chats). ' +
-      'On failure returns { ok: false, error }. Not every adapter supports every mode — an unsupported mode returns a not-supported error rather than throwing. ' +
-      'This is read-only. Reading a conversation other than the current one (including mode "list") requires the ' +
-      'speaker to hold `fs.see.private`; when it is denied, use channel_session_search and channel_handoff instead. ' +
-      'An access error may include an authorized handoff target.',
+      'Read an external conversation without engaging. Supply `adapter` and `workspace`. Use `history` for recent messages (oldest first; `cursor` pages backward), `message` for one message, or `list` to discover chats. ' +
+      'KakaoTalk workspaces: `@kakao-dm`, `@kakao-group`, `@kakao-open`. ' +
+      'Reading outside this conversation, including `list`, requires `fs.see.private`. If denied, use `channel_session_search` and `channel_handoff` if available; do not post there directly.',
     parameters: Type.Object({
       mode: Type.Union([Type.Literal('history'), Type.Literal('message'), Type.Literal('list')], {
         description:

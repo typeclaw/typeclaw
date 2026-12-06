@@ -55,24 +55,11 @@ export function createSkipResponseTool({
     name: 'skip_response',
     label: 'Skip Response',
     description:
-      'Decline to send a user-facing reply this turn, with a logged reason. Use this ' +
-      'instead of narrating "I have nothing to add" / "I will stay quiet" in your visible ' +
-      'response. The reason is written to host logs (visible via `typeclaw logs -f`) but ' +
-      'never delivered to the user. If you call this BEFORE sending anything this turn, it ' +
-      'commits you to silence and any later `channel_reply` / `channel_send` in the same ' +
-      'turn is rejected. If you call it AFTER a reply has already landed this turn (e.g. you ' +
-      'posted an ack and now want to wait quietly for a backgrounded subagent), it is ' +
-      'accepted as a terminal no-op: your earlier reply stands, nothing further is sent, and ' +
-      'your turn ends. Either way, call this as your terminal tool when you decide to stop ' +
-      'talking — do NOT keep sending "still working" updates. Prefer this over the ' +
-      '`NO_REPLY` text sentinel whenever you have a reason worth recording.',
+      'End this turn without sending another user-facing message. Before any send, this locks out `channel_reply` and `channel_send`; after a reply, it leaves that reply in place. Do not send more status updates. Prefer this over `NO_REPLY` to log a reason.',
     parameters: Type.Object({
       reason: Type.String({
         description:
-          'A short, operator-readable reason for skipping. Keep it under 500 characters. Examples: ' +
-          '"no new info beyond the previous reply", "user asked me to stay silent", "subagent result ' +
-          'is empty". Do NOT include secrets, private message bodies, or long chain-of-thought-style ' +
-          'reasoning — this string goes to logs.',
+          'Give a short operator-readable reason. This goes to host logs, not the user. Do not include secrets, private message bodies, or long reasoning.',
         minLength: 1,
         maxLength: REASON_MAX_CHARS,
       }),

@@ -31,18 +31,8 @@ export function createChannelEditTool({
     name: 'channel_edit',
     label: 'Channel Edit',
     description:
-      'Edit the text of a message you already posted to an external messenger channel, replacing its body in place. ' +
-      'Pass the `message_id` a prior `channel_send` returned (Slack thread ts, Discord message id), plus the same ' +
-      'adapter/workspace/chat you sent it to, and the new `text`. Use this to fix a typo, correct a wrong answer, ' +
-      'or append a result to a status message you posted earlier — not to carry on a conversation (send a new ' +
-      'message for that). Editing is supported on "slack-bot", "slack", "discord-bot", "discord", "telegram-bot", ' +
-      '"webex", "webex-bot", and "teams" (chats/DMs only — Teams team-channel posts cannot be edited); an adapter ' +
-      'that does not implement editing at all returns ' +
-      '{ ok: false, error, code: "not-supported" }. You can only edit messages YOU authored; editing someone ' +
-      'else\'s returns code "permission-denied". On success returns { ok: true }; a missing/deleted target returns ' +
-      'code "not-found". Code "adapter-unavailable" is distinct from "not-supported": the adapter DOES support ' +
-      'editing but is not currently running (e.g. it failed to start on an expired token) — re-authenticating and ' +
-      'retrying may fix it, so do not treat it as permanently unsupported.',
+      'Replace the body of your own posted message using its `message_id`, original `adapter`/`workspace`/`chat`, and new `text`. Send a new message to continue a conversation. ' +
+      'Supported: Slack, Discord, Webex (bot and user), Telegram bot, and Teams chats/DMs, not Teams team channels. Treat `adapter-unavailable` as temporary, not `not-supported`.',
     parameters: Type.Object({
       adapter: Type.Union(
         ADAPTER_IDS.map((a) => Type.Literal(a)),
