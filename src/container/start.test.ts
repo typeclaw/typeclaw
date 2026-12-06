@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { createHash } from 'node:crypto'
 import { existsSync, realpathSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile, chmod } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, writeFile, chmod } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 
 import { DEFAULT_GITHUB_EVENT_ALLOWLIST } from '@/channels/schema'
 import { ensureGitIdentity, resolveGitIdentity } from '@/git/resolve-identity'
@@ -12,7 +12,9 @@ import { buildDockerfile, BUN_BASE_IMAGE, ENTRYPOINT_SHIM_LABEL, entrypointShimH
 import { buildGitignore } from '@/init/gitignore'
 import { agentManifestsChanged, writeAgentManifestStamp } from '@/init/manifest-stamp'
 import { SESSION_TMP_ROOT } from '@/sandbox/session-tmp'
+import { SecretsBackend } from '@/secrets/storage'
 import { isWindows } from '@/shared'
+import { reconcileTypevault } from '@/typevault/lifecycle'
 
 import type { WithAgentOperationLock } from './agent-operation-lock'
 import { acquireManagedBuildCache } from './build-cache'
@@ -180,6 +182,7 @@ type ScaffoldedConfig = {
   logs?: { retentionDays?: number }
   memory?: Record<string, unknown>
   githubCli?: { importHostAuth?: boolean }
+  typevault?: { enabled?: boolean }
 }
 
 async function writeTypeclawConfig(dir: string, overrides: ScaffoldedConfig = {}): Promise<void> {
@@ -195,6 +198,7 @@ async function writeTypeclawConfig(dir: string, overrides: ScaffoldedConfig = {}
     ...(overrides.logs ? { logs: overrides.logs } : {}),
     ...(overrides.memory ? { memory: overrides.memory } : {}),
     ...(overrides.githubCli ? { githubCli: overrides.githubCli } : {}),
+    ...(overrides.typevault ? { typevault: overrides.typevault } : {}),
   }
   await writeFile(join(dir, 'typeclaw.json'), `${JSON.stringify(config, null, 2)}\n`)
 }
@@ -207,6 +211,33 @@ const deterministicAllocator = async (preferred: number): Promise<number> => (pr
 // dep installation. The default `ensureDeps` in `start()` would spawn
 // `bun install` against the tmpdir, which is irrelevant to most of these
 // tests and would slow each one by ~hundreds of ms.
+// The TypeClaw installed in the agent folder, resolving the given typevault next to it.
+async function installRuntime(dir: string, typevaultVersion: string): Promise<void> {
+  for (const [name, manifest] of [
+    ['typeclaw', { version: '0.0.0', dependencies: { typevault: typevaultVersion } }],
+    ['typevault', { version: typevaultVersion }],
+  ] as const) {
+    await mkdir(join(dir, 'node_modules', name), { recursive: true })
+    await writeFile(
+      join(dir, 'node_modules', name, 'package.json'),
+      JSON.stringify({ name, ...manifest, exports: { '.': './index.js' } }),
+    )
+    await writeFile(join(dir, 'node_modules', name, 'index.js'), 'export {}\n')
+  }
+}
+
+// Puts a vault back in the layout typevault 0.x wrote: its files at the root of
+// .typevault/, and its private state under the checkout keyed by that root.
+async function toRootLayout(dir: string): Promise<void> {
+  const vaultRoot = join(dir, '.typevault')
+  const named = join(vaultRoot, 'vaults', 'default')
+  for (const name of await readdir(named)) await rename(join(named, name), join(vaultRoot, name))
+  await rm(join(vaultRoot, 'vaults'), { recursive: true })
+  const checkouts = join(dir, '.typeclaw', 'typevault', 'config', 'typevault', 'checkouts')
+  const key = (path: string) => createHash('sha256').update(resolve(path), 'utf8').digest('hex').slice(0, 16)
+  await rename(join(checkouts, key(named)), join(checkouts, key(vaultRoot)))
+}
+
 const noEnsureDeps = async (): Promise<{ ok: true; installed: false }> => ({ ok: true, installed: false })
 const noEnsureModels = async (): Promise<void> => {}
 const noArchiveLogs = async () => ({ ok: true as const, status: 'archived' as const, path: '/archive.log' })
@@ -2169,8 +2200,8 @@ describe('start (composition)', () => {
       'lock-enter',
       'inspect',
       'config-writable',
-      'github-cli',
       'ensure-deps',
+      'github-cli',
       'migration',
       'docker-run',
       'verify',
@@ -2925,9 +2956,8 @@ process.exit(0)`,
         '{"version":2,"githubCli":{"hosts":"github.com:\\n  user: operator\\n"},"mcp":{"keep":{"accessToken":"x"}}}\n'
       await writeFile(join(root, 'secrets.json'), persisted)
       const { exec, calls } = fakeDockerExec({ imageExists: true, container: { exists: false } })
-      await chmod(root, 0o555)
 
-      // when
+      // when: the folder turns read-only once dependencies are in, right before the credential housekeeping
       let result: Awaited<ReturnType<typeof start>>
       try {
         result = await start({
@@ -2935,7 +2965,10 @@ process.exit(0)`,
           preferredHostPort: 8973,
           exec,
           allocatePort: deterministicAllocator,
-          ensureDeps: noEnsureDeps,
+          ensureDeps: async () => {
+            await chmod(root, 0o555)
+            return { ok: true, installed: false }
+          },
           autoUpgrade: noAutoUpgrade,
           ...bypassVerify,
           provisionGithubCliStore: () => ({ ok: true }),
@@ -2950,6 +2983,137 @@ process.exit(0)`,
       expect(await readFile(join(root, 'secrets.json'), 'utf8')).toBe(persisted)
     },
   )
+
+  test('leaves secrets.json alone when the agent pins a TypeClaw that cannot read the vault layout', async () => {
+    // given: vault enabled, and an installed runtime that still depends on typevault 0.x
+    await writeDockerfile(root)
+    await writePackageJson(root, { typeclaw: '0.54.0' })
+    await writeTypeclawConfig(root, { typevault: { enabled: true } })
+    const secrets = '{"version":2,"providers":{},"channels":{},"mcp":{"keep":{"accessToken":"x"}}}\n'
+    await writeFile(join(root, 'secrets.json'), secrets)
+    await installRuntime(root, '0.12.0')
+    const { exec } = fakeDockerExec({ imageExists: true, container: { exists: false } })
+    const warnings: string[] = []
+
+    // when
+    const result = await start({
+      cwd: root,
+      preferredHostPort: 8973,
+      streamOutput: false,
+      onWarning: (warning) => warnings.push(warning),
+      exec,
+      allocatePort: deterministicAllocator,
+      ensureDeps: noEnsureDeps,
+      autoUpgrade: noAutoUpgrade,
+      ...bypassVerify,
+    })
+
+    // then
+    expect(result.ok).toBe(true)
+    expect(await readFile(join(root, 'secrets.json'), 'utf8')).toBe(secrets)
+    expect(existsSync(join(root, '.typevault'))).toBe(false)
+    expect(warnings).toContainEqual(expect.stringContaining('cannot read the TypeVault layout'))
+  })
+
+  test('checks the runtime the install leaves behind, not the one installed before it', async () => {
+    // given: a compatible runtime installed now, and an install that pins the agent back to typevault 0.x
+    await writeDockerfile(root)
+    await writePackageJson(root, { typeclaw: '0.54.0' })
+    await writeTypeclawConfig(root, { typevault: { enabled: true } })
+    const secrets = '{"version":2,"providers":{},"channels":{},"mcp":{}}\n'
+    await writeFile(join(root, 'secrets.json'), secrets)
+    await installRuntime(root, '1.0.1')
+    const { exec } = fakeDockerExec({ imageExists: true, container: { exists: false } })
+
+    // when
+    const result = await start({
+      cwd: root,
+      preferredHostPort: 8973,
+      streamOutput: false,
+      onWarning: () => {},
+      exec,
+      allocatePort: deterministicAllocator,
+      ensureDeps: async () => {
+        await installRuntime(root, '0.12.0')
+        return { ok: true, installed: true }
+      },
+      autoUpgrade: noAutoUpgrade,
+      ...bypassVerify,
+    })
+
+    // then
+    expect(result.ok).toBe(true)
+    expect(await readFile(join(root, 'secrets.json'), 'utf8')).toBe(secrets)
+    expect(existsSync(join(root, '.typevault'))).toBe(false)
+  })
+
+  test('refuses to start rather than migrate a vault its pinned runtime still reads', async () => {
+    // given: secrets already in a pre-1.0 vault, a runtime that reads only that layout, and GitHub auth import off
+    await writeDockerfile(root)
+    await writePackageJson(root, { typeclaw: '0.54.0' })
+    await writeTypeclawConfig(root, { typevault: { enabled: true } })
+    await writeFile(
+      join(root, 'secrets.json'),
+      '{"version":2,"providers":{},"channels":{},"mcp":{"keep":{"accessToken":"x"}}}\n',
+    )
+    expect(await reconcileTypevault(root, true)).toEqual({ action: 'enabled' })
+    await toRootLayout(root)
+    await installRuntime(root, '0.12.0')
+    const { exec, calls } = fakeDockerExec({ imageExists: true, container: { exists: false } })
+
+    // when
+    const result = await start({
+      cwd: root,
+      preferredHostPort: 8973,
+      exec,
+      allocatePort: deterministicAllocator,
+      ensureDeps: noEnsureDeps,
+      autoUpgrade: noAutoUpgrade,
+      ...bypassVerify,
+    })
+
+    // then: nothing opened the vault, so it is still where the runtime reads it
+    expect(result).toEqual({ ok: false, reason: expect.stringContaining('pre-1.0 vault layout') })
+    expect(calls.some((call) => call.args[0] === 'run')).toBe(false)
+    expect(existsSync(join(root, '.typevault', 'owner.json'))).toBe(true)
+    expect(existsSync(join(root, '.typevault', 'vaults'))).toBe(false)
+  })
+
+  test('follows a GitHub CLI opt-out made while dependencies install', async () => {
+    // given: opted in with a persisted store, and the operator opts out during the install
+    await writeDockerfile(root)
+    await writePackageJson(root, { typeclaw: '^0.1.0' })
+    await writeTypeclawConfig(root, { githubCli: { importHostAuth: true } })
+    await writeFile(
+      join(root, 'secrets.json'),
+      '{"version":2,"githubCli":{"hosts":"github.com:\\n  user: operator\\n"}}\n',
+    )
+    const { exec } = fakeDockerExec({ imageExists: true, container: { exists: false } })
+    let provisionCalls = 0
+
+    // when
+    const result = await start({
+      cwd: root,
+      preferredHostPort: 8973,
+      exec,
+      allocatePort: deterministicAllocator,
+      ensureDeps: async () => {
+        await writeTypeclawConfig(root, { githubCli: { importHostAuth: false } })
+        return { ok: true, installed: false }
+      },
+      autoUpgrade: noAutoUpgrade,
+      ...bypassVerify,
+      provisionGithubCliStore: () => {
+        provisionCalls += 1
+        return { ok: true }
+      },
+    })
+
+    // then: the store is removed, not refreshed
+    expect(result.ok).toBe(true)
+    expect(provisionCalls).toBe(0)
+    expect(new SecretsBackend(join(root, 'secrets.json')).tryReadGithubCliSync()).toBeUndefined()
+  })
 
   test('copies the host GitHub CLI login when the agent opts in', async () => {
     await writeDockerfile(root)

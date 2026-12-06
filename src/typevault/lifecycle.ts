@@ -1,5 +1,5 @@
-import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 
 import lockfile from 'proper-lockfile'
 
@@ -22,17 +22,41 @@ export type TypevaultReconcileResult =
   | { action: 'resumed' }
   | { action: 'restored' }
   | { action: 'skipped'; warning: string }
+  | { action: 'refused'; reason: string }
 
 // Runs host-side in `typeclaw start` while the container is down, so it is
 // the only writer. Whichever side was live before the toggle wins: enabling
 // moves secrets.json into the vault (overwriting a dormant vault's stale copy),
 // disabling writes the vault's copy back. A dormant vault is resumed, never
 // re-initialized, so entries stored through the vault survive the round trip.
-export async function reconcileTypevault(agentDir: string, enabled: boolean): Promise<TypevaultReconcileResult> {
+export async function reconcileTypevault(
+  agentDir: string,
+  enabled: boolean,
+  { runtimeReadsVault = true }: { runtimeReadsVault?: boolean } = {},
+): Promise<TypevaultReconcileResult> {
   const secretsPath = join(agentDir, 'secrets.json')
   // The common case (never enabled) must not even take the lock: start runs
   // this on every launch, including agent folders it cannot write to.
   if (!enabled && !isMarkerFile(secretsPath)) return { action: 'unchanged' }
+  // Opening the vault here moves it into typevault 1.x's layout, which an older
+  // pinned runtime cannot read: leave both stores alone until the agent runs a
+  // TypeClaw that can. Disabling still restores secrets.json, so rolling back
+  // stays possible.
+  if (enabled && !runtimeReadsVault) {
+    // A vault already holding the secrets cannot be left alone: every host-side
+    // read of secrets.json (the GitHub CLI housekeeping included) opens it with
+    // this CLI's typevault and moves it out of the runtime's reach.
+    if (isMarkerFile(secretsPath)) {
+      return {
+        action: 'refused',
+        reason:
+          "this agent keeps its secrets in its TypeVault vault, and the TypeClaw installed in the agent folder reads only the pre-1.0 vault layout, which this TypeClaw would replace. Upgrade the agent's typeclaw dependency (or drop its exact pin) and run typeclaw start again, or start it with the TypeClaw version it pins.",
+      }
+    }
+    return skipped(
+      "This agent's installed TypeClaw cannot read the TypeVault layout this version writes, so secrets.json and .typevault/ were left as they are. They are reconciled on the first start after the agent runs a TypeClaw that depends on typevault 1.x.",
+    )
+  }
   const release = await lockfile.lock(secretsPath, ASYNC_LOCK_OPTIONS)
   try {
     clearLegacyDaemonClaims(agentDir)
@@ -99,6 +123,36 @@ async function disable(agentDir: string, secretsPath: string): Promise<Typevault
   }
   writeAtomic(secretsPath, text)
   return { action: 'restored' }
+}
+
+// Whether the TypeClaw installed in the agent folder, which the container runs,
+// depends on typevault and resolves a 1.x that satisfies that dependency. A
+// TypeClaw from before vault support can still resolve an unrelated typevault
+// installed beside it, an exact older pin is kept on purpose, and a folder whose
+// dependencies are not installed yet has no runtime to ask: all read as "no".
+export function agentRuntimeReadsVault(agentDir: string): boolean {
+  try {
+    const typeclawDir = realpathSync(join(agentDir, 'node_modules', 'typeclaw'))
+    const manifest = JSON.parse(readFileSync(join(typeclawDir, 'package.json'), 'utf8')) as {
+      dependencies?: Record<string, unknown>
+    }
+    const declared = manifest.dependencies?.['typevault']
+    if (typeof declared !== 'string') return false
+    const version = installedPackageVersion(Bun.resolveSync('typevault', typeclawDir), 'typevault')
+    return version !== undefined && Bun.semver.satisfies(version, declared) && Bun.semver.satisfies(version, '>=1.0.0')
+  } catch {
+    return false
+  }
+}
+
+function installedPackageVersion(entry: string, name: string): string | undefined {
+  for (let dir = dirname(entry); dirname(dir) !== dir; dir = dirname(dir)) {
+    const manifest = join(dir, 'package.json')
+    if (!existsSync(manifest)) continue
+    const parsed = JSON.parse(readFileSync(manifest, 'utf8')) as { name?: unknown; version?: unknown }
+    if (parsed.name === name) return typeof parsed.version === 'string' ? parsed.version : undefined
+  }
+  return undefined
 }
 
 function isMarkerFile(secretsPath: string): boolean {

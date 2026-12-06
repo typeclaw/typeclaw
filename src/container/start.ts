@@ -58,7 +58,7 @@ import { SecretsBackend } from '@/secrets/storage'
 import { isWindows } from '@/shared'
 import { hostLocaleIsCjk } from '@/shared/host-locale'
 import { ensureSpotlightExclusion, spotlightWarning, type SpotlightExclusionOutcome } from '@/spotlight'
-import { reconcileTypevault } from '@/typevault/lifecycle'
+import { agentRuntimeReadsVault, reconcileTypevault } from '@/typevault/lifecycle'
 
 import { type AgentOperationLease, type WithAgentOperationLock, withAgentOperationLock } from './agent-operation-lock'
 import { acquireManagedBuildCache, type ManagedBuildCacheLease } from './build-cache'
@@ -469,29 +469,6 @@ async function runStart({
       if (streamOutput) process.stderr.write(`${warning}\n`)
       else onWarning?.(warning)
     }
-    // Before anything else touches secrets.json, so the GitHub CLI refresh
-    // below already writes to whichever store this start settles on.
-    const typevaultReconcile = await reconcileTypevault(cwd, githubCliConfig.typevault.enabled)
-    if (typevaultReconcile.action === 'skipped') {
-      const warning = `TypeVault: ${typevaultReconcile.warning}`
-      if (streamOutput) process.stderr.write(`${warning}\n`)
-      else onWarning?.(warning)
-    }
-    if (!githubCliConfig.githubCli.importHostAuth) {
-      const removalFailure = removeGithubCliStore(cwd)
-      if (removalFailure !== null) return { ok: false, reason: removalFailure }
-    }
-    const githubCliWarning = githubCliConfig.githubCli.importHostAuth
-      ? await refreshGithubCliStore(
-          cwd,
-          resolveGithubCliDeniedRoots(cwd, githubCliConfig),
-          provisionGithubCliStoreForAgent,
-        )
-      : null
-    if (githubCliWarning !== null) {
-      if (streamOutput) process.stderr.write(githubCliWarning)
-      else onWarning?.(githubCliWarning.trim())
-    }
     // Never fatal: a missing or broken private Spotlight API only costs the
     // operator a warning with the manual Privacy-list fix. Dispatch on the
     // callback so standalone start/restart render it after their spinner.
@@ -669,6 +646,36 @@ async function runStart({
     if (deps.installed && (await agentManifestInputs(cwd)) === manifestInputsBefore)
       await writeAgentManifestStamp(cwd, manifestInputsBefore)
     await commitSystemFile(cwd, DEPENDENCY_FILES, upgradeCommitMessage ?? 'Update dependencies')
+    // After the install, so the runtime check sees the TypeClaw the container
+    // will load, and before anything else touches secrets.json, so the GitHub
+    // CLI housekeeping below works on whichever store this start settles on.
+    // The config is read again: the install can take long enough for an operator
+    // to change typevault or githubCli, and the housekeeping must follow that.
+    const credentialConfig = await loadTypeclawConfig(cwd)
+    const typevaultReconcile = await reconcileTypevault(cwd, credentialConfig.typevault.enabled, {
+      runtimeReadsVault: agentRuntimeReadsVault(cwd),
+    })
+    if (typevaultReconcile.action === 'refused') return { ok: false, reason: `TypeVault: ${typevaultReconcile.reason}` }
+    if (typevaultReconcile.action === 'skipped') {
+      const warning = `TypeVault: ${typevaultReconcile.warning}`
+      if (streamOutput) process.stderr.write(`${warning}\n`)
+      else onWarning?.(warning)
+    }
+    if (!credentialConfig.githubCli.importHostAuth) {
+      const removalFailure = removeGithubCliStore(cwd)
+      if (removalFailure !== null) return { ok: false, reason: removalFailure }
+    }
+    const githubCliWarning = credentialConfig.githubCli.importHostAuth
+      ? await refreshGithubCliStore(
+          cwd,
+          resolveGithubCliDeniedRoots(cwd, credentialConfig),
+          provisionGithubCliStoreForAgent,
+        )
+      : null
+    if (githubCliWarning !== null) {
+      if (streamOutput) process.stderr.write(githubCliWarning)
+      else onWarning?.(githubCliWarning.trim())
+    }
     // Probe buildx up front so the Dockerfile we write matches the builder we
     // will use. buildx present -> emit the BuildKit Dockerfile and build with
     // `docker buildx build` (fast, cache mounts honored). buildx absent -> emit
