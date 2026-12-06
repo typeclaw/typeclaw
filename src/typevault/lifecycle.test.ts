@@ -12,7 +12,7 @@ import { parseSecretsFile } from '@/secrets/schema'
 import { SecretsBackend } from '@/secrets/storage'
 
 import { isTypevaultMarker, typevaultMarkerText } from './envelope-store'
-import { reconcileTypevault } from './lifecycle'
+import { agentRuntimeReadsVault, reconcileTypevault } from './lifecycle'
 import {
   defaultVaultDir,
   readSecretsEntry,
@@ -75,6 +75,29 @@ function toRootLayout(dir: string): void {
   const key = (path: string) => createHash('sha256').update(resolve(path), 'utf8').digest('hex').slice(0, 16)
   mkdirSync(checkouts, { recursive: true })
   renameSync(join(checkouts, key(named)), join(checkouts, key(typevaultDir(dir))))
+}
+
+// The agent's installed TypeClaw, resolving the given typevault next to it.
+// `declares` is the typevault dependency in TypeClaw's own manifest (none for a
+// TypeClaw from before vault support).
+function installRuntime(dir: string, typevaultVersion: string, declares: string | null = typevaultVersion): void {
+  const typeclaw = join(dir, 'node_modules', 'typeclaw')
+  const typevault = join(dir, 'node_modules', 'typevault')
+  mkdirSync(typeclaw, { recursive: true })
+  mkdirSync(typevault, { recursive: true })
+  writeFileSync(
+    join(typeclaw, 'package.json'),
+    JSON.stringify({
+      name: 'typeclaw',
+      version: '0.0.0',
+      ...(declares === null ? {} : { dependencies: { typevault: declares } }),
+    }),
+  )
+  writeFileSync(
+    join(typevault, 'package.json'),
+    JSON.stringify({ name: 'typevault', version: typevaultVersion, exports: { '.': './index.js' } }),
+  )
+  writeFileSync(join(typevault, 'index.js'), 'export {}\n')
 }
 
 afterEach(async () => {
@@ -192,6 +215,38 @@ describe('reconcileTypevault', () => {
     expect(await readSecretsEntry(dir)).toBe(ORIGINAL)
   })
 
+  test('an agent whose installed TypeClaw cannot read the vault layout keeps secrets.json', async () => {
+    const dir = await agentWith(ORIGINAL)
+
+    const result = await reconcileTypevault(dir, true, { runtimeReadsVault: false })
+
+    expect(result).toMatchObject({
+      action: 'skipped',
+      warning: expect.stringContaining('cannot read the TypeVault layout'),
+    })
+    expect(secretsText(dir)).toBe(ORIGINAL)
+    expect(existsSync(typevaultDir(dir))).toBe(false)
+  })
+
+  test('a vault already holding the secrets is refused, not opened, under a runtime that cannot read its layout', async () => {
+    const dir = await agentWith(ORIGINAL)
+    await reconcileTypevault(dir, true)
+    const before = snapshot(typevaultDir(dir))
+
+    const result = await reconcileTypevault(dir, true, { runtimeReadsVault: false })
+
+    expect(result).toMatchObject({ action: 'refused', reason: expect.stringContaining('pre-1.0 vault layout') })
+    expect(snapshot(typevaultDir(dir))).toEqual(before)
+  })
+
+  test('disabling still restores secrets.json under a runtime that cannot read the vault layout', async () => {
+    const dir = await agentWith(ORIGINAL)
+    await reconcileTypevault(dir, true)
+
+    expect(await reconcileTypevault(dir, false, { runtimeReadsVault: false })).toEqual({ action: 'restored' })
+    expect(secretsText(dir)).toBe(ORIGINAL)
+  })
+
   test('an already-enabled agent is left as is', async () => {
     const dir = await agentWith(ORIGINAL)
     await reconcileTypevault(dir, true)
@@ -269,4 +324,27 @@ describe('reconcileTypevault', () => {
 
 test('the marker is rejected by the plain secrets.json parser, so builds without vault support fail loudly', () => {
   expect(parseSecretsFile(JSON.parse(typevaultMarkerText())).ok).toBe(false)
+})
+
+describe('agentRuntimeReadsVault', () => {
+  test('reads the typevault the installed TypeClaw resolves', async () => {
+    const current = await agentWith()
+    installRuntime(current, '1.0.1')
+    const pinned = await agentWith()
+    installRuntime(pinned, '0.12.0')
+
+    expect(agentRuntimeReadsVault(current)).toBe(true)
+    expect(agentRuntimeReadsVault(pinned)).toBe(false)
+  })
+
+  test('a TypeClaw from before vault support does not count, even with typevault 1.x installed beside it', async () => {
+    const dir = await agentWith()
+    installRuntime(dir, '1.0.1', null)
+
+    expect(agentRuntimeReadsVault(dir)).toBe(false)
+  })
+
+  test('a folder without installed dependencies has no runtime that can read the vault', async () => {
+    expect(agentRuntimeReadsVault(await agentWith())).toBe(false)
+  })
 })
