@@ -121,11 +121,12 @@ jobs:
         run: bun test --parallel --timeout 30000
 
   sandbox-install:
-    # The agent-package install regression needs the real bwrap profile, which
-    # the main job does not provision. This job installs bubblewrap, lets it
-    # create user namespaces (Ubuntu 24.04 restricts them by default), and puts
-    # bun on the sandbox's fixed PATH, then runs only that suite with
-    # TYPECLAW_REQUIRE_REAL_BWRAP=1 so a skip fails the job.
+    # The agent-package install and codemode kernel boundary suites need the
+    # real bwrap profile, which the main job does not provision. This job
+    # installs bubblewrap, lets it create user namespaces (Ubuntu 24.04
+    # restricts them by default), and puts bun on the sandbox's fixed PATH, then
+    # runs only those suites with TYPECLAW_REQUIRE_REAL_BWRAP=1 so a skip fails
+    # the job.
     name: sandbox install (real bwrap)
     runs-on: ubuntu-latest
     env:
@@ -161,6 +162,9 @@ jobs:
 
       - name: Test agent package installs under bwrap
         run: bun test --parallel src/sandbox/agent-package-install.test.ts
+
+      - name: Test the codemode kernel boundary under bwrap
+        run: bun test --parallel src/codemode/sandbox.test.ts
 
   flake-guard:
     # Contention guard. A single `bun test --parallel` run almost never

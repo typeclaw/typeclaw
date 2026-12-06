@@ -115,6 +115,9 @@ export type BashSandboxRequest = {
   // Existing files bound read-only for this call only, on top of the role's
   // writable zones (the config files when coordination failed).
   readonly readOnlyFiles?: readonly string[]
+  // Gives a root-writable role the confined agent root instead. Git-control
+  // protection and the linked-package check still follow the role.
+  readonly confineAgentRoot?: boolean
   readonly boundary?: BashSandboxBoundary
   readonly network?: SandboxNetwork
 }
@@ -176,15 +179,16 @@ export async function prepareBashSandbox(options: BashSandboxRequest): Promise<P
       dirs,
       files,
     })
-    const writableRoot = canWriteAgentRootInSandbox(permissions, origin)
-    const linkedPackage = writableRoot ? [] : symlinkedAgentPackageEntries(agentDir)
+    const rootWriteRole = canWriteAgentRootInSandbox(permissions, origin)
+    const writableRoot = options.confineAgentRoot !== true && rootWriteRole
+    const linkedPackage = rootWriteRole ? [] : symlinkedAgentPackageEntries(agentDir)
     if (linkedPackage.length > 0) {
       throw new SandboxPolicyError(
         `[TypeClaw sandbox] This command was not run: ${linkedPackage.join(', ')} at the agent root is a symlink, which can point into a folder this session can write and so change the agent's dependencies. Ask an owner or trusted session, or the operator, to replace it with the file or directory it points to.`,
       )
     }
     const baseProtectedZones =
-      writableRoot || writable.dirs.includes(join(agentDir, '.git'))
+      rootWriteRole || writable.dirs.includes(join(agentDir, '.git'))
         ? subtractMasked(await resolveProtectedZones(agentDir), { dirs, files })
         : { dirs: [], files: [] }
     // A read-only bind renders after the masks, so one on or inside a hidden
