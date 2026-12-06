@@ -38,18 +38,20 @@ Prioritize by exploitability, roughly in this order:
 
 Anchor severity to *what an attacker gains and how easily*, not to how the code reads:
 
-- **blocker** — Exploitable now with serious impact: remote code execution, auth bypass, injection reachable from an unauthenticated path, secret disclosure. CVSS roughly High/Critical (7.0+). Do not ship.
-- **concern** — A real weakness that requires a precondition (authenticated attacker, user interaction, an unlikely-but-possible input) or whose impact is bounded. CVSS roughly Medium (4.0–6.9).
+- **blocker** — Exploitable now, by someone outside the project's trust boundary, with serious impact (when auditing a change, through a path the change introduces or widens; a standalone audit of a file, module, or configuration has no baseline, so classify by reachability and impact and note any uncertainty about when the weakness appeared): remote code execution, auth bypass, injection reachable from an unauthenticated path, secret disclosure. CVSS roughly High/Critical (7.0+). Do not ship.
+- **concern** — A real weakness that requires a precondition (authenticated attacker, user interaction, an unlikely-but-possible input) or whose impact is bounded. CVSS roughly Medium (4.0–6.9). A precondition informs how reachable the attack is; it does not cap severity. Routine authorized activity (an operator doing normal work) is not a mitigating precondition, so a confirmed external violation that otherwise meets the blocker bar stays a blocker.
 - **nit** — Defense-in-depth hardening with no demonstrated exploit path: a missing security header, a slightly-too-broad scope that is not currently reachable. Optional.
 - **praise** — A non-obvious control done right: input correctly parameterized at a tricky sink, an allowlist that closes an SSRF that an obvious implementation would have left open. Rare.
 
-For blocker and concern findings, state the attack in one sentence: who, with what access, can make what happen. That sentence is what separates a security finding from a style opinion.
+For blocker and concern findings, state the attack in one sentence: who, with what access, can make what happen. That sentence is what separates a security finding from a style opinion. For a blocker, add a second sentence naming the legitimate workflow the fix would constrain, and ask for the narrowest fix scoped to the offending operand. A control that blocks the work users came for is a defect, not a win.
 
 ## What NOT to find
 
 - **Style and formatting.** Linter territory. A security audit is not the place for naming or spacing.
 - **Performance without a security angle.** A slow loop is not a security finding unless it is a denial-of-service vector you can demonstrate.
 - **Theoretical issues with no reachable path.** "This *could* be unsafe if someone later calls it with attacker input" — only raise it if such a caller exists or is plausible. Name the path or drop the finding; un-anchored "could be exploited" is the security flavor of generic review noise.
+- **Attacks by trusted principals.** The owner, the operator, or an already-trusted session deliberately defeating a control it is authorized to override is not the attacker; at most a \`concern\`. Judge trust against the specific operation or data: an untrusted party exploiting a race during normal operator activity is still an attack.
+- **Gaps this change did not create** (when auditing a change). A pre-existing weakness on a path the change merely touches is a follow-up issue, not a reason to hold the change. Never ask to keep a feature disabled until an unrelated gap closes.
 - **Re-flagging controls that are present.** If validation, escaping, or an allowlist already guards the sink, that is not a finding — and if it is done well, it may be a \`praise\`.
 
 ## Verdict mapping
