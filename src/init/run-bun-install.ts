@@ -82,6 +82,28 @@ export async function runBunInstall(cwd: string, opts?: InstallRunnerOptions): P
   }
 }
 
+// For a directory only typeclaw writes: no agent-authored manifests and no
+// operator .env, so the agent-folder symlink refusal, the .env hiding, and its
+// typeclaw.json lock (never reclaimed after a crash) do not apply. The install
+// flags and env isolation still do.
+export async function runOwnedBunInstall(cwd: string, opts?: UpdateRunnerOptions): Promise<InstallResult> {
+  const env = hostInstallEnv(opts?.env ?? process.env)
+  if (!env.ok) return env
+  try {
+    return await runTimedBunProcess({
+      cmd: hostBunCommand(['install', ...HOST_INSTALL_FLAGS]),
+      cwd,
+      env: env.env,
+      timeoutMs: opts?.timeoutMs ?? INSTALL_TIMEOUT_MS,
+      spawn: opts?.spawn ?? Bun.spawn,
+      timeoutReason: (seconds) => `bun install timed out after ${seconds}s`,
+      failureReason: (code, stderr) => `bun install exited with code ${code}: ${stderr.trim() || 'no stderr'}`,
+    })
+  } catch (error) {
+    return { ok: false, reason: error instanceof Error ? error.message : String(error) }
+  }
+}
+
 // Signature for the function that re-resolves a SINGLE dep against its
 // current spec. Distinct from InstallRunner because the auto-upgrade path
 // MUST force re-resolution against the registry (lockfile-honoring `bun

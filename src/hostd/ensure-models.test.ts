@@ -5,7 +5,16 @@ import { join } from 'node:path'
 
 import { waitFor } from '@/test-helpers/wait-for'
 
+import type { TransformersHost } from './models'
+
 type PipelineCall = { model: string; options: Record<string, unknown> | undefined }
+
+// Pinned off darwin-x64 so the mocked transformers below is the one loaded on every dev machine.
+const BUNDLED_TRANSFORMERS_HOST: TransformersHost = {
+  platform: 'linux',
+  arch: 'x64',
+  install: async () => ({ ok: false, reason: 'not used off darwin-x64' }),
+}
 
 const pipelineCalls: PipelineCall[] = []
 let releasePipeline: (() => void) | null = null
@@ -39,7 +48,7 @@ describe('ensureModels', () => {
   test('concurrent callers share one model provisioning call', async () => {
     const { ensureModels } = await import('./models')
 
-    const callers = Array.from({ length: 8 }, () => ensureModels())
+    const callers = Array.from({ length: 8 }, () => ensureModels(BUNDLED_TRANSFORMERS_HOST))
     await waitFor(() => pipelineCalls.length === 1)
     releasePipeline?.()
     await Promise.all(callers)
