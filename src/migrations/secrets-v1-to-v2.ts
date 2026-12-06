@@ -1,5 +1,5 @@
 import { chmodSync, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 
 import lockfile from 'proper-lockfile'
 
@@ -91,12 +91,15 @@ function seedTargetIfAbsent(targetPath: string): void {
 function resolvePrecedenceUnderLock(legacyPath: string, targetPath: string): void {
   if (!existsSync(legacyPath)) return
 
+  // Both files are read before either is touched, so an unreadable one fails
+  // the migration with both left in place.
+  const targetEmpty = isEmptyEnvelope(targetPath)
   if (isDroppableLegacyFile(legacyPath)) {
     unlinkSync(legacyPath)
     return
   }
 
-  if (isEmptyEnvelope(targetPath)) {
+  if (targetEmpty) {
     renameWithRaceFallback(legacyPath, targetPath)
     chmodSync(targetPath, FILE_MODE)
     return
@@ -233,9 +236,7 @@ function isEmptyEnvelope(path: string): boolean {
   const parsed = readJsonOrNull(path)
   if (parsed === undefined) return true
   if (parsed === null) return false
-  const result = parseSecretsFile(parsed)
-  if (!result.ok) return false
-  return Object.keys(result.file.providers).length === 0 && Object.keys(result.file.channels).length === 0
+  return parseSecretsFile(parsed).ok && holdsNoCredentials(parsed)
 }
 
 // True only when a legacy auth.json carries nothing worth keeping, so dropping
@@ -248,19 +249,33 @@ function isDroppableLegacyFile(path: string): boolean {
   const parsed = readJsonOrNull(path)
   if (parsed === undefined) return true
   if (parsed === null) return false
-  const v2 = parseSecretsFile(parsed)
-  if (!v2.ok) return false
-  return Object.keys(v2.file.providers).length === 0 && Object.keys(v2.file.channels).length === 0
+  return parseSecretsFile(parsed).ok && holdsNoCredentials(parsed)
+}
+
+// Every field besides the envelope's own header must be an empty object:
+// mcp, githubCli and any field this version does not know may hold
+// credentials, so they make a file non-empty rather than being ignored.
+function holdsNoCredentials(parsed: unknown): boolean {
+  if (typeof parsed !== 'object' || parsed === null) return false
+  return Object.entries(parsed).every(
+    ([key, value]) =>
+      key === '$schema' ||
+      key === 'version' ||
+      (typeof value === 'object' && value !== null && !Array.isArray(value) && Object.keys(value).length === 0),
+  )
 }
 
 // undefined = file missing/blank (treat as empty); null = present but invalid
-// JSON (treat as "has content we can't safely drop").
+// JSON (treat as "has content we can't safely drop"). Any other read error
+// throws, so the migration fails with both files left in place: a file this
+// user cannot read may still hold credentials.
 function readJsonOrNull(path: string): unknown {
   let raw: string
   try {
     raw = readFileSync(path, 'utf8')
-  } catch {
-    return undefined
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+    throw new Error(`cannot read ${basename(path)}: ${err instanceof Error ? err.message : String(err)}`)
   }
   if (raw.trim() === '') return undefined
   try {

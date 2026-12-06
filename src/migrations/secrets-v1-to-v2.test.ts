@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs'
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -314,3 +314,76 @@ describe('migrateSecretsV1ToV2 — concurrency', () => {
     expect(readFileSync(join(dir, 'secrets.json'), 'utf8')).toBe(before)
   })
 })
+
+describe('migrateSecretsV1ToV2 — credentials beyond providers and channels', () => {
+  const legacy = { version: 1, llm: {}, channels: { 'discord-bot': { DISCORD_BOT_TOKEN: 'd' } } }
+
+  test.each([
+    ['mcp', { mcp: { server: { accessToken: 'x' } } }],
+    ['githubCli', { githubCli: { hosts: 'github.com:\n  user: someone\n' } }],
+  ])('a secrets.json holding only %s credentials is not overwritten by auth.json', (_name, extra) => {
+    const target = { version: 2, providers: {}, channels: {}, ...extra }
+    writeSecrets('auth.json', legacy)
+    writeSecrets('secrets.json', target)
+
+    expect(() => migrateSecretsV1ToV2(dir)).toThrow(/Both auth.json and a non-empty secrets.json/)
+
+    expect(readSecrets()).toEqual(target)
+    expect(readSecrets('auth.json')).toEqual(legacy)
+  })
+
+  test('an auth.json holding only mcp credentials is not dropped in favor of secrets.json', () => {
+    const legacyMcp = { version: 2, providers: {}, channels: {}, mcp: { server: { accessToken: 'x' } } }
+    writeSecrets('auth.json', legacyMcp)
+    writeSecrets('secrets.json', {
+      version: 2,
+      providers: { a: { type: 'api_key', key: { value: 'k' } } },
+      channels: {},
+    })
+
+    expect(() => migrateSecretsV1ToV2(dir)).toThrow(/Both auth.json and a non-empty secrets.json/)
+
+    expect(readSecrets('auth.json')).toEqual(legacyMcp)
+  })
+})
+
+// File permissions are how this makes a file unreadable; Windows and root ignore them.
+describe.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+  'migrateSecretsV1ToV2 — unreadable files',
+  () => {
+    const legacy = { version: 1, llm: {}, channels: { 'discord-bot': { DISCORD_BOT_TOKEN: 'd' } } }
+
+    test('a blank auth.json is not dropped while secrets.json cannot be read', () => {
+      writeFileSync(join(dir, 'auth.json'), '')
+      writeSecrets('secrets.json', { version: 2, providers: {}, channels: {} })
+      chmodSync(join(dir, 'secrets.json'), 0o000)
+
+      try {
+        expect(() => migrateSecretsV1ToV2(dir)).toThrow(/cannot read/)
+      } finally {
+        chmodSync(join(dir, 'secrets.json'), 0o600)
+      }
+
+      expect(existsSync(join(dir, 'auth.json'))).toBe(true)
+    })
+
+    test.each(['auth.json', 'secrets.json'])('an unreadable %s fails the migration and both files stay', (name) => {
+      writeSecrets('auth.json', legacy)
+      writeSecrets('secrets.json', { version: 2, providers: {}, channels: {} })
+      const before = {
+        auth: readFileSync(join(dir, 'auth.json'), 'utf8'),
+        secrets: readFileSync(join(dir, 'secrets.json'), 'utf8'),
+      }
+      chmodSync(join(dir, name), 0o000)
+
+      try {
+        expect(() => migrateSecretsV1ToV2(dir)).toThrow(/cannot read/)
+      } finally {
+        chmodSync(join(dir, name), 0o600)
+      }
+
+      expect(readFileSync(join(dir, 'auth.json'), 'utf8')).toBe(before.auth)
+      expect(readFileSync(join(dir, 'secrets.json'), 'utf8')).toBe(before.secrets)
+    })
+  },
+)
