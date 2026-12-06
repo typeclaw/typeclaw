@@ -1,4 +1,5 @@
 import { CodemodeCell, type CodemodeDispatch } from './cell'
+import { trackLiveCodemodeKernel } from './live-kernels'
 import { KernelProcess, type KernelLaunch } from './process'
 import { CODEMODE_LIMITS, CodemodeError } from './protocol'
 
@@ -16,7 +17,7 @@ export type CodemodeResult = {
 // rechecks bash's live masks and environment; changed authority loses bindings
 // rather than reusing a kernel with an earlier principal's capabilities.
 export class CodemodeKernel {
-  private worker: { process: KernelProcess; launch: KernelLaunch } | undefined
+  private worker: { process: KernelProcess; launch: KernelLaunch; untrack: () => void } | undefined
   private active: CodemodeCell | undefined
   private controller: AbortController | undefined
   private idle: ReturnType<typeof setTimeout> | undefined
@@ -85,7 +86,7 @@ export class CodemodeKernel {
             if (this.worker?.process === process) this.active?.completed.reject(error)
           },
         })
-        this.worker = { process, launch }
+        this.worker = { process, launch, untrack: trackLiveCodemodeKernel(() => this.stopForRelinkedConfig()) }
       } else {
         await launch.cleanup()
       }
@@ -158,12 +159,24 @@ export class CodemodeKernel {
     await this.disposal
   }
 
+  // stopWorker detaches the worker before it exits, so its exit no longer
+  // fails the active cell; settle that cell here. Its own tool.bash may be the
+  // call that relinked the file.
+  private async stopForRelinkedConfig(): Promise<void> {
+    this.active?.completed.reject(
+      new CodemodeError('closed', 'a managed config file became a symlink; codemode kernel stopped and bindings lost'),
+    )
+    await this.stopWorker()
+  }
+
   private async stopWorker(): Promise<void> {
     const worker = this.worker
     this.worker = undefined
     if (worker === undefined) return await this.stopping
     worker.process.stop()
-    const stopped = worker.process.exited.then(worker.launch.cleanup)
+    // Stays registered until it has exited, so a recheck that overlaps an idle
+    // stop or disposal still waits for this exit.
+    const stopped = worker.process.exited.then(worker.launch.cleanup).finally(worker.untrack)
     this.stopping = Promise.all([this.stopping, stopped]).then(() => {})
     await this.stopping
   }

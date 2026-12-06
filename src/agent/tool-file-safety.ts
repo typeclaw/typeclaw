@@ -25,6 +25,7 @@ import {
   createPrivateSurfaceReadIdentityVerifier,
   type PrivateSurfaceIdentityVerifier,
 } from '@/bundled-plugins/security/policies/private-surface-read'
+import { stopLiveCodemodeKernels } from '@/codemode/live-kernels'
 import {
   closeConfigWindow,
   configRecoveryGuards,
@@ -1177,6 +1178,9 @@ export async function recheckManagedConfigAfterBash(
 ): Promise<string[]> {
   const notices: string[] = []
   try {
+    if ([...snapshot.files].some(([destination, before]) => becameSymlink(destination, before.identity))) {
+      await stopLiveCodemodeKernels()
+    }
     for (const [destination, before] of snapshot.files) {
       // A window in recovery is re-checked even when this call left the file
       // alone, so a call that runs once the file is readable can verify it.
@@ -1406,6 +1410,13 @@ function statIdentity(destination: string, follow: boolean): ConfigFileIdentity 
   } catch {
     return undefined
   }
+}
+
+function becameSymlink(destination: string, before: CallIdentity): boolean {
+  const after = statIdentity(destination, false)
+  const sameEntry =
+    before.link !== undefined && after !== undefined && before.link.dev === after.dev && before.link.ino === after.ino
+  return !sameEntry && lstatSync(destination, { throwIfNoEntry: false })?.isSymbolicLink() === true
 }
 
 function sameCallIdentity(a: CallIdentity, b: CallIdentity): boolean {

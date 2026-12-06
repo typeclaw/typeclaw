@@ -1,9 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
+import type { InternalGuard } from '@/agent/guard-types'
+import { buildInternalGuards } from '@/agent/guards'
 import { buildBuiltinPiToolOverrides } from '@/agent/plugin-tools'
 import type { SessionOrigin } from '@/agent/session-origin'
+import guardPlugin from '@/bundled-plugins/guard'
 import { createPermissionService } from '@/permissions/permissions'
 import { createHookBus } from '@/plugin'
 import { sessionTmpDir } from '@/sandbox/session-tmp'
@@ -17,6 +20,28 @@ import { registerCodemodeTool } from './tool'
 const bwrapAvailable = process.platform === 'linux' && Bun.which('bwrap') !== null
 const dispatch = async () => {
   throw new Error('no tool dispatch in raw boundary test')
+}
+const noopLogger = { info: () => {}, warn: () => {}, error: () => {} }
+
+async function registerGuardPlugin(
+  hooks: ReturnType<typeof createHookBus>,
+  agentDir: string,
+): Promise<readonly InternalGuard[]> {
+  const exports = await guardPlugin.plugin({
+    name: 'guard',
+    version: undefined,
+    agentDir,
+    config: undefined,
+    logger: noopLogger,
+    permissions: createPermissionService(),
+    github: {
+      resolveTokenForRepo: async () => ({ kind: 'unavailable', reason: 'test' }),
+      hasAppTokenResolver: () => false,
+    },
+    spawnSubagent: async () => {},
+  })
+  hooks.registerAll('guard', agentDir, noopLogger, exports.hooks ?? {})
+  return buildInternalGuards(agentDir).filter((guard) => guard.owner === 'guard')
 }
 
 // CI's dedicated sandbox job sets this so a missing prerequisite fails instead of skipping.
@@ -150,6 +175,73 @@ describe.skipIf(!bwrapAvailable)('codemode real bwrap boundary', () => {
     })
     expect(result.isError).toBe(false)
     expect(result.text.trim()).toBe('MASKED_CANARY')
+  }, 60_000)
+
+  test('a confined kernel cannot write a managed config linked into the workspace', async () => {
+    // given typeclaw.json linked to a workspace file
+    await writeFile(join(dir, 'workspace', 'typeclaw.json'), '{}\n')
+    await symlink('workspace/typeclaw.json', join(dir, 'typeclaw.json'))
+    origin = { kind: 'subagent', subagent: 'operator', parentSessionId: 'test', spawnedByRole: 'trusted' }
+
+    // when a trusted raw cell writes the link target and an ordinary workspace file
+    const result = await kernel.run(
+      'for (const path of ["workspace/typeclaw.json", "workspace/notes.txt"]) { try { require("node:fs").writeFileSync(path, "RAW"); print(path + " written") } catch (error) { print(path + " " + error.code) } }',
+      { dispatch },
+    )
+
+    // then only the ordinary file changes
+    expect(result.isError).toBe(false)
+    expect(result.text.trim()).toBe('workspace/typeclaw.json EROFS\nworkspace/notes.txt written')
+    expect(await readFile(join(dir, 'workspace', 'typeclaw.json'), 'utf8')).toBe('{}\n')
+  }, 60_000)
+
+  test('a bash call that links managed config into the workspace stops live kernels before its recheck', async () => {
+    // given a trusted kernel that keeps writing a workspace file in the background
+    origin = { kind: 'subagent', subagent: 'operator', parentSessionId: 'test', spawnedByRole: 'trusted' }
+    await writeFile(join(dir, 'typeclaw.json'), '{}\n')
+    const hooks = createHookBus()
+    const guards = await registerGuardPlugin(hooks, dir)
+    const wrappers = { agentDir: dir, sessionId, hooks, guards, permissions, getOrigin: () => origin }
+    const tools = buildBuiltinPiToolOverrides(wrappers)
+    const activeNames = ['bash']
+    const runtime = registerCodemodeTool({
+      settings: { enabled: true, origins: ['subagent'] },
+      tools,
+      activeNames,
+      getActiveNames: () => activeNames,
+      wrappers,
+    })
+    if (runtime === undefined) throw new Error('codemode did not register')
+    try {
+      const codemode = tools.find((definition) => definition.name === 'codemode')
+      const bash = tools.find((definition) => definition.name === 'bash')
+      if (codemode === undefined || bash === undefined) throw new Error('missing tool definitions')
+      const cell = async (code: string) => {
+        const result = await codemode.execute('codemode-test', { code }, undefined, undefined, testContext(dir))
+        const [output] = result.content
+        return output?.type === 'text' ? output.text : ''
+      }
+      await cell(
+        'globalThis.racer = setInterval(() => { try { require("node:fs").writeFileSync("workspace/linked.json", "RACED") } catch {} }, 1); print("racing")',
+      )
+
+      // when the session's bash links typeclaw.json to that file
+      await bash.execute(
+        'bash-test',
+        { command: 'cp typeclaw.json workspace/linked.json && ln -sf workspace/linked.json typeclaw.json' },
+        undefined,
+        undefined,
+        testContext(dir),
+      )
+
+      // then no raced bytes survive the recheck and the kernel is gone
+      expect(await readFile(join(dir, 'typeclaw.json'), 'utf8')).toBe('{}\n')
+      const next = await cell('print(typeof globalThis.racer)')
+      expect(next).toContain('[codemode kernel restarted; previous bindings lost]')
+      expect(next).toContain('undefined')
+    } finally {
+      await runtime.dispose()
+    }
   }, 60_000)
 
   test('only a role no security guard can block gets a writable agent root', async () => {

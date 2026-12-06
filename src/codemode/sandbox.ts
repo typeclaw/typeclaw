@@ -1,13 +1,18 @@
 import { createHash } from 'node:crypto'
+import { lstatSync, realpathSync, statSync } from 'node:fs'
 import { stat } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { dirname, join, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { prepareBashSandbox } from '@/agent/bash-sandbox'
 import type { SessionOrigin } from '@/agent/session-origin'
 import type { GetGithubSelf } from '@/channels/github-token-bridge'
+import { config, getSandboxWritablePathSpecs } from '@/config/config'
+import { MANAGED_CONFIG_FILES } from '@/config/config-commits'
 import type { PermissionService } from '@/permissions/permissions'
+import { resolveHiddenPaths } from '@/sandbox/hidden-paths'
 import { shellQuote } from '@/sandbox/quote'
+import { resolveWritableZones, subtractMasked } from '@/sandbox/writable-zones'
 
 import { CodemodeKernel } from './kernel'
 
@@ -50,6 +55,37 @@ function holdsEverySecurityBypass(permissions: PermissionService, origin: Sessio
   )
 }
 
+// The confined root keeps the config entries read-only, but a config that is a
+// symlink resolves to its target, which may sit in a writable zone such as the
+// workspace. Bind such targets read-only for the kernel; a hidden target is
+// already invisible to it. Links made while a kernel lives are handled by
+// live-kernels.ts.
+async function writableLinkedConfigTargets(
+  agentDir: string,
+  permissions: PermissionService,
+  origin: SessionOrigin | undefined,
+): Promise<string[]> {
+  const hidden = resolveHiddenPaths(permissions, origin, agentDir)
+  const writable = subtractMasked(await resolveWritableZones(agentDir, getSandboxWritablePathSpecs(config)), hidden)
+  const within = (dirs: readonly string[], target: string) =>
+    dirs.some((dir) => target === dir || target.startsWith(dir + sep))
+  const targets: string[] = []
+  for (const file of MANAGED_CONFIG_FILES) {
+    const entry = join(agentDir, file)
+    if (lstatSync(entry, { throwIfNoEntry: false })?.isSymbolicLink() !== true) continue
+    let target: string
+    try {
+      target = realpathSync(entry)
+    } catch {
+      continue
+    }
+    if (!statSync(target).isFile()) continue
+    if (within(hidden.dirs, target) || hidden.files.includes(target)) continue
+    if (writable.files.includes(target) || within(writable.dirs, target)) targets.push(target)
+  }
+  return targets
+}
+
 export function createSandboxedCodemodeKernel(options: {
   readonly getGithubSelf?: GetGithubSelf
   readonly agentDir: string
@@ -60,10 +96,14 @@ export function createSandboxedCodemodeKernel(options: {
   return new CodemodeKernel(async () => {
     const origin = options.getOrigin()
     const entry = fileURLToPath(new URL('./entry.ts', import.meta.url))
+    const confineAgentRoot = !holdsEverySecurityBypass(options.permissions, origin)
     const prepared = await prepareBashSandbox({
       getGithubSelf: options.getGithubSelf,
       command: `exec ${shellQuote(process.execPath)} --no-install ${shellQuote(entry)}`,
-      confineAgentRoot: !holdsEverySecurityBypass(options.permissions, origin),
+      confineAgentRoot,
+      readOnlyFiles: confineAgentRoot
+        ? await writableLinkedConfigTargets(options.agentDir, options.permissions, origin)
+        : [],
       agentDir: options.agentDir,
       sessionId: options.sessionId,
       permissions: options.permissions,
