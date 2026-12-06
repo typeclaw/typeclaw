@@ -64,7 +64,7 @@
     "citty": "^0.2.2",
     "cron-parser": "^5.5.0",
     "diff": "^8.0.4",
-    "jq-wasm": "^1.1.0-jq-1.8.1",
+    "jq-wasm": "^3.0.0-jq-1.8.2",
     "jsdom": "^29.0.2",
     "proper-lockfile": "^4.1.2",
     "qrcode": "^1.5.4",
