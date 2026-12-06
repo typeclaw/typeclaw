@@ -319,7 +319,7 @@ Off switch — the broker is constructed but never opens a WS, no LISTEN gets fo
 "codemode": { "enabled": true, "origins": ["subagent", "cron"] }
 ```
 
-- `enabled` (default `true`) switches the tool on; set it to `false` to turn it off.
+- `enabled` (default `true`) switches the tool on; set it to `false` to turn it off. If `typeclaw.json` or `cron.json` is a symlink, omitting `enabled` leaves it off; set `true` to opt in.
 - `origins` limits which session kinds get it: `tui`, `channel`, `cron`, `subagent`, `system`. Omit it to allow all of them; `[]` allows none.
 - **Eligibility gate:** even when enabled, `codemode` only appears in sessions that already have unrestricted bash. A session without bash, or with a bash command fence (for example the `reviewer` subagent), never gets it.
 - **Restart-required.** The whole block is read at boot.

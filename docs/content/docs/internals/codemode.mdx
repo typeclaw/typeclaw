@@ -4,7 +4,7 @@ description: Default-on persistent JavaScript cells with the model-bash sandbox 
 icon: Code
 ---
 
-`codemode` batches independent tool calls into one model round trip and keeps intermediate results in a per-session Bun process. It is on by default; set `codemode.enabled` to `false` to turn it off.
+`codemode` batches independent tool calls into one model round trip and keeps intermediate results in a per-session Bun process. It is on by default; set `codemode.enabled` to `false` to turn it off. An agent whose `typeclaw.json` or `cron.json` is a symlink keeps it off unless `codemode.enabled` is `true`: a raw cell could write a link target that sits in a writable zone past the managed-config guards (`linkedManagedConfig` in `src/codemode/config.ts`).
 
 ## Configuration and eligibility
 

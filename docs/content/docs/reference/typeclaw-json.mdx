@@ -63,7 +63,7 @@ Boolean, default `true`, reload-safe. When enabled, a successful model bash call
 }
 ```
 
-Default: enabled. Set `enabled` to `false` to turn it off. Omitted `origins` permits `tui`, `channel`, `cron`, `subagent`, and `system`; `[]` permits none. Sessions without active bash or with a bash command policy are excluded regardless of configuration. The reviewer is therefore excluded in v1. Restart the agent after changing this block. A block still named `eval`, the field's former name, is renamed to `codemode` in place the next time TypeClaw reads the config.
+Default: enabled. Set `enabled` to `false` to turn it off. If `typeclaw.json` or `cron.json` is a symlink, it stays off unless `enabled` is set to `true`, and the runtime logs why. Omitted `origins` permits `tui`, `channel`, `cron`, `subagent`, and `system`; `[]` permits none. Sessions without active bash or with a bash command policy are excluded regardless of configuration. The reviewer is therefore excluded in v1. Restart the agent after changing this block. A block still named `eval`, the field's former name, is renamed to `codemode` in place the next time TypeClaw reads the config.
 
 See [Codemode kernel](/docs/internals/codemode) for helpers, limits, guard routing, and lifecycle.
 
