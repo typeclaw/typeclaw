@@ -87,6 +87,10 @@ export function modelsDir(): string {
   return join(homeRoot(), 'models')
 }
 
+export function intelMacTransformersDir(): string {
+  return join(homeRoot(), 'intel-mac-transformers')
+}
+
 export function buildCacheDir(): string {
   return join(homeRoot(), 'build-cache')
 }
