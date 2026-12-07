@@ -181,6 +181,9 @@ jobs:
     # Runs on PRs and main pushes. Reuses the same Bun + cache setup as `ci`.
     name: flake guard (oversubscribed parallel)
     runs-on: ubuntu-latest
+    # Backstop only: scripts/flake-guard.sh stops a hung suite at 25 minutes and
+    # prints what was still running.
+    timeout-minutes: 35
     env:
       FIREWORKS_API_KEY: dummy
     steps:
@@ -220,27 +223,20 @@ jobs:
 
       - name: Install search tools
         # Same rg/fd download race as the `ci` job; two concurrent suites make it near-certain.
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq ripgrep fd-find
+        # strace and gdb let scripts/flake-guard.sh record where a hung test worker is stuck.
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ripgrep fd-find strace gdb
 
       - name: Test under oversubscription
         # Two concurrent full suites. Each is `--parallel` (one worker per core),
         # so running two at once doubles in-flight workers vs cores — the exact
-        # starvation condition that exposes contention flakes. `wait` on both
-        # PIDs; if either exits non-zero, fail the job. The 60s timeout absorbs
-        # the slower per-test wall time under deliberate oversubscription so a
-        # failure means a genuine flake, not the contention overhead itself.
+        # starvation condition that exposes contention flakes. If either exits
+        # non-zero, the job fails. The 60s timeout absorbs the slower per-test
+        # wall time under deliberate oversubscription so a failure means a
+        # genuine flake, not the contention overhead itself. A suite that hangs
+        # past the script's wall-clock limit fails with the process tree and the
+        # test files that never reported.
         shell: bash
-        run: |
-          bun test --parallel --timeout 60000 > /tmp/flake-a.log 2>&1 &
-          pid_a=$!
-          bun test --parallel --timeout 60000 > /tmp/flake-b.log 2>&1 &
-          pid_b=$!
-          rc=0
-          wait $pid_a || rc=1
-          wait $pid_b || rc=1
-          echo '===== suite A tail ====='; tail -40 /tmp/flake-a.log
-          echo '===== suite B tail ====='; tail -40 /tmp/flake-b.log
-          exit $rc
+        run: bash scripts/flake-guard.sh
 
   windows:
     # Native-Windows host support (#899) is experimental. This single lane proves
