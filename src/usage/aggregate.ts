@@ -39,7 +39,7 @@ export async function aggregate(rows: AsyncIterable<AssistantRow>): Promise<Aggr
   const byOrigin = new Map<OriginKind, OriginUsage & { _sessionIds: Set<string> }>()
 
   for await (const row of rows) {
-    addInto(total, row)
+    addAssistantUsage(total, row)
 
     const date = isoDate(row.timestamp)
     const sessionKey = sessionIdFromBasename(row.sessionBasename)
@@ -49,7 +49,7 @@ export async function aggregate(rows: AsyncIterable<AssistantRow>): Promise<Aggr
       sessionCount: 0,
       _sessionIds: new Set<string>(),
     }
-    addInto(dayBucket, row)
+    addAssistantUsage(dayBucket, row)
     dayBucket._sessionIds.add(sessionKey)
     dayBucket.sessionCount = dayBucket._sessionIds.size
     byDay.set(date, dayBucket)
@@ -60,7 +60,7 @@ export async function aggregate(rows: AsyncIterable<AssistantRow>): Promise<Aggr
       provider: row.provider,
       model: row.model,
     }
-    addInto(modelBucket, row)
+    addAssistantUsage(modelBucket, row)
     byModel.set(modelKey, modelBucket)
 
     const sessionBucket = bySession.get(sessionKey) ?? {
@@ -73,7 +73,7 @@ export async function aggregate(rows: AsyncIterable<AssistantRow>): Promise<Aggr
       _modelSet: new Set<string>(),
       originKind: row.originKind,
     }
-    addInto(sessionBucket, row)
+    addAssistantUsage(sessionBucket, row)
     sessionBucket.firstAt = Math.min(sessionBucket.firstAt, row.timestamp)
     sessionBucket.lastAt = Math.max(sessionBucket.lastAt, row.timestamp)
     sessionBucket._modelSet.add(modelKey)
@@ -86,7 +86,7 @@ export async function aggregate(rows: AsyncIterable<AssistantRow>): Promise<Aggr
       sessionCount: 0,
       _sessionIds: new Set<string>(),
     }
-    addInto(originBucket, row)
+    addAssistantUsage(originBucket, row)
     originBucket._sessionIds.add(sessionKey)
     originBucket.sessionCount = originBucket._sessionIds.size
     byOrigin.set(row.originKind, originBucket)
@@ -112,18 +112,37 @@ function originSortIndex(kind: OriginKind): number {
   return idx === -1 ? Number.MAX_SAFE_INTEGER : idx
 }
 
-function emptyTotals(): UsageTotals {
+export function emptyTotals(): UsageTotals {
   return { messageCount: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0 }
 }
 
-function addInto(target: UsageTotals, row: AssistantRow): void {
+export function sumTotals(parts: readonly UsageTotals[]): UsageTotals {
+  const acc = emptyTotals()
+  for (const t of parts) {
+    acc.messageCount += t.messageCount
+    addInto(acc, t)
+  }
+  return acc
+}
+
+// One provider call's usage, as pi-ai reports it on an assistant message.
+export function addAssistantUsage(target: UsageTotals, usage: AssistantUsage): void {
   target.messageCount += 1
-  target.input += row.input
-  target.output += row.output
-  target.cacheRead += row.cacheRead
-  target.cacheWrite += row.cacheWrite
-  target.totalTokens += row.totalTokens
-  target.cost += row.cost
+  addInto(target, usage)
+}
+
+export type AssistantUsage = Pick<
+  AssistantRow,
+  'input' | 'output' | 'cacheRead' | 'cacheWrite' | 'totalTokens' | 'cost'
+>
+
+function addInto(target: UsageTotals, usage: AssistantUsage): void {
+  target.input += usage.input
+  target.output += usage.output
+  target.cacheRead += usage.cacheRead
+  target.cacheWrite += usage.cacheWrite
+  target.totalTokens += usage.totalTokens
+  target.cost += usage.cost
 }
 
 function isoDate(ts: number): string {
