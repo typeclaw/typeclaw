@@ -186,7 +186,7 @@ describe('tool-result-cap spill', () => {
     expect(path).toBeDefined()
     expect(text.startsWith('HEAD')).toBe(true)
     expect(text.endsWith('TAIL')).toBe(true)
-    expect(text.length).toBeLessThanOrEqual(32_768)
+    expect(text.length).toBeLessThanOrEqual(10_240)
     expect(readFileSync(join(sessionTmpDir(sessionId), path!.slice('/tmp/'.length)), 'utf8')).toBe(big)
   })
 
@@ -204,9 +204,26 @@ describe('tool-result-cap spill', () => {
       const backing = join(sessionTmpDir(sessionId), path.slice('/tmp/'.length))
       const from = `+${40_001}`
       const range = await Bun.$`tail -c ${from} ${backing} | head -c 13`.text()
-      expect(range).toBe('MIDDLE-MARKER')
+      const recovered = defaultEvent({
+        tool: 'bash',
+        sessionId,
+        callId: 'range-1',
+        result: { content: [{ type: 'text', text: range }] },
+      })
+      await after(recovered, hookCtx())
+      expect(textOf(recovered)).toBe('MIDDLE-MARKER')
+      expect(readdirSync(spillDir)).toHaveLength(1)
     },
   )
+  test('keeps the configured cap for tools other than bash and read', async () => {
+    const { after } = await hooks()
+    const text = 'x'.repeat(20_000)
+    const event = defaultEvent({ tool: 'grep', sessionId, result: { content: [{ type: 'text', text }] } })
+
+    await after(event, hookCtx())
+
+    expect(textOf(event)).toBe(text)
+  })
 
   test('does not spill a read of a spill file again', async () => {
     const { before, after } = await hooks()
@@ -226,6 +243,26 @@ describe('tool-result-cap spill', () => {
     expect(textOf(reread)).not.toContain('/tmp/tool-results/')
     expect(textOf(reread)).toContain('textMaxBytes=32768')
     expect(readdirSync(spillDir)).toHaveLength(1)
+  })
+
+  test('a read of a spill file returns a long single line whole up to the configured cap', async () => {
+    const line = `${'a'.repeat(10_000)}MIDDLE-MARKER${'b'.repeat(10_000)}`
+    const { before, after } = await hooks()
+    const transcript = defaultEvent({ tool: 'read', sessionId, result: { content: [{ type: 'text', text: line }] } })
+    await after(transcript, hookCtx())
+    expect(textOf(transcript)).not.toContain('MIDDLE-MARKER')
+    const path = /(\/tmp\/tool-results\/[0-9a-f]+\.txt)/.exec(textOf(transcript))![1]
+
+    await before({ tool: 'read', sessionId, callId: 'read-2', args: { path, offset: 1, limit: 1 } }, hookCtx())
+    const reread = defaultEvent({
+      tool: 'read',
+      sessionId,
+      callId: 'read-2',
+      result: { content: [{ type: 'text', text: line }] },
+    })
+    await after(reread, hookCtx())
+
+    expect(textOf(reread)).toBe(line)
   })
 
   test.skipIf(process.platform === 'win32')(

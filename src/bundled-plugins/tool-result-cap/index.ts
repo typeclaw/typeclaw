@@ -10,6 +10,14 @@ const DEFAULT_TEXT_MAX_BYTES = 32_768
 const MIN_IMAGE_MAX_BYTES = 1_024
 const MIN_TEXT_MAX_BYTES = 1_024
 
+// bash and read results are the bulk of replayed tool-result tokens, and with
+// the full text spilled to a file a lower cap loses nothing. Over 14 days of
+// production transcripts, 10,240 chars spilled 13% of bash and 16% of read
+// calls and cut their replayed chars by about 37-39%; at 8,192 the read spill
+// rate jumps to 22% (more follow-up reads) for about 7 more points.
+const SPILL_TOOLS_TEXT_MAX_BYTES = 10_240
+const SPILL_TOOLS = new Set(['bash', 'read'])
+
 export const toolResultCapConfigSchema = z
   .object({
     enabled: z.boolean().default(true),
@@ -45,8 +53,9 @@ export default definePlugin({
     if (!enabled) return {}
 
     const exempt = new Set(exemptTools)
-    // Reads of a spill file keep the head only, so reading one back can never
-    // spill it again.
+    // Reads of a spill file are never spilled again and keep the configured
+    // cap, so a session with read but no bash (the memory logger) still gets a
+    // long single line back whole, as it did before spilling.
     const spillReads = new Set<string>()
 
     return {
@@ -58,7 +67,10 @@ export default definePlugin({
           const readsSpill = spillReads.delete(event.callId)
           const options = {
             imageMaxBytes,
-            textMaxBytes,
+            textMaxBytes:
+              SPILL_TOOLS.has(event.tool) && !readsSpill
+                ? Math.min(textMaxBytes, SPILL_TOOLS_TEXT_MAX_BYTES)
+                : textMaxBytes,
             exemptTools: exempt,
           }
           const original = [...event.result.content]
