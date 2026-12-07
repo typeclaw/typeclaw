@@ -9,6 +9,7 @@ import type { HookBus } from '@/plugin'
 import type { Stream, Unsubscribe } from '@/stream'
 
 import { applyTurnThinkingLevel } from './attention-escalation'
+import type { BackgroundBashWiring } from './background-bash'
 import { type AgentSession, createSession, type PluginSessionWiring } from './index'
 import { resolveFallbackChain } from './model-fallback'
 import { applyModelRuntimeOverrides } from './model-overrides'
@@ -222,14 +223,17 @@ export type CreateSessionForSubagentOptions = {
   profileOverride?: string
   // Resolved only by invokeSubagent's trusted runSession closure.
   systemPromptOverride?: string
+  // Lets the subagent's bash run in the background; the returned session then
+  // carries a drain so the runner delivers those completions before it reports.
+  backgroundBash?: BackgroundBashWiring
 }
 export type CreateSessionForSubagent = (
   subagent: Subagent<any>,
   options?: CreateSessionForSubagentOptions,
 ) => Promise<AgentSession | CreateSessionForSubagentResult>
 
-export const defaultCreateSessionForSubagent: CreateSessionForSubagent = (subagent, options) =>
-  createSession({
+export const defaultCreateSessionForSubagent: CreateSessionForSubagent = async (subagent, options) => {
+  const session = await createSession({
     getGithubSelf: options?.getGithubSelf,
     systemPromptOverride: options?.systemPromptOverride ?? subagent.systemPrompt,
     origin: {
@@ -249,7 +253,12 @@ export const defaultCreateSessionForSubagent: CreateSessionForSubagent = (subage
     ...(subagent.thinkingLevel !== undefined ? { thinkingLevel: subagent.thinkingLevel } : {}),
     ...(subagent.toolResultBudget !== undefined ? { toolResultBudget: subagent.toolResultBudget } : {}),
     ...(subagent.bashPolicy !== undefined ? { bashPolicy: subagent.bashPolicy } : {}),
+    ...(options?.backgroundBash !== undefined ? { backgroundBash: options.backgroundBash } : {}),
   })
+  const sessionId = options?.plugins?.sessionId
+  if (options?.backgroundBash === undefined || sessionId === undefined) return session
+  return { session, backgroundDrain: { ...options.backgroundBash, sessionId } }
+}
 
 type NormalizedSubagentSession = {
   session: AgentSession

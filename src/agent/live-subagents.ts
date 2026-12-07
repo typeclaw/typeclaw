@@ -17,6 +17,8 @@ export type SubagentCompletion = {
   // Settled by work-key cancellation: its work was invalidated, not failed.
   cancelled?: boolean
   durationMs: number
+  // Background bash only: the shell's exit code, absent when it was killed or timed out.
+  exitCode?: number
 }
 
 export type LiveSubagent = {
@@ -39,6 +41,9 @@ export type LiveSubagent = {
   // the parent's drain); foreground spawns return their result inline as the
   // tool result, so the drain MUST NOT re-prompt for them. See runSubagentDrain.
   background?: boolean
+  // Set for a background bash job (src/agent/background-bash.ts), which has no
+  // child session: its reminder carries the exit code and output tail instead.
+  backgroundBash?: { command: string; logPath: string }
   startedAt: number
   // The subagent's declared `timeoutMs`, after which it settles itself as
   // failed. A parent drain waits at least this long before abandoning it.

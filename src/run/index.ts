@@ -701,6 +701,7 @@ async function startAgentRuntime(
               allowBackgroundFromSubagent,
             }
           : {}),
+        backgroundBash: { liveRegistry: liveSubagentRegistry, stream },
         ...(resolveSubagentProfile(entry.pluginSubagent, subagentOptions) !== undefined
           ? { profile: resolveSubagentProfile(entry.pluginSubagent, subagentOptions) }
           : {}),
@@ -731,9 +732,9 @@ async function startAgentRuntime(
         agentDir: cwd,
         origin,
         getTranscriptPath: () => sessionManager.getSessionFile(),
-        ...(allowBackgroundFromSubagent
-          ? { backgroundDrain: { stream, sessionId, liveRegistry: liveSubagentRegistry } }
-          : {}),
+        // Every plugin subagent can run bash in the background, so every one
+        // drains its background children before it reports.
+        backgroundDrain: { stream, sessionId, liveRegistry: liveSubagentRegistry },
       }
     }
     // Non-plugin (built-in) subagents — general/explore/scout/memory-logger/
@@ -760,6 +761,7 @@ async function startAgentRuntime(
       // applyTmpPathRedirect) stays off and the subagent would get the injected
       // token but no role-derived sandboxing.
       permissions: pluginsLoaded.permissions,
+      backgroundBash: { liveRegistry: liveSubagentRegistry, stream },
     })
   }
 
