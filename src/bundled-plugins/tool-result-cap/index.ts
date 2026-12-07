@@ -79,10 +79,13 @@ export default definePlugin({
         },
         'tool.after': async (event) => {
           const readsSpill = spillReads.delete(event.callId)
+          // A thrown result is stored from its text alone, so the original kept
+          // in `details` would be lost: keep the configured cap, head only.
+          const keepConfiguredCap = readsSpill || event.isError === true
           const options = {
             imageMaxBytes,
             textMaxBytes:
-              SPILL_TOOLS.has(event.tool) && !readsSpill
+              SPILL_TOOLS.has(event.tool) && !keepConfiguredCap
                 ? Math.min(textMaxBytes, SPILL_TOOLS_TEXT_MAX_BYTES)
                 : textMaxBytes,
             exemptTools: exempt,
@@ -91,7 +94,7 @@ export default definePlugin({
           const writes: Promise<void>[] = []
           let stats = capToolResult(event.tool, event.result, {
             ...options,
-            ...(readsSpill
+            ...(keepConfiguredCap
               ? {}
               : {
                   spill: (text: string) => {

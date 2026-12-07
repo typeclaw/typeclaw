@@ -190,6 +190,22 @@ describe('tool-result-cap spill', () => {
     expect(readFileSync(join(sessionTmpDir(sessionId), path!.slice('/tmp/'.length)), 'utf8')).toBe(big)
   })
 
+  test('a thrown bash result keeps its middle up to the configured cap and is not spilled', async () => {
+    const output = `${'a'.repeat(10_000)}MIDDLE-MARKER${'b'.repeat(10_000)}`
+    const { after } = await hooks()
+    const event = defaultEvent({
+      tool: 'bash',
+      sessionId,
+      isError: true,
+      result: { content: [{ type: 'text', text: output }] },
+    })
+
+    await after(event, hookCtx())
+
+    expect(textOf(event)).toBe(output)
+    expect(existsSync(spillDir)).toBe(false)
+  })
+
   test('keeps the spilled text up to the configured cap in details for transcript readers', async () => {
     const { after } = await hooks()
     const event = defaultEvent({
