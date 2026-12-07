@@ -3,9 +3,9 @@ import type { Stream, Unsubscribe } from '@/stream'
 import type { LiveSubagent, LiveSubagentRegistry } from './live-subagents'
 import { parseSubagentCompletedPayload, renderSubagentCompletionReminder } from './subagent-completion-reminder'
 
-// Presence of this capability is the single signal that background spawning is
-// permitted from a subagent (see the spawn_subagent guard); absence keeps the
-// subagent a one-shot leaf. It carries everything the drain needs: the shared
+// Presence of this capability makes the subagent runner wait for the session's
+// background children (spawned subagents, background bash) and deliver their
+// completions before it reports. It carries everything the drain needs: the shared
 // Stream to listen on, the subagent's own sessionId to filter completions by,
 // and the registry that is the source of truth for child state.
 export type SubagentBackgroundDrain = {
@@ -184,6 +184,15 @@ function collectPendingReminders(drain: SubagentBackgroundDrain, delivered: Set<
       ...(completion?.error !== undefined ? { error: completion.error } : {}),
       ...(hasRecoverableOutput ? { hasRecoverableOutput: true } : {}),
       ...(completion?.cancelled === true ? { cancelled: true } : {}),
+      ...(child.backgroundBash !== undefined
+        ? {
+            backgroundBash: {
+              ...child.backgroundBash,
+              output: completion?.finalMessage ?? '',
+              ...(completion?.exitCode !== undefined ? { exitCode: completion.exitCode } : {}),
+            },
+          }
+        : {}),
     })
     pending.push({ taskId: child.taskId, text })
   }

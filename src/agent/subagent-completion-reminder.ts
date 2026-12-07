@@ -19,7 +19,23 @@ export type CompletionReminderArgs = {
   cancelled?: boolean
   channel?: boolean
   adapter?: string
+  backgroundBash?: BackgroundBashCompletion
 }
+
+// A background bash job's result rides the reminder itself (bounded output
+// tail), so the session needs no follow-up call to see how the process ended.
+export type BackgroundBashCompletion = {
+  command: string
+  logPath: string
+  output: string
+  exitCode?: number
+}
+
+const BASH_CHANNEL_NUDGE =
+  'This reminder is a system message, not a user inbound. If a user is waiting on this result, report it via ' +
+  '`channel_reply`; otherwise end the turn with `skip_response`.'
+
+const COMMAND_PREVIEW_CHARS = 200
 
 // A cancelled child is not a failure to recover: its work was invalidated (a
 // drafted PR, for one), so retrying it or posting its result would be wrong.
@@ -53,6 +69,7 @@ const GITHUB_REVIEW_NUDGE =
 
 export function renderSubagentCompletionReminder(args: CompletionReminderArgs): string {
   const durationStr = formatReminderDuration(args.durationMs)
+  if (args.backgroundBash !== undefined) return renderBackgroundBashReminder(args, args.backgroundBash, durationStr)
   if (args.cancelled === true) {
     return (
       `<system-reminder>\n` +
@@ -84,6 +101,27 @@ export function renderSubagentCompletionReminder(args: CompletionReminderArgs): 
     `${recoveryHint}If this work was tracked in your todo list, ` +
     `keep the item pending (or add a recovery item) via todo_write so it is not ` +
     `dropped.${channelTail}\n` +
+    `</system-reminder>`
+  )
+}
+
+function renderBackgroundBashReminder(
+  args: CompletionReminderArgs,
+  bash: BackgroundBashCompletion,
+  durationStr: string,
+): string {
+  const command =
+    bash.command.length > COMMAND_PREVIEW_CHARS ? `${bash.command.slice(0, COMMAND_PREVIEW_CHARS)}...` : bash.command
+  const outcome =
+    bash.exitCode !== undefined
+      ? `exited with code ${bash.exitCode}`
+      : `ended without an exit code (${args.error ?? 'killed'})`
+  return (
+    `<system-reminder>\n` +
+    `Background bash ${args.taskId} ${outcome} after ${durationStr}: \`${command}\`\n` +
+    `Output tail:\n${bash.output || '(no output)'}\n` +
+    `Full log: ${bash.logPath}` +
+    `${args.channel === true ? `\n${BASH_CHANNEL_NUDGE}` : ''}\n` +
     `</system-reminder>`
   )
 }
@@ -120,6 +158,7 @@ export type SubagentCompletedPayload = {
   // The child was cancelled because its work was invalidated, not because it
   // failed; the reminder tells the parent to close it out instead of recovering.
   cancelled?: boolean
+  backgroundBash?: BackgroundBashCompletion
   // Present when the parent was a channel session. Lets the router fall back
   // to the live successor session for the same channel key when the parent
   // rolled over after 60 minutes idle (SESSION_FRESHNESS_TTL_MS) or was
@@ -144,10 +183,12 @@ export function parseSubagentCompletedPayload(payload: unknown): SubagentComplet
     hasRecoverableOutput?: unknown
     cancelled?: unknown
     channelKey?: unknown
+    backgroundBash?: unknown
   }
   if (p.kind !== 'subagent.completed') return null
   if (typeof p.parentSessionId !== 'string') return null
   const channelKey = parseChannelKey(p.channelKey)
+  const backgroundBash = parseBackgroundBash(p.backgroundBash)
   return {
     taskId: typeof p.taskId === 'string' ? p.taskId : '<unknown>',
     subagent: typeof p.subagent === 'string' ? p.subagent : 'subagent',
@@ -157,7 +198,20 @@ export function parseSubagentCompletedPayload(payload: unknown): SubagentComplet
     ...(typeof p.error === 'string' ? { error: p.error } : {}),
     ...(p.hasRecoverableOutput === true ? { hasRecoverableOutput: true } : {}),
     ...(p.cancelled === true ? { cancelled: true } : {}),
+    ...(backgroundBash !== null ? { backgroundBash } : {}),
     ...(channelKey !== null ? { channelKey } : {}),
+  }
+}
+
+function parseBackgroundBash(value: unknown): BackgroundBashCompletion | null {
+  if (value === null || typeof value !== 'object') return null
+  const b = value as { command?: unknown; logPath?: unknown; output?: unknown; exitCode?: unknown }
+  if (typeof b.command !== 'string' || typeof b.logPath !== 'string' || typeof b.output !== 'string') return null
+  return {
+    command: b.command,
+    logPath: b.logPath,
+    output: b.output,
+    ...(typeof b.exitCode === 'number' ? { exitCode: b.exitCode } : {}),
   }
 }
 

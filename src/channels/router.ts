@@ -20,7 +20,11 @@ import {
 } from '@/agent/provider-error'
 import type { RestartHandoff } from '@/agent/restart-handoff'
 import type { ChannelParticipant, SessionOrigin } from '@/agent/session-origin'
-import { type CompletionReminderArgs, renderSubagentCompletionReminder } from '@/agent/subagent-completion-reminder'
+import {
+  type BackgroundBashCompletion,
+  type CompletionReminderArgs,
+  renderSubagentCompletionReminder,
+} from '@/agent/subagent-completion-reminder'
 import { describeContinuationDecision } from '@/agent/todo/continuation'
 import { isContinuationSafeOutcome, type TurnOutcome } from '@/agent/todo/continuation-policy'
 import {
@@ -1904,6 +1908,7 @@ export type ChannelRouter = {
     durationMs: number
     error?: string
     cancelled?: boolean
+    backgroundBash?: BackgroundBashCompletion
     channelKey?: { adapter: string; workspace: string; chat: string; thread: string | null }
   }) => Promise<{ kind: 'delivered'; keyId: string } | { kind: 'no-live-session' }>
   // Fan a LANDED formal review verdict out to the OTHER live sessions reviewing
@@ -10111,7 +10116,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
   const renderChannelCompletionReminder = (
     args: Pick<
       CompletionReminderArgs,
-      'subagent' | 'taskId' | 'ok' | 'durationMs' | 'error' | 'hasRecoverableOutput' | 'cancelled'
+      'subagent' | 'taskId' | 'ok' | 'durationMs' | 'error' | 'hasRecoverableOutput' | 'cancelled' | 'backgroundBash'
     >,
     adapter: string,
   ): string =>
@@ -10123,6 +10128,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
       ...(args.error !== undefined ? { error: args.error } : {}),
       ...(args.hasRecoverableOutput === true ? { hasRecoverableOutput: true } : {}),
       ...(args.cancelled === true ? { cancelled: true } : {}),
+      ...(args.backgroundBash !== undefined ? { backgroundBash: args.backgroundBash } : {}),
       channel: true,
       adapter,
     })
@@ -10138,6 +10144,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
       error?: string
       hasRecoverableOutput?: boolean
       cancelled?: boolean
+      backgroundBash?: BackgroundBashCompletion
       backgroundObligationId?: string
       actor?: ReminderActor
       watch?: WatchRequester
@@ -10236,6 +10243,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     error?: string
     hasRecoverableOutput?: boolean
     cancelled?: boolean
+    backgroundBash?: BackgroundBashCompletion
     channelKey?: { adapter: string; workspace: string; chat: string; thread: string | null }
   }): Promise<{ kind: 'delivered'; keyId: string } | { kind: 'no-live-session' }> => {
     // Completion admission is independent of the presence or health of a parent.

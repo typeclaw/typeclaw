@@ -16641,6 +16641,35 @@ describe('ChannelRouter injectSubagentCompletionReminder', () => {
     expect(reminderText).toContain('subagent_output')
   })
 
+  test('a background bash completion wakes the channel session with its exit code and output tail', async () => {
+    // given a live channel session
+    const dir = await tempDir()
+    const { router, sessions } = makeRouter(dir)
+    await router.route(inbound())
+    await router.__testing!.flushDebounce(KEY)
+    const initialPromptCount = sessions[0]!.prompts.length
+
+    // when its background bash job exits
+    const result = await router.injectSubagentCompletionReminder({
+      parentSessionId: 'ses_fake_1',
+      subagent: 'bash',
+      taskId: 'bash_1234abcd',
+      ok: false,
+      durationMs: 65_000,
+      error: 'exited with code 1',
+      backgroundBash: { command: 'bun run build', logPath: '/tmp/bash_1234abcd.log', output: '빌드 실패', exitCode: 1 },
+    })
+
+    // then the wake carries the result itself instead of pointing at subagent_output
+    expect(result.kind).toBe('delivered')
+    await waitFor(() => sessions[0]!.prompts.length > initialPromptCount)
+    const reminderText = sessions[0]!.prompts[sessions[0]!.prompts.length - 1] ?? ''
+    expect(reminderText).toContain('Background bash bash_1234abcd exited with code 1')
+    expect(reminderText).toContain('빌드 실패')
+    expect(reminderText).toContain('/tmp/bash_1234abcd.log')
+    expect(reminderText).not.toContain('subagent_output')
+  })
+
   test('non-matching parentSessionId returns no-live-session and does not drain', async () => {
     const dir = await tempDir()
     const { router, sessions } = makeRouter(dir)
