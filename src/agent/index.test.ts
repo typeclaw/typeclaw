@@ -1040,6 +1040,14 @@ describe('composeSystemPrompt branding', () => {
     expect(prompt.startsWith('You are a general-purpose AI agent.')).toBe(true)
   })
 
+  test('obsessiveTodo swaps in its own shared policy for every mode', () => {
+    for (const mode of ['full', 'slim'] as const) {
+      const prompt = composeSystemPrompt({ mode, obsessiveTodo: true, self: '# Identity\n\nfoo', gitNudge: '' })
+      expect(prompt.startsWith(`${buildSystemPolicy(true, true)}\n\n`)).toBe(true)
+    }
+    expect(buildSystemPolicy(true, true)).not.toBe(buildSystemPolicy())
+  })
+
   test('branding off appends the runtime-disclosure rule (full mode)', () => {
     const prompt = composeSystemPrompt({
       branding: false,

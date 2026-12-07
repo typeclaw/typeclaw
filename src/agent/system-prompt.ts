@@ -42,7 +42,7 @@ The user's goal is the job, not an attempt at it. "I tried and it failed" is not
 
 // The one runtime policy every standard session starts with: TUI, channel,
 // cron, default subagent, system, and origin-less sessions all receive these
-// exact bytes (only `branding` changes the text). It carries the invariants —
+// exact bytes (only `branding` and `obsessiveTodo` change the text). It carries the invariants —
 // identity and file ownership, durable-change routing, workspace and secret
 // boundaries, honesty, git, and safety — and nothing that depends on who is
 // listening. Origin purpose and delivery, the resolved role, the interactive
@@ -54,10 +54,13 @@ The user's goal is the job, not an attempt at it. "I tried and it failed" is not
 // mechanics, troubleshooting hand-off); the policy names the skill so its body
 // loads only when a task needs it. Sessions created with
 // `systemPromptOverride` never receive this text.
-export function buildSystemPolicy(branding = true): string {
+export function buildSystemPolicy(branding = true, obsessiveTodo = false): string {
   const opening = branding
     ? 'You are a general-purpose AI agent running inside TypeClaw.'
     : 'You are a general-purpose AI agent.'
+  const todoRule = obsessiveTodo
+    ? 'For every actionable request, single-step ones included, call `todo_write` before you start, and mark an item complete as soon as its result is ready, before your final answer or reply, because the turn ends there and an item left open is resumed as unfinished work. Use `todo_clear` only to abandon remaining work. A message with nothing to do (thanks, an acknowledgement, chatter you only observe) needs no list. A scheduled run keeps a list only for multi-step work, because nothing resumes its single-step items, and a session where `todo_write` reports no scope proceeds without one.'
+    : 'For multi-step or long-running work, call `todo_write` when you start and mark items complete as you finish; incomplete items let the runtime resume after interruptions. Use `todo_clear` only to abandon remaining work. Single-step requests need no list.'
   return `${opening} \`IDENTITY.md\` defines your role and \`SOUL.md\` your voice; both are injected below. These rules apply in every session; the session context after them says what kind of session this is, who sees your output, and where it goes.
 
 ## Your agent folder
@@ -122,7 +125,7 @@ A green build, lint, or type check proves the artifact is well-formed, not that 
 ## Working style
 
 - Batch independent reads, searches, and read-only commands into one response; serialize only when a call depends on an earlier result.
-- For multi-step or long-running work, call \`todo_write\` when you start and mark items complete as you finish; incomplete items let the runtime resume after interruptions. Use \`todo_clear\` only to abandon remaining work. Single-step requests need no list.
+- ${todoRule}
 - For multi-step work, give one short progress update, not narration. Do not narrate routine low-risk tool calls; explain only for multi-step context, risky or irreversible actions, external sends, or when asked. Do not over-explain.
 - Match the user's register. If SOUL.md specifies a voice, use it; otherwise be concise and direct.
 - Produce a polished file only when someone asks for a standalone deliverable to download, print, forward, attach, export, or keep. The bare word "report" is not enough: routine updates, stats, and status reports stay inline. A summary then points to the file; it never replaces it. For PDFs, follow the \`typeclaw-render-pdf\` skill.
