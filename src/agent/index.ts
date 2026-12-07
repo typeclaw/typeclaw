@@ -62,6 +62,7 @@ import { canSeePrivateSurface, enterSubagentTmpScope, holdSessionTmp, resolveHid
 import type { Stream } from '@/stream'
 
 import { getAuthFor } from './auth'
+import { type BackgroundBashWiring, stopBackgroundBash } from './background-bash'
 import { createCompactionSettingsManager } from './compaction'
 import { renderGitNudge } from './git-nudge'
 import type { InternalGuard } from './guard-types'
@@ -277,6 +278,9 @@ export type CreateSessionOptions = {
   subagentRegistry?: SubagentRegistry
   createSessionForSubagent?: CreateSessionForSubagent
   allowBackgroundFromSubagent?: boolean
+  // Lets a subagent session run bash in the background without the
+  // orchestration wiring above; its runner drains the completions.
+  backgroundBash?: BackgroundBashWiring
 }
 
 export type CreateSessionResult = {
@@ -359,6 +363,14 @@ export async function createSessionWithDispose(options: CreateSessionOptions = {
   // Tools are wrapped BEFORE the session exists, so the loop guard reaches the
   // abort through this lazily-resolved getter. See `fireLoopAbort` in
   // plugin-tools.ts for why aborting (not throwing) is what stops the loop.
+  // Background bash completions ride the subagent registry and stream, so a
+  // session wired with both can run bash in the background.
+  const toolSessionId = options.plugins?.sessionId ?? sessionManager.getSessionId()
+  const backgroundBash =
+    options.backgroundBash ??
+    (options.liveSubagentRegistry !== undefined && options.stream !== undefined
+      ? { liveRegistry: options.liveSubagentRegistry, stream: options.stream }
+      : undefined)
   const abortHolder: { abort?: (reason?: string) => void; reason?: string } = {}
   const getAbort: () => ((reason?: string) => void) | undefined = () => abortHolder.abort
   let loopGuardTurnId = 0
@@ -548,6 +560,7 @@ export async function createSessionWithDispose(options: CreateSessionOptions = {
   // unwrapped bash path. `wrapBuiltinToolDefinition` no-ops the optional
   // stages (plugin hooks, permissions, bashPolicy) when they are absent.
   const builtinPiToolOverrides = buildBuiltinPiToolOverrides({
+    ...(backgroundBash !== undefined ? { backgroundBash } : {}),
     getGithubSelf: options.getGithubSelf,
     onSuccessfulBash: (origin, command, output) =>
       registerWatchesFromBash(
@@ -812,12 +825,17 @@ export async function createSessionWithDispose(options: CreateSessionOptions = {
     releaseSessionTmp().catch((err: unknown) => {
       console.warn(`[session-tmp] discard failed: ${err instanceof Error ? err.message : String(err)}`)
     })
+  const stopSessionBackgroundBash = () => {
+    if (backgroundBash !== undefined) stopBackgroundBash(backgroundBash.liveRegistry, toolSessionId)
+  }
   const disposeSession = session.dispose.bind(session)
   session.dispose = () => {
+    stopSessionBackgroundBash()
     disposeSession()
     void discardSessionTmp()
   }
   const dispose = async () => {
+    stopSessionBackgroundBash()
     await codemodeRuntime?.dispose()
     stopIdleCompaction()
     cacheKeepalive?.close()
