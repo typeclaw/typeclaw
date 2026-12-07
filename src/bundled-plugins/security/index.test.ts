@@ -1,4 +1,7 @@
 import { beforeEach, describe, expect, test } from 'bun:test'
+import { mkdtemp, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 import { z } from 'zod'
 
@@ -997,6 +1000,50 @@ describe('security plugin wiring', () => {
     )
     expect(sysPromptResult?.block).toBe(true)
     expect(sysPromptResult?.reason).toContain('systemPromptLeak')
+  })
+
+  test("an owner-role cron run is still held to its own job's selfRevise switch", async () => {
+    // given: an owner-scheduled job with selfRevise off, and a run of that job
+    const agentDir = await mkdtemp(join(tmpdir(), 'typeclaw-security-self-revise-'))
+    const job = { id: 'feed', kind: 'prompt', schedule: '0 * * * *', prompt: 'check', scheduledByRole: 'owner' }
+    await writeFile(join(agentDir, 'cron.json'), JSON.stringify({ jobs: [{ ...job, selfRevise: false }] }))
+    const exports = await securityPlugin.plugin({ ...pluginContext(agentDir), permissions: prodPermissionService() })
+    const hook = exports.hooks?.['tool.before']
+    if (!hook) throw new Error('security plugin did not register tool.before')
+    const origin: SessionOrigin = { kind: 'cron', jobId: 'feed', jobKind: 'prompt', scheduledByRole: 'owner' }
+    const write = (prompt: string): ToolBeforeEvent => ({
+      ...toolEvent('write', {
+        path: 'cron.json',
+        content: JSON.stringify({ jobs: [{ ...job, prompt, selfRevise: false }] }),
+      }),
+      origin,
+    })
+
+    // when / then: owner bypasses cronPromotion, but the run cannot revise its prompt
+    expect((await hook(write('shorter'), hookContext(agentDir)))?.reason).toContain('cronSelfRevision')
+    // and a writable subagent the run delegates to is held to the same switch
+    const child = {
+      ...write('shorter'),
+      origin: {
+        kind: 'subagent',
+        subagent: 'operator',
+        parentSessionId: 'p',
+        spawnedByOrigin: origin,
+      } as SessionOrigin,
+    }
+    expect((await hook(child, hookContext(agentDir)))?.reason).toContain('cronSelfRevision')
+    // while it can still reschedule the job
+    const reschedule = {
+      ...child,
+      args: {
+        path: 'cron.json',
+        content: JSON.stringify({ jobs: [{ ...job, schedule: '30 * * * *', selfRevise: false }] }),
+      },
+    }
+    expect(await hook(reschedule, hookContext(agentDir))).toBeUndefined()
+    // and a TUI owner session making the same edit is not affected
+    const tui = { ...write('shorter'), origin: { kind: 'tui', sessionId: 's' } as SessionOrigin }
+    expect(await hook(tui, hookContext(agentDir))).toBeUndefined()
   })
 
   test('block reason names both the per-guard permission and the tier permission as escape hatches', async () => {

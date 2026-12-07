@@ -852,7 +852,7 @@ describe('startAgent', () => {
 
   test('starts scheduler when cron.json has jobs', async () => {
     const file: CronFile = {
-      jobs: [{ id: 'j', schedule: '* * * * *', kind: 'prompt', prompt: 'x', enabled: true }],
+      jobs: [{ id: 'j', schedule: '* * * * *', kind: 'prompt', selfRevise: true, prompt: 'x', enabled: true }],
     }
     const loadCron: LoadCronFn = async () => ({ ok: true, file }) as LoadCronResult
     let started = false
@@ -924,7 +924,7 @@ describe('startAgent', () => {
   test('passes onFire to the scheduler factory; firing publishes a kind:cron message to the stream', async () => {
     // given
     const file: CronFile = {
-      jobs: [{ id: 'job-x', schedule: '* * * * *', kind: 'prompt', prompt: 'x', enabled: true }],
+      jobs: [{ id: 'job-x', schedule: '* * * * *', kind: 'prompt', selfRevise: true, prompt: 'x', enabled: true }],
     }
     const loadCron: LoadCronFn = async () => ({ ok: true, file }) as LoadCronResult
     let captured: ((job: CronJob) => void) | null = null
@@ -1346,6 +1346,7 @@ describe('startAgent bundled memory plugin (dreaming cron)', () => {
         schedule: '0 4 * * *',
         enabled: true,
         kind: 'prompt',
+        selfRevise: true,
         prompt: '(internal)',
         subagent: 'dreaming',
         payload: { agentDir },

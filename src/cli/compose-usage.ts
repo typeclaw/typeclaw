@@ -1,6 +1,6 @@
 import type { ComposeUsageResult } from '@/compose'
 import { styled } from '@/shared'
-import type { UsageReport, UsageTotals } from '@/usage'
+import { emptyTotals, sumTotals, type UsageReport, type UsageTotals } from '@/usage'
 import { formatCacheHitRate, formatCost, formatTokens } from '@/usage/format'
 
 export type FormatComposeUsageOptions = {
@@ -124,24 +124,6 @@ function collectWarnings(result: ComposeUsageResult): string[] {
 
 function totalsFrom(report: UsageReport): UsageTotals {
   return report.aggregation.total
-}
-
-function emptyTotals(): UsageTotals {
-  return { messageCount: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0 }
-}
-
-function sumTotals(parts: UsageTotals[]): UsageTotals {
-  const acc = emptyTotals()
-  for (const t of parts) {
-    acc.messageCount += t.messageCount
-    acc.input += t.input
-    acc.output += t.output
-    acc.cacheRead += t.cacheRead
-    acc.cacheWrite += t.cacheWrite
-    acc.totalTokens += t.totalTokens
-    acc.cost += t.cost
-  }
-  return acc
 }
 
 function alignTable(table: string[][], p: Palette, opts: { totalRowIdx: number }): string {

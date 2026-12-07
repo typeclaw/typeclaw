@@ -17,7 +17,9 @@ import {
   type CronConsumerLogger,
   type CronSession,
 } from './consumer'
+import { createCronRunStatsStore, promptFingerprint } from './run-stats'
 import type { CronJob, ExecJob, HandlerJob, PromptJob } from './schema'
+import { evaluateSelfReviseSignals, renderSelfReviseBlock } from './self-revise'
 
 async function waitForFile(path: string): Promise<string> {
   for (let i = 0; i < 200; i++) {
@@ -97,6 +99,7 @@ const promptJob = (id: string, prompt: string): PromptJob => ({
   schedule: '* * * * *',
   enabled: true,
   kind: 'prompt',
+  selfRevise: true,
   prompt,
 })
 
@@ -683,6 +686,7 @@ describe('createCronConsumer', () => {
       schedule: '* * * * *',
       enabled: true,
       kind: 'prompt',
+      selfRevise: true,
       prompt: 'fallback user prompt',
       subagent: 'dreaming',
       payload: { agentDir: '/some/path' },
@@ -1277,6 +1281,7 @@ const countedPromptJob = (id: string, count: number): PromptJob => ({
   schedule: '* * * * *',
   enabled: true,
   kind: 'prompt',
+  selfRevise: true,
   prompt: `run ${id}`,
   count,
 })
@@ -1738,5 +1743,135 @@ describe('createCronConsumer background subagents', () => {
     expect(info.at(-1)).toContain('outcome=failed')
     expect(errors.some((e) => e.includes('reminder turn failed') && e.includes('insufficient credits'))).toBe(true)
     expect(disposed).toBe(true)
+  })
+})
+
+describe('self-revision', () => {
+  // A session that reports one model call of `tokens` per prompt, plus a
+  // channel post when `posts` is set, through the events the meter watches.
+  function meteredSession(onPrompt: (text: string) => Promise<void>, opts: { tokens: number; posts: boolean }) {
+    const listeners = new Set<(event: unknown) => void>()
+    const emit = (event: unknown) => listeners.forEach((listener) => listener(event))
+    const prompt = async (text: string) => {
+      await onPrompt(text)
+      if (opts.posts) emit({ type: 'tool_execution_end', toolName: 'channel_send', isError: false })
+      const t = opts.tokens
+      emit({
+        type: 'message_end',
+        message: {
+          role: 'assistant',
+          usage: { input: t, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: t, cost: { total: 0 } },
+        },
+      })
+    }
+    const session = {
+      subscribe: (listener: (event: unknown) => void) => {
+        listeners.add(listener)
+        return () => listeners.delete(listener)
+      },
+      prompt,
+    } as unknown as AgentSession
+    return { prompt, session }
+  }
+
+  async function runOnce(
+    job: PromptJob,
+    opts: { tokens?: number; posts?: boolean; onPrompt?: (text: string) => Promise<void> } = {},
+  ): Promise<{ prompts: string[]; info: string[] }> {
+    const stream = createStream()
+    const prompts: string[] = []
+    const info: string[] = []
+    const runEnded = Promise.withResolvers<void>()
+    const consumer = createCronConsumer({
+      stream,
+      cwd: root,
+      selfRevise: { store: createCronRunStatsStore(root, silentLogger), agentTokensSince: async () => 1_000_000_000 },
+      logger: {
+        ...silentLogger,
+        info: (m) => {
+          info.push(m)
+          if (m.includes('run ended')) runEnded.resolve()
+        },
+      },
+      createSessionForCron: async () =>
+        meteredSession(
+          async (text) => {
+            prompts.push(text)
+            await opts.onPrompt?.(text)
+          },
+          { tokens: opts.tokens ?? 100, posts: opts.posts ?? false },
+        ),
+    })
+    consumer.start()
+    publishCron(stream, job)
+    await runEnded.promise
+    consumer.stop()
+    return { prompts, info }
+  }
+
+  async function seedNoopRuns(job: PromptJob, count: number): Promise<void> {
+    const store = createCronRunStatsStore(root, silentLogger)
+    for (let i = 0; i < count; i++) {
+      await store.record(job.id, { at: i, tokens: 100, calls: 1, noop: true, prompt: promptFingerprint(job.prompt) })
+    }
+  }
+
+  test('a firing signal appends the notice to the job prompt', async () => {
+    // given: five no-op runs on record
+    const job = promptJob('feed', 'check the feed')
+    await seedNoopRuns(job, 5)
+    const stats = await createCronRunStatsStore(root, silentLogger).get(job.id)
+    const signals = await evaluateSelfReviseSignals({ stats, now: Date.now(), agentTokensSince: async () => 1e9 })
+
+    // when
+    const { prompts } = await runOnce(job)
+
+    // then
+    expect(signals.map((s) => s.kind)).toEqual(['noop-rate'])
+    expect(prompts[0]).toEndWith(`check the feed\n\n${renderSelfReviseBlock(job.id, signals, stats, job.prompt)}`)
+  })
+
+  test('no notice without a signal or with selfRevise off', async () => {
+    const quiet = promptJob('quiet', 'check the feed')
+    expect((await runOnce(quiet)).prompts[0]).toEndWith('\ncheck the feed')
+
+    const pinned = { ...promptJob('pinned', 'check the feed'), selfRevise: false }
+    await seedNoopRuns(pinned, 10)
+    expect((await runOnce(pinned)).prompts[0]).toEndWith('\ncheck the feed')
+  })
+
+  test('each run is recorded with its tokens, calls, and whether it did anything', async () => {
+    const job = promptJob('feed', 'check the feed')
+
+    await runOnce(job, { tokens: 70, posts: false })
+    await runOnce(job, { tokens: 30, posts: true })
+
+    // The job turn and the completion check are one model call each.
+    const stats = await createCronRunStatsStore(root, silentLogger).get(job.id)
+    expect(stats.runs.map(({ tokens, calls, noop, prompt }) => ({ tokens, calls, noop, prompt }))).toEqual([
+      { tokens: 140, calls: 2, noop: true, prompt: promptFingerprint(job.prompt) },
+      { tokens: 60, calls: 2, noop: false, prompt: promptFingerprint(job.prompt) },
+    ])
+    expect(stats.lastSelfRevisionAt).toBeUndefined()
+  })
+
+  test('a run that rewrites its own prompt is marked as a self-revision and logged once', async () => {
+    // given
+    const job = { ...promptJob('feed', 'check the feed'), scheduledByRole: 'owner' }
+    const cronPath = join(root, 'cron.json')
+    await Bun.write(cronPath, JSON.stringify({ jobs: [job] }))
+
+    // when: the job turn rewrites its own prompt
+    const { info } = await runOnce(job, {
+      onPrompt: async (text) => {
+        if (!text.endsWith('check the feed')) return
+        await Bun.write(cronPath, JSON.stringify({ jobs: [{ ...job, prompt: 'run workspace/cron/feed/check.sh' }] }))
+      },
+    })
+
+    // then
+    const stats = await createCronRunStatsStore(root, silentLogger).get(job.id)
+    expect(stats.lastSelfRevisionAt).toBeNumber()
+    expect(info.filter((m) => m.includes('revised its own prompt'))).toHaveLength(1)
   })
 })

@@ -40,6 +40,10 @@ const promptJob = baseJob.extend({
   prompt: z.string().min(1),
   subagent: z.string().min(1).optional(),
   payload: z.unknown().optional(),
+  // Lets a run of this job revise its own `prompt` when the runtime shows it
+  // evidence of waste (src/cron/self-revise.ts). The owner turns it off for a
+  // job that must not drift.
+  selfRevise: z.boolean().default(true),
 })
 
 const execJob = baseJob.extend({

@@ -1,4 +1,6 @@
+import { MAX_SUBAGENT_DEPTH, type SessionOrigin } from '@/agent/session-origin'
 import { getConfig } from '@/config'
+import { readCronJobRunStats } from '@/cron/run-stats'
 import { definePlugin, type PluginContext, type PluginLogger, type ToolBeforeEvent } from '@/plugin'
 import { resolveHiddenPaths } from '@/sandbox'
 
@@ -6,7 +8,11 @@ import { analyzeGitCommand, createSessionTmpGitResolvers } from '../github-cli-a
 import { recordGrantedPush, resolveGrantedPush } from '../github-cli-auth/granted-push'
 import { HIGH_TIER_PER_GUARD_PERMISSIONS, SECURITY_PERMISSIONS, SEVERITY_PERMISSION } from './permissions'
 import type { SecurityPermission, SecuritySeverity } from './permissions'
-import { GUARD_CRON_PROMOTION_SEVERITY, checkCronPromotionGuard } from './policies/cron-promotion'
+import {
+  GUARD_CRON_PROMOTION_SEVERITY,
+  checkCronPromotionGuard,
+  checkCronSelfRevisionGuard,
+} from './policies/cron-promotion'
 import {
   GUARD_GIT_EXFIL_SEVERITY,
   GUARD_GIT_REMOTE_TAINTED_SEVERITY,
@@ -151,6 +157,16 @@ function reportInternalGuardError(logger: PluginLogger, guard: string, error: un
 // internal error is logged for the operator and only that check is skipped.
 // Promotion, taint, private-surface, and high-tier checks keep failing closed
 // through the hook-level catch.
+// The prompt cron run behind a session: the session itself, or the run that
+// spawned it through a chain of subagents.
+function promptCronOrigin(origin: SessionOrigin | undefined): Extract<SessionOrigin, { kind: 'cron' }> | undefined {
+  let current = origin
+  for (let depth = 0; current?.kind === 'subagent' && depth <= MAX_SUBAGENT_DEPTH; depth++) {
+    current = current.spawnedByOrigin
+  }
+  return current?.kind === 'cron' && current.jobKind === 'prompt' ? current : undefined
+}
+
 function runHeuristicGuard(
   logger: PluginLogger,
   guard: string,
@@ -207,6 +223,21 @@ export default definePlugin({
                 GUARD_ROLE_PROMOTION_SEVERITY,
               )
           if (rolePromotionResult) return rolePromotionResult
+
+          // Not bypassable: it bounds what a prompt cron run, and any subagent it
+          // delegates to, may do to its own job, whatever role that job runs as.
+          const origin = promptCronOrigin(event.origin)
+          if (origin !== undefined) {
+            const selfRevisionResult = await checkCronSelfRevisionGuard({
+              tool: event.tool,
+              args: event.args,
+              agentDir: ctx.agentDir,
+              jobId: origin.jobId,
+              loadStats: () => readCronJobRunStats(ctx.agentDir, origin.jobId),
+              now: Date.now(),
+            })
+            if (selfRevisionResult) return selfRevisionResult
+          }
 
           const cronPromotionResult = canBypass(GUARD_CRON_PROMOTION_SEVERITY, SECURITY_PERMISSIONS.bypassCronPromotion)
             ? undefined

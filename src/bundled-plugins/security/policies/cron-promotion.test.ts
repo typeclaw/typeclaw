@@ -4,7 +4,15 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-import { type CanScheduleAs, checkCronPromotionGuard, diffJobs } from './cron-promotion'
+import { promptFingerprint } from '@/cron/run-stats'
+
+import {
+  type CanScheduleAs,
+  checkCronPromotionGuard,
+  checkCronSelfRevisionGuard,
+  diffJobs,
+  SELF_REVISION_INTERVAL_MS,
+} from './cron-promotion'
 
 async function makeAgentDir(): Promise<string> {
   return mkdtemp(path.join(tmpdir(), 'typeclaw-cron-promotion-'))
@@ -564,5 +572,132 @@ describe('checkCronPromotionGuard — file: URI targets', () => {
       })
       expect(result?.block).toBe(true)
     }
+  })
+})
+
+describe('selfRevise switch', () => {
+  test('a member cannot turn on selfRevise for a job that runs as owner', () => {
+    const findings = diffJobs(
+      [{ ...BASELINE_JOB, selfRevise: false } as never],
+      [{ ...BASELINE_JOB, selfRevise: true } as never],
+      asMember,
+    )
+    expect(findings).toEqual([{ kind: 'body-changed', id: 'daily', scheduledByRole: 'owner', fields: ['selfRevise'] }])
+  })
+
+  test('a member may toggle it on a job within its reach', () => {
+    const findings = diffJobs(
+      [{ ...MEMBER_JOB, selfRevise: false } as never],
+      [{ ...MEMBER_JOB, selfRevise: true } as never],
+      asMember,
+    )
+    expect(findings).toEqual([])
+  })
+})
+
+describe('checkCronSelfRevisionGuard — a cron run editing its own job', () => {
+  const NOW = Date.parse('2026-12-07T12:00:00Z')
+  const OWN = { ...BASELINE_JOB, selfRevise: true }
+  const OTHER = { ...BASELINE_JOB, id: 'weekly', schedule: '0 9 * * 1', prompt: 'weekly digest' }
+
+  async function attempt(
+    before: unknown[],
+    after: unknown[],
+    lastSelfRevisionAt?: number,
+    agentDir?: string,
+    // The prompt the run launched with; null means the runtime left no mark.
+    activePrompt: string | null = promptFingerprint(OWN.prompt),
+  ): Promise<string | undefined> {
+    const dir = agentDir ?? (await makeAgentDir())
+    if (agentDir === undefined) await writeCron(dir, { jobs: before })
+    const result = await checkCronSelfRevisionGuard({
+      tool: 'write',
+      args: { path: 'cron.json', content: JSON.stringify({ jobs: after }) },
+      agentDir: dir,
+      jobId: 'daily',
+      loadStats: async () => ({
+        runs: [],
+        ...(lastSelfRevisionAt !== undefined ? { lastSelfRevisionAt } : {}),
+        ...(activePrompt !== null ? { activePrompt } : {}),
+      }),
+      now: NOW,
+    })
+    return result?.reason
+  }
+
+  test('allows revising its own prompt, and leaves other jobs to cronPromotion', async () => {
+    expect(
+      await attempt([OWN, OTHER], [{ ...OWN, prompt: 'run workspace/cron/daily/check.sh' }, OTHER]),
+    ).toBeUndefined()
+    expect(await attempt([OWN, OTHER], [OWN, { ...OTHER, prompt: 'changed' }])).toBeUndefined()
+  })
+
+  test('allows rescheduling or removing itself without a prompt change', async () => {
+    expect(await attempt([OWN], [{ ...OWN, schedule: '0 10 * * *' }])).toBeUndefined()
+    expect(await attempt([OWN], [])).toBeUndefined()
+  })
+
+  test('blocks a prompt revision when selfRevise is off', async () => {
+    const pinned = { ...OWN, selfRevise: false }
+    expect(await attempt([pinned], [{ ...pinned, prompt: 'shorter' }])).toContain('cronSelfRevision')
+  })
+
+  test('blocks the run from turning selfRevise on for itself', async () => {
+    const pinned = { ...OWN, selfRevise: false }
+    expect(await attempt([pinned], [{ ...pinned, selfRevise: true }])).toContain('cronSelfRevision')
+  })
+
+  test('blocks changing another field of its job together with the prompt', async () => {
+    const after = [{ ...OWN, prompt: 'shorter', scheduledByRole: 'member' }]
+    expect(await attempt([OWN], after)).toContain('cronSelfRevision')
+  })
+
+  test('a run that already revised its prompt cannot revise it again in the same run', async () => {
+    // given: a run launched with the original prompt
+    const agentDir = await makeAgentDir()
+    await writeCron(agentDir, { jobs: [OWN] })
+    const launched = promptFingerprint(OWN.prompt)
+    const first = [{ ...OWN, prompt: 'first revision' }]
+
+    // when: the first write is accepted and lands
+    expect(await attempt([], first, undefined, agentDir, launched)).toBeUndefined()
+    await writeCron(agentDir, { jobs: first })
+
+    // then: a second write in the same run is refused
+    const second = [{ ...OWN, prompt: 'second revision' }]
+    expect(await attempt([], second, undefined, agentDir, launched)).toContain('already revised')
+  })
+
+  test('refuses a revision when the run left no mark of its launched prompt', async () => {
+    expect(await attempt([OWN], [{ ...OWN, prompt: 'shorter' }], undefined, undefined, null)).toContain(
+      'revisions are paused',
+    )
+  })
+
+  test('a run may remove its own job but cannot re-create it', async () => {
+    // given: the run already removed its job, so cron.json no longer has it
+    const agentDir = await makeAgentDir()
+    await writeCron(agentDir, { jobs: [OTHER] })
+
+    // then: removal stood, and adding it back (even with a new prompt) is refused
+    expect(await attempt([], [OTHER], undefined, agentDir)).toBeUndefined()
+    const recreated = [OTHER, { ...OWN, prompt: 'replacement' }]
+    expect(await attempt([], recreated, undefined, agentDir)).toContain('re-create its own job')
+  })
+
+  test("a run cannot change its own job's kind", async () => {
+    const asExec = { ...OWN, kind: 'exec', command: ['true'], prompt: undefined }
+    expect(await attempt([OWN], [asExec])).toContain('`kind`')
+  })
+
+  test('a counted job cannot revise its prompt', async () => {
+    const counted = { ...OWN, count: 3 }
+    expect(await attempt([counted], [{ ...counted, prompt: 'shorter' }])).toContain('`count`')
+  })
+
+  test('allows one revision per day', async () => {
+    const after = [{ ...OWN, prompt: 'shorter' }]
+    expect(await attempt([OWN], after, NOW - SELF_REVISION_INTERVAL_MS + 1)).toContain('cronSelfRevision')
+    expect(await attempt([OWN], after, NOW - SELF_REVISION_INTERVAL_MS)).toBeUndefined()
   })
 })

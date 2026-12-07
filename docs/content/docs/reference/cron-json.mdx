@@ -41,16 +41,42 @@ Lives at the agent folder root. Reloads live via `typeclaw reload`.
 
 ## `kind: "prompt"`
 
-| Field      | Type            | Notes                                                                                                                                                        |
-| ---------- | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `prompt`   | `string`        | required; the prompt text fed into the new session                                                                                                           |
-| `subagent` | `string` (name) | optional; if set, spawns the named subagent instead of a top-level session, with payload `{ prompt }` (or however the subagent's `payloadSchema` accepts it) |
+| Field        | Type            | Notes                                                                                                                                                         |
+| ------------ | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `prompt`     | `string`        | required; the prompt text fed into the new session                                                                                                            |
+| `subagent`   | `string` (name) | optional; if set, spawns the named subagent instead of a top-level session, with payload `{ prompt }` (or however the subagent's `payloadSchema` accepts it)  |
+| `selfRevise` | `boolean`       | optional, defaults to `true`; lets a run of this job revise its own `prompt` (see [Self-revision](#self-revision)). Set `false` for a job that must not drift |
 
 ## `kind: "exec"`
 
 | Field     | Type       | Notes                                                                              |
 | --------- | ---------- | ---------------------------------------------------------------------------------- |
 | `command` | `string[]` | argv array; not a shell string. Use `["sh", "-c", "…"]` if you need shell features |
+
+## Self-revision
+
+A recurring prompt job starts every run from scratch, so it tends to repeat the same discovery each time (reading a CLI's `--help`, listing channels, writing a throwaway fetch script) and to run on schedule even when it finds nothing. The runtime keeps a record of each job's last 20 runs: tokens, model calls, and whether a successful native channel action (`channel_send`, `channel_reply`, `channel_edit`, `channel_react`) or file action (`write`, `edit`) was detected. Runs with none are no-ops; script side effects are not tracked. The record lives in `.typeclaw/cron-runs/`, a runtime-private directory that model tools cannot read or write.
+
+When `selfRevise` is on and the record shows waste, the run's prompt carries a short notice naming what fired:
+
+- at least half of the runs were no-ops;
+- the median run made 20 or more model calls;
+- the job used an estimated 10% or more of the agent's tokens over the span of its recorded runs, capped at the last week (the notice names the span). The agent total comes from an hourly-bucketed scan of the last week that is reused for an hour, so the window start is rounded to the hour and the total can trail by up to an hour;
+- the job revised its own prompt within its last 10 runs (the notice then shows the numbers before and since).
+
+The first three need at least five runs on record. With no signal, nothing is added. The notice asks the run to save reusable work in `workspace/cron/<jobId>/` and update its own `prompt` to use it, or to make the prompt run a cheap check first when most runs find nothing. It must never drop or weaken a requirement of the prompt, and it changes nothing when nothing needs changing.
+
+The bundled security plugin's `cronSelfRevision` guard bounds what a run of a prompt job, and any subagent it delegates to, may do to its own entry, whatever role the job runs as:
+
+- it may change its `prompt` only while `selfRevise` is `true`, once per run and at most once every 24 hours;
+- if the runtime cannot read the job's run record, revisions pause for that run. The next recorded run replaces an unreadable record, which resets the job's daily limit; `selfRevise: false` still applies, because it lives in cron.json;
+- it may remove its own job but cannot add an entry back under its id or change its `kind`;
+- a job with `count` cannot revise its prompt, because its fire count is keyed to the prompt (it gets no notice either);
+- a job with a `subagent` field cannot revise its prompt: its run happens in the subagent, which records no run stats, so it gets no notice and the guard refuses the revision;
+- a prompt revision cannot change any other field of the job in the same write;
+- it cannot turn `selfRevise` on for itself.
+
+Rescheduling or removing itself without a prompt change, and edits to other jobs, follow the usual `cronPromotion` rules. Each self-revision writes one operator log line (`[cron] <id>: run revised its own prompt in cron.json`). Turning `selfRevise` on counts as an executable-body change for `cronPromotion`, so a session cannot enable it on a job that runs above its own role.
 
 ## Per-job coalescing
 

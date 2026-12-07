@@ -386,6 +386,9 @@ function renderCronOrigin(origin: Extract<SessionOrigin, { kind: 'cron' }>): str
     '`channel_send`) where appropriate. Do not ask clarifying questions —',
     "the prompt has everything you should need. If you can't proceed, log",
     'your blockers and exit.',
+    ...(origin.jobKind === 'prompt'
+      ? ['', `Files this job reuses across runs belong in \`workspace/cron/${origin.jobId}/\`.`]
+      : []),
   ].join('\n')
 }
 

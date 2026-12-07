@@ -3,6 +3,7 @@ import path from 'node:path'
 
 import { readConfigBaseline } from '@/config/config-commits'
 import { parseCronJson, type ParsedCronJob } from '@/cron'
+import { type CronJobRunStats, promptFingerprint } from '@/cron/run-stats'
 
 import type { SecuritySeverity } from '../permissions'
 import type { SecurityBlock } from '../policy'
@@ -69,7 +70,7 @@ export const GUARD_CRON_PROMOTION = 'cronPromotion'
 //      caller cannot schedule as. Lowering it, or a lateral move within
 //      the caller's reach, is allowed.
 //   3. An existing job's EXECUTABLE BODY changed — `kind`, `prompt`,
-//      `command`, `subagent`, or `payload` — AND the job fires above
+//      `command`, `subagent`, `payload`, or `selfRevise` — AND the job fires above
 //      the caller either before or after the change. Rewriting the body
 //      of an already-privileged job is the same deferred-laundering
 //      attack as job creation (Oracle PR #305 critical finding): the
@@ -116,6 +117,107 @@ export async function checkCronPromotionGuard(options: {
   canScheduleAs: CanScheduleAs
 }): Promise<SecurityBlock | undefined> {
   const { tool, args, agentDir, canScheduleAs } = options
+  const change = await proposedCronChange(tool, args, agentDir)
+  if (change === undefined || 'block' in change) return change
+
+  const findings = diffJobs(change.before, change.after, canScheduleAs)
+  if (findings.length === 0) return undefined
+
+  return {
+    block: true,
+    reason: buildBlockReason(tool, change.targetPath, findings),
+  }
+}
+
+export const GUARD_CRON_SELF_REVISION = 'cronSelfRevision'
+export const SELF_REVISION_INTERVAL_MS = 24 * 60 * 60 * 1000
+
+// A prompt cron run may revise its own job's `prompt` (src/cron/self-revise.ts).
+// The owner's `selfRevise` switch and a once-a-day limit bound that, so they
+// must hold whatever role the job runs as: cronPromotion is bypassed by owner
+// and trusted, and most jobs run as owner. The check is scoped to the run's own
+// job entry. Edits to other jobs, removal, and schedule changes without a
+// prompt change keep the cronPromotion rules, so a job that reschedules or
+// prunes itself still works. Bash edits reach this check through the post-bash
+// re-check, which replays the change as a `write`.
+export async function checkCronSelfRevisionGuard(options: {
+  tool: string
+  args: Record<string, unknown>
+  agentDir: string
+  jobId: string
+  // Read only once the call is known to touch cron.json.
+  loadStats: () => Promise<CronJobRunStats>
+  now: number
+}): Promise<SecurityBlock | undefined> {
+  const { tool, args, agentDir, jobId, now } = options
+  const change = await proposedCronChange(tool, args, agentDir)
+  if (change === undefined || 'block' in change) return change
+  const { lastSelfRevisionAt, activePrompt } = await options.loadStats()
+  const refusal = selfRevisionRefusal(change.before, change.after, { jobId, lastSelfRevisionAt, activePrompt, now })
+  if (refusal === undefined) return undefined
+  return {
+    block: true,
+    reason: `Guard \`${GUARD_CRON_SELF_REVISION}\` blocked ${tool} on cron.json: ${refusal} This cron run may change only its own job \`${sanitizeForReason(jobId)}\`'s \`prompt\`; leave the rest of the file as it is.`,
+  }
+}
+
+export function selfRevisionRefusal(
+  before: readonly ParsedCronJob[],
+  after: readonly ParsedCronJob[],
+  {
+    jobId,
+    lastSelfRevisionAt,
+    activePrompt,
+    now,
+  }: { jobId: string; lastSelfRevisionAt: number | undefined; activePrompt: string | undefined; now: number },
+): string | undefined {
+  const prior = before.find((job) => job.id === jobId)
+  const next = after.find((job) => job.id === jobId)
+  // Removing itself is allowed; adding an entry back under its own id would
+  // skip every check below, so it is refused.
+  if (prior === undefined && next !== undefined) {
+    return 'a run cannot re-create its own job after removing it; only the operator or another session can.'
+  }
+  // A kind change and back would land a new prompt past every check below.
+  if (prior !== undefined && next !== undefined && prior.kind !== next.kind) {
+    return "a run cannot change its own job's `kind`."
+  }
+  if (prior?.kind !== 'prompt' || next?.kind !== 'prompt') return undefined
+  if (!prior.selfRevise && next.selfRevise) {
+    return 'a run cannot turn on `selfRevise` for its own job; only the operator or another session can.'
+  }
+  if (prior.prompt === next.prompt) return undefined
+  if (!prior.selfRevise) return 'this job has `selfRevise: false`, so its runs cannot revise its prompt.'
+  // A counted job's fire count is keyed to its prompt (src/cron/count-state.ts),
+  // so a revision would restart the count.
+  if (prior.count !== undefined)
+    return 'a job with `count` cannot revise its prompt; changing it would restart the count.'
+  // The runtime marks the run's launched prompt when the run starts. Without the
+  // mark (the run record could not be read or written) the limits below cannot
+  // be checked, so refuse.
+  if (activePrompt === undefined)
+    return "the runtime could not read this job's run record, so revisions are paused for this run."
+  if (promptFingerprint(prior.prompt) !== activePrompt)
+    return 'this run already revised its prompt; a run gets one revision.'
+  const { prompt: _p, ...priorRest } = prior
+  const { prompt: _n, ...nextRest } = next
+  if (stableStringify(priorRest) !== stableStringify(nextRest)) {
+    return 'a prompt revision cannot change any other field of the job in the same write.'
+  }
+  if (lastSelfRevisionAt !== undefined && now - lastSelfRevisionAt < SELF_REVISION_INTERVAL_MS) {
+    const nextAllowed = new Date(lastSelfRevisionAt + SELF_REVISION_INTERVAL_MS).toISOString()
+    return `this job already revised its prompt in the last 24 hours; the next revision is allowed after ${nextAllowed}.`
+  }
+  return undefined
+}
+
+type CronChange = { targetPath: string; before: readonly ParsedCronJob[]; after: readonly ParsedCronJob[] }
+
+async function proposedCronChange(
+  tool: string,
+  args: Record<string, unknown>,
+  agentDir: string,
+): Promise<CronChange | SecurityBlock | undefined> {
   if (tool !== 'write' && tool !== 'edit') return undefined
 
   const rawPath = args.path
@@ -132,17 +234,10 @@ export async function checkCronPromotionGuard(options: {
   const newContent = await intendedContent(tool, args, targetPath)
   if (newContent === undefined) return undefined
 
-  const newJobs = parseJobsFromContent(newContent)
-  if (newJobs === undefined) return undefined
+  const after = parseJobsFromContent(newContent)
+  if (after === undefined) return undefined
 
-  const oldJobs = await readExistingJobs(targetPath)
-  const findings = diffJobs(oldJobs, newJobs, canScheduleAs)
-  if (findings.length === 0) return undefined
-
-  return {
-    block: true,
-    reason: buildBlockReason(tool, targetPath, findings),
-  }
+  return { targetPath, before: await readExistingJobs(targetPath), after }
 }
 
 // See the parallel `identifiesManagedFile` rationale block in
@@ -312,6 +407,9 @@ function diffJobBody(before: ParsedCronJob, after: ParsedCronJob): string[] {
     if (before.prompt !== after.prompt) changed.push('prompt')
     if (before.subagent !== after.subagent) changed.push('subagent')
     if (!stableEqual(before.payload, after.payload)) changed.push('payload')
+    // Turning it on lets future runs rewrite `prompt`, so it carries the same
+    // authority as editing `prompt` directly.
+    if (before.selfRevise !== after.selfRevise) changed.push('selfRevise')
   } else if (before.kind === 'exec' && after.kind === 'exec') {
     if (!arrayEqual(before.command, after.command)) changed.push('command')
   }

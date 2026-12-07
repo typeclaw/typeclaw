@@ -83,6 +83,8 @@ Silent-attack severity. `owner` and `trusted` bypass these plugin guards by defa
 | `rolePromotion`        | `security.bypass.rolePromotion`        | `write`/`edit` to `typeclaw.json` that widens role privileges or adds a privileged role                                                                                                                                                                       |
 | `cronPromotion`        | `security.bypass.cronPromotion`        | `write`/`edit` to `cron.json` adding new jobs or changing `scheduledByRole`                                                                                                                                                                                   |
 
+`cronSelfRevision` has no bypass permission: it applies only to a prompt cron run editing its own job, whatever role that job runs as. The run may revise its own `prompt` while the job's `selfRevise` is `true`, at most once a day, without changing other fields of the job in the same write, and it cannot turn `selfRevise` on for itself. See [cron.json self-revision](/docs/reference/cron-json#self-revision).
+
 The non-overridable SSRF floor also recognizes metadata/control-plane IPv4 addresses carried by standardized IPv4-compatible, mapped, translatable, well-known NAT64, and 6to4 IPv6 forms. It blocks the full RFC 8215 local-use `64:ff9b:1::/48` range because the standard is technology-agnostic: this does not mean every member maps metadata, but it makes safe metadata discrimination impossible without assuming an IPv4 field location. Coverage is intentionally bounded to those standard ranges; TypeClaw does not infer arbitrary operator-specific RFC 6052 prefixes.
 
 ## Security guards — `low` tier

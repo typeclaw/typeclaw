@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { runUsage } from './index'
+import { createRecentTokenCounter, runUsage } from './index'
 import { formatJson, formatReport } from './report'
 
 let agentDir: string
@@ -789,4 +789,50 @@ describe('formatReport Sent column (provider-billed volume = input + cacheRead)'
     // 500 + 9500 = 10000 = "10k"
     expect(out).toMatch(/\b10k\b/)
   })
+})
+
+test('the recent token counter shares one scan across window starts until it expires', async () => {
+  // given: two messages an hour apart, inside the counter's window
+  const t0 = Date.parse('2026-05-10T00:00:00Z')
+  const hour = 60 * 60 * 1000
+  await writeSessionFile('s1', [
+    assistantEntry({ id: 'a', ts: t0, provider: 'p', model: 'm', input: 10, output: 0, cost: 0 }),
+    assistantEntry({ id: 'b', ts: t0 + hour, provider: 'p', model: 'm', input: 5, output: 0, cost: 0 }),
+  ])
+  let now = t0 + 2 * hour
+  const tokensSince = createRecentTokenCounter(agentDir, { windowMs: 24 * hour, ttlMs: hour, now: () => now })
+
+  // then: each window start sums its own hours
+  expect(await tokensSince(t0)).toBe(15)
+  expect(await tokensSince(t0 + hour)).toBe(5)
+
+  // when: a new message lands, the cached scan is reused until the ttl passes
+  await writeSessionFile('s2', [
+    assistantEntry({ id: 'c', ts: t0 + 2 * hour, provider: 'p', model: 'm', input: 7, output: 0, cost: 0 }),
+  ])
+  expect(await tokensSince(t0)).toBe(15)
+  now += hour
+  expect(await tokensSince(t0)).toBe(22)
+})
+
+test('concurrent callers at expiry share one scan', async () => {
+  const t0 = Date.parse('2026-05-10T00:00:00Z')
+  await writeSessionFile('s1', [
+    assistantEntry({ id: 'a', ts: t0, provider: 'p', model: 'm', input: 3, output: 0, cost: 0 }),
+  ])
+  const tokensSince = createRecentTokenCounter(agentDir, {
+    windowMs: 24 * 60 * 60 * 1000,
+    ttlMs: 60_000,
+    now: () => t0 + 1,
+  })
+
+  // when: a second caller arrives before the first scan finishes, and a file lands in between
+  const first = tokensSince(t0)
+  await writeSessionFile('s2', [
+    assistantEntry({ id: 'b', ts: t0, provider: 'p', model: 'm', input: 4, output: 0, cost: 0 }),
+  ])
+  const second = tokensSince(t0)
+
+  // then: both read the scan the first caller started
+  expect(await second).toBe(await first)
 })

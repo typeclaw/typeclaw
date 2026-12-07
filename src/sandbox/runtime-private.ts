@@ -9,7 +9,12 @@ export const CANONICAL_AGENT_RUNTIME_PRIVATE_FILES = [
 
 // Directories whose files are replaced by rename while the runtime runs. A file
 // mask needs a stable target, so these are masked as a whole. Mirrors
-// LAST_WORDS_RELATIVE_DIR in src/last-words/file.ts and
-// GITHUB_APP_SELF_RELATIVE_DIR in src/channels/adapters/github/app-self-store.ts;
-// kept as literals so the sandbox does not load those modules.
-export const CANONICAL_AGENT_RUNTIME_PRIVATE_DIRS = ['.typeclaw/last-words', '.typeclaw/github-app'] as const
+// LAST_WORDS_RELATIVE_DIR in src/last-words/file.ts,
+// GITHUB_APP_SELF_RELATIVE_DIR in src/channels/adapters/github/app-self-store.ts,
+// and CRON_RUN_STATS_RELATIVE_DIR in src/cron/run-stats.ts; kept as literals so
+// the sandbox does not load those modules.
+export const CANONICAL_AGENT_RUNTIME_PRIVATE_DIRS = [
+  '.typeclaw/last-words',
+  '.typeclaw/github-app',
+  '.typeclaw/cron-runs',
+] as const
