@@ -35,7 +35,7 @@ import type { FragmentEvent, StreamEvent } from './stream-events'
 import { readEvents, writeEventsAtomic } from './stream-io'
 import { VECTOR_INDEX_REL_PATH } from './vector/doctor'
 import { embed, EMBEDDING_MODEL_ID } from './vector/embedder'
-import type { EmbedFn } from './vector/hybrid'
+import { hybridSearch, type EmbedFn } from './vector/hybrid'
 import { topicPassage } from './vector/passages'
 import { VectorStore } from './vector/store'
 import { estimateTokens, TEXT_TOKEN_BUDGET } from './vector/truncation'
@@ -97,6 +97,8 @@ const consoleLogger: DreamingLogger = {
 // written, instead of being consolidated from a partial view.
 const INLINE_FRAGMENT_BUDGET_BYTES = 32 * 1024
 const INLINE_FRAGMENT_MAX_BYTES = 16 * 1024
+
+const RELATED_SHARD_LIMIT = 30
 
 type StreamSnapshot = {
   date: string
@@ -1101,7 +1103,7 @@ The \`references:\` list is OPTIONAL — include it only when a consolidated fra
 
 # Memory saturation
 
-Topic shards are read into session context under a prompt budget. Treat the shard set like human long-term memory: **repetition strengthens, lack of repetition saturates**. The runtime gives you per-topic strength signals at the top of the user prompt — a table with \`slug\`, \`heading\`, \`cites\` (total citation count), \`days\` (distinct calendar days those citations span), \`last reinforced\`, and \`age (d)\`. Use these numbers to decide what to do with each existing topic on this run. \`days\` is the load-bearing signal: five citations all on one day means a single debugging session that mentioned the same thing five times (a transient burst); five citations across five days means a recurring fact the user keeps coming back to (a stable signal).
+Topic shards are read into session context under a prompt budget. Treat the shard set like human long-term memory: **repetition strengthens, lack of repetition saturates**. The runtime gives you per-topic strength signals at the top of the user prompt — two tables that together list every shard with \`slug\`, \`cites\` (total citation count), \`days\` (distinct calendar days those citations span), \`last reinforced\`, and \`age (d)\`. The first holds the shards most related to this run's fragments and also shows each one's \`heading\`; the second holds all other shards and leaves headings out to stay small. When you need the heading of a shard in the second table, \`read\` its file (\`memory/topics/<slug>.md\`). Use these numbers to decide what to do with each existing topic on this run. \`days\` is the load-bearing signal: five citations all on one day means a single debugging session that mentioned the same thing five times (a transient burst); five citations across five days means a recurring fact the user keeps coming back to (a stable signal).
 
 ## Strength tiers and promotion ladder
 
@@ -1222,6 +1224,7 @@ function buildInitialPrompt(
   payload: DreamingPayload,
   snapshots: StreamSnapshot[],
   strengths: ShardStrength[],
+  relatedSlugs: readonly string[],
   overBudget: OverBudgetShard[],
 ): string {
   const today = formatLocalDate()
@@ -1232,14 +1235,30 @@ function buildInitialPrompt(
     `Dreaming state: ${join(payload.agentDir, DREAMING_STATE_FILE)}`,
   ]
 
-  const strengthTable = renderShardStrengthsTable(strengths)
-  if (strengthTable.length > 0) {
+  if (strengths.length > 0) {
     lines.push(
       '',
-      'Existing topic shard strengths (from each shard frontmatter — `cites` is total citation count, `days` is the number of distinct calendar days those citations span, `last reinforced` is the most recent reinforcement date, `age (d)` is whole days since `last reinforced` relative to today). These numbers describe how reinforced each existing topic is; the dreaming system prompt explains how to use them.',
-      '',
-      strengthTable,
+      'Existing topic shard strengths (from each shard frontmatter — `cites` is total citation count, `days` is the number of distinct calendar days those citations span, `last reinforced` is the most recent reinforcement date, `age (d)` is whole days since `last reinforced` relative to today). These numbers describe how reinforced each existing topic is; the dreaming system prompt explains how to use them. Every shard appears in exactly one of the tables below.',
     )
+    const related = new Set(relatedSlugs)
+    const relatedTable = renderRelatedShardsTable(strengths, relatedSlugs)
+    if (relatedTable.length > 0) {
+      lines.push(
+        '',
+        "Shards most related to this run's fragments, most relevant first, with their full heading. These are the likeliest reinforcement, contradiction, or merge targets, but not necessarily the only ones.",
+        '',
+        relatedTable,
+      )
+    }
+    const otherTable = renderShardStrengthsTable(strengths.filter((strength) => !related.has(strength.slug)))
+    if (otherTable.length > 0) {
+      lines.push(
+        '',
+        'All other shards. Headings are left out to keep this list small: the slug names the topic, and you `read` memory/topics/<slug>.md when you need its heading.',
+        '',
+        otherTable,
+      )
+    }
   }
 
   const overBudgetTable = renderOverBudgetTable(overBudget)
@@ -1285,18 +1304,124 @@ async function loadTopicStrengths(agentDir: string): Promise<ShardStrength[]> {
     .sort(compareShardStrengths)
 }
 
-function renderShardStrengthsTable(strengths: readonly ShardStrength[]): string {
-  if (strengths.length === 0) return ''
+// Shards most related to the inlined fragments, most relevant first. With a
+// vector index, hybridSearch ranks shards against each fragment separately and
+// the per-fragment rankings interleave, so every fragment gets its share of the
+// limit however long the batch is. Keyword overlap of the fragment topics with
+// each shard's slug and heading fills the remaining slots, and is the whole
+// answer when there is no vector index or the search fails. Only these shards
+// get their heading in the prompt; on a large memory the full heading column is
+// most of the prompt, while dreaming navigates by slug.
+async function findRelatedShardSlugs(
+  agentDir: string,
+  batch: readonly StreamSnapshot[],
+  strengths: readonly ShardStrength[],
+  vectorActive: boolean,
+  embedFn: EmbedFn,
+  logger: DreamingLogger,
+): Promise<string[]> {
+  if (strengths.length === 0) return []
+  const fragments = batch.flatMap((snap) => snap.fragments)
+  const rankings: string[][] = []
+  if (vectorActive) {
+    let store: VectorStore | undefined
+    try {
+      store = VectorStore.open(join(agentDir, VECTOR_INDEX_REL_PATH))
+      for (const fragment of fragments) {
+        // Body before topic: the fragment's own stream document is
+        // `topic\nbody\n...`, so a topic-first query would phrase-match that
+        // document and stop hybridSearch's keyword lane before it ranks shards.
+        const query = `${fragment.body}\n${fragment.topic}`
+        const results = await hybridSearch(query, store, agentDir, RELATED_SHARD_LIMIT * 2, embedFn)
+        rankings.push(results.filter((result) => result.source === 'topic').map((result) => result.key))
+      }
+    } catch (err) {
+      logger.warn(
+        `[dreaming] related-shard vector search failed; using keyword overlap: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    } finally {
+      store?.close()
+    }
+  }
+  const picked = interleave(rankings, RELATED_SHARD_LIMIT)
+  for (const slug of keywordRelatedSlugs(fragments, strengths)) {
+    if (picked.size >= RELATED_SHARD_LIMIT) break
+    picked.add(slug)
+  }
+  return [...picked]
+}
+
+function interleave(rankings: readonly string[][], limit: number): Set<string> {
+  const picked = new Set<string>()
+  const depth = Math.max(0, ...rankings.map((ranking) => ranking.length))
+  for (let rank = 0; rank < depth && picked.size < limit; rank++) {
+    for (const ranking of rankings) {
+      const slug = ranking[rank]
+      if (slug !== undefined) picked.add(slug)
+      if (picked.size >= limit) break
+    }
+  }
+  return picked
+}
+
+// IDF-weighted overlap, so words that appear in most headings (articles,
+// "user", "prefers") barely count. Tokens split on anything that is not a
+// letter or digit in any script, and match by substring so a Latin or CJK token
+// still hits inside a longer heading word.
+function keywordRelatedSlugs(fragments: readonly FragmentEvent[], strengths: readonly ShardStrength[]): string[] {
+  const tokens = [...new Set(fragments.flatMap((fragment) => keywordTokens(fragment.topic)))]
+  if (tokens.length === 0) return []
+  const haystacks = strengths.map((strength) => `${strength.slug} ${strength.heading}`.toLocaleLowerCase())
+  const idf = new Map<string, number>()
+  for (const token of tokens) {
+    const df = haystacks.filter((haystack) => haystack.includes(token)).length
+    if (df > 0) idf.set(token, Math.log((haystacks.length + 1) / df))
+  }
+  return strengths
+    .map((strength, i) => ({
+      slug: strength.slug,
+      score: [...idf].reduce((sum, [token, weight]) => (haystacks[i]!.includes(token) ? sum + weight : sum), 0),
+    }))
+    .filter((scored) => scored.score > 0)
+    .sort((a, b) => b.score - a.score || a.slug.localeCompare(b.slug))
+    .slice(0, RELATED_SHARD_LIMIT)
+    .map((scored) => scored.slug)
+}
+
+function keywordTokens(text: string): string[] {
+  return text
+    .toLocaleLowerCase()
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter((token) => token.length >= 2)
+}
+
+function renderRelatedShardsTable(strengths: readonly ShardStrength[], relatedSlugs: readonly string[]): string {
+  const bySlug = new Map(strengths.map((strength) => [strength.slug, strength]))
+  const related = relatedSlugs.flatMap((slug) => bySlug.get(slug) ?? [])
+  if (related.length === 0) return ''
   const lines = [
     '| slug | heading | cites | days | last reinforced | age (d) |',
     '| --- | --- | ---: | ---: | --- | ---: |',
   ]
-  for (const strength of strengths) {
+  for (const strength of related) {
     lines.push(
-      `| ${escapeTableCell(strength.slug)} | ${escapeTableCell(strength.heading || '(untitled)')} | ${strength.citationCount} | ${strength.distinctDays} | ${strength.lastReinforcedDate ?? '—'} | ${strength.daysSinceLastReinforced ?? '—'} |`,
+      `| ${escapeTableCell(strength.slug)} | ${escapeTableCell(strength.heading || '(untitled)')} | ${strengthCells(strength)} |`,
     )
   }
   return lines.join('\n')
+}
+
+function renderShardStrengthsTable(strengths: readonly ShardStrength[]): string {
+  if (strengths.length === 0) return ''
+  const lines = ['| slug | cites | days | last reinforced | age (d) |', '| --- | ---: | ---: | --- | ---: |']
+  for (const strength of strengths) {
+    lines.push(`| ${escapeTableCell(strength.slug)} | ${strengthCells(strength)} |`)
+  }
+  return lines.join('\n')
+}
+
+function strengthCells(strength: ShardStrength): string {
+  return `${strength.citationCount} | ${strength.distinctDays} | ${strength.lastReinforcedDate ?? '—'} | ${strength.daysSinceLastReinforced ?? '—'}`
 }
 
 function compareShardStrengths(a: ShardStrength, b: ShardStrength): number {
@@ -1413,11 +1538,19 @@ export function createDreamingSubagent(options: CreateDreamingSubagentOptions = 
       // does not apply. Gate on the same `index.db` existence the vector ops use.
       const vectorActive = existsSync(join(ctx.payload.agentDir, 'memory', '.vectors', 'index.db'))
       const overBudget = vectorActive ? findOverBudgetShards(await loadAllShards(ctx.payload.agentDir)) : []
+      const relatedSlugs = await findRelatedShardSlugs(
+        ctx.payload.agentDir,
+        batch,
+        strengths,
+        vectorActive,
+        vectorEmbedFn,
+        logger,
+      )
 
       let providerFailure: Error | undefined
       try {
         await runSession({
-          userPrompt: buildInitialPrompt(ctx.payload, batch, strengths, overBudget),
+          userPrompt: buildInitialPrompt(ctx.payload, batch, strengths, relatedSlugs, overBudget),
           onProviderFailure: (error) => {
             providerFailure = error
           },

@@ -34,7 +34,8 @@ export class VectorStore {
   static open(dbPath: string): VectorStore {
     mkdirSync(dirname(dbPath), { recursive: true })
     const db = new Database(dbPath)
-    db.run(`
+    try {
+      db.run(`
       CREATE TABLE IF NOT EXISTS vectors (
         id TEXT PRIMARY KEY,
         source TEXT NOT NULL,
@@ -46,6 +47,12 @@ export class VectorStore {
         updated_at TEXT NOT NULL
       )
     `)
+    } catch (err) {
+      // A corrupt file fails here after the handle is open; close it so the
+      // caller's fallback (and Windows, which locks open files) can move on.
+      db.close()
+      throw err
+    }
     return new VectorStore(db)
   }
 

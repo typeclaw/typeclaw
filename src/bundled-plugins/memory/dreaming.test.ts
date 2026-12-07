@@ -27,6 +27,12 @@ import { VectorStore, type VectorRow } from './vector/store'
 
 const silentLogger: DreamingLogger = { info: () => {}, warn: () => {}, error: () => {} }
 
+const zeroEmbedding: EmbedFn = async (texts) => texts.map(() => new Float32Array(8))
+
+async function createEmptyVectorIndex(): Promise<void> {
+  VectorStore.open(join(agentDir, 'memory', '.vectors', 'index.db')).close()
+}
+
 function fragmentLine(entry: string, topic = `topic-${entry}`, body = `body ${entry}`): string {
   return `${JSON.stringify({ type: 'fragment', id: `f-${entry}`, ts: '2026-05-16T12:00:00.000Z', source: 'ses_test', entry, topic, body })}\n`
 }
@@ -1158,14 +1164,217 @@ describe('dreaming subagent (orchestration)', () => {
         ['Conclusion.', '', 'fragments:', '- streams/2026-04-20#f-old'].join('\n'),
       ),
     )
-    await writeFile(streamFile('2026-04-27'), fragmentLine('new'))
+    await writeFile(streamFile('2026-04-27'), fragmentLine('new', 'unrelated'))
 
     const { prompts } = await invokeDreaming(agentDir)
 
-    expect(prompts[0]).toContain('| slug | heading | cites | days | last reinforced | age (d) |')
-    expect(prompts[0]).toMatch(/\| strong-topic \| Strong topic \| 3 \| 3 \| 2026-04-27 \|/)
-    expect(prompts[0]).toMatch(/\| weak-topic \| Weak topic \| 1 \| 1 \| 2026-04-20 \|/)
+    expect(prompts[0]).toContain('| slug | cites | days | last reinforced | age (d) |')
+    expect(prompts[0]).toMatch(/\| strong-topic \| 3 \| 3 \| 2026-04-27 \|/)
+    expect(prompts[0]).toMatch(/\| weak-topic \| 1 \| 1 \| 2026-04-20 \|/)
     expect(prompts[0]).toContain('Existing topic shard strengths')
+  })
+
+  test("shows headings only for shards related to the fragments' topics when no vector index exists", async () => {
+    // given: one shard sharing a word with the fragment topic, one unrelated
+    await writeTopicShard(
+      'bun-runtime',
+      shardText('The user prefers bun over npm', 'fragments:\n- streams/2026-04-20#f-a', { cites: 1, days: 1 }),
+    )
+    await writeTopicShard(
+      'dark-mode',
+      shardText('The user works in dark mode', 'fragments:\n- streams/2026-04-20#f-b', { cites: 1, days: 1 }),
+    )
+    await writeFile(streamFile('2026-04-27'), fragmentLine('new', 'bun install flags'))
+
+    // when
+    const { prompts } = await invokeDreaming(agentDir)
+
+    // then: the related shard keeps its heading, the unrelated one is slug-only
+    const prompt = prompts[0] ?? ''
+    expect(prompt).toContain("most related to this run's fragments")
+    expect(prompt).toMatch(/\| bun-runtime \| The user prefers bun over npm \| 1 \| 1 \|/)
+    expect(prompt).toMatch(/\| dark-mode \| 1 \| 1 \|/)
+    expect(prompt).not.toContain('The user works in dark mode')
+  })
+
+  test('matches non-Latin fragment topics against shard headings in the keyword fallback', async () => {
+    await writeTopicShard(
+      'dark-mode-preference',
+      shardText('사용자는 다크 모드를 선호한다', 'fragments:\n- streams/2026-04-20#f-a', { cites: 1, days: 1 }),
+    )
+    await writeTopicShard(
+      'package-manager',
+      shardText('사용자는 bun을 쓴다', 'fragments:\n- streams/2026-04-20#f-b', { cites: 1, days: 1 }),
+    )
+    await writeFile(streamFile('2026-04-27'), fragmentLine('new', '다크 모드 설정'))
+
+    const { prompts } = await invokeDreaming(agentDir)
+
+    const prompt = prompts[0] ?? ''
+    expect(prompt).toContain('| dark-mode-preference | 사용자는 다크 모드를 선호한다 |')
+    expect(prompt).not.toContain('사용자는 bun을 쓴다')
+  })
+
+  test('ranks related shards with the vector index when one exists', async () => {
+    // given: a shard that shares no word with the fragment, reachable only by its vector
+    await writeTopicShard(
+      'orchard-plan',
+      shardText('The user is planting an apple orchard', 'fragments:\n- streams/2026-04-20#f-a', { cites: 1, days: 1 }),
+    )
+    await writeTopicShard(
+      'dark-mode',
+      shardText('The user works in dark mode', 'fragments:\n- streams/2026-04-20#f-b', { cites: 1, days: 1 }),
+    )
+    const dims = 8
+    const aligned = new Float32Array(dims)
+    aligned[0] = 1
+    const orthogonal = new Float32Array(dims)
+    orthogonal[7] = 1
+    const store = VectorStore.open(join(agentDir, 'memory', '.vectors', 'index.db'))
+    try {
+      for (const [key, embedding] of [
+        ['orchard-plan', aligned],
+        ['dark-mode', orthogonal],
+      ] as const) {
+        store.upsert({
+          id: `topic:${key}`,
+          source: 'topic',
+          key,
+          model: EMBEDDING_MODEL_ID,
+          dims,
+          embedding,
+          contentHash: `hash:${key}`,
+        })
+      }
+    } finally {
+      store.close()
+    }
+    await writeFile(streamFile('2026-04-27'), fragmentLine('new', 'fruit trees'))
+
+    // when
+    const { prompts } = await invokeDreaming(agentDir, {
+      vectorEmbedFn: async (texts) => texts.map(() => aligned),
+    })
+
+    // then: keyword overlap alone would relate nothing, so the heading proves the vector lane ranked it first
+    expect(prompts[0]).toContain(
+      '| slug | heading | cites | days | last reinforced | age (d) |\n| --- | --- | ---: | ---: | --- | ---: |\n| orchard-plan | The user is planting an apple orchard |',
+    )
+  })
+
+  test('falls back to keyword overlap and still dreams when the vector index cannot be opened', async () => {
+    // given: a corrupt index.db
+    await writeTopicShard(
+      'bun-runtime',
+      shardText('The user prefers bun over npm', 'fragments:\n- streams/2026-04-20#f-a', { cites: 1, days: 1 }),
+    )
+    await mkdir(join(agentDir, 'memory', '.vectors'), { recursive: true })
+    await writeFile(join(agentDir, 'memory', '.vectors', 'index.db'), 'not a sqlite database'.repeat(64))
+    await writeFile(streamFile('2026-04-27'), fragmentLine('new', 'bun install flags'))
+
+    // when
+    const { prompts } = await invokeDreaming(agentDir, { vectorEmbedFn: zeroEmbedding })
+
+    // then
+    expect(prompts[0]).toContain('| bun-runtime | The user prefers bun over npm |')
+    const state = await loadDreamingState(agentDir)
+    expect(state.dreamedThrough['2026-04-27']?.dreamedIds).toEqual(['f-new'])
+  })
+
+  test("relates a single fragment to a shard that shares a term only in the shard's body", async () => {
+    // given: the shared term appears in the fragment body and the shard body, never in a heading or topic
+    await writeTopicShard(
+      'build-tooling',
+      shardText(
+        'The user standardized the build pipeline',
+        'Builds run through quuxify.\n\nfragments:\n- streams/2026-04-20#f-a',
+        {
+          cites: 1,
+          days: 1,
+        },
+      ),
+    )
+    await writeTopicShard(
+      'dark-mode',
+      shardText('The user works in dark mode', 'fragments:\n- streams/2026-04-20#f-b', { cites: 1, days: 1 }),
+    )
+    await createEmptyVectorIndex()
+    await writeFile(streamFile('2026-04-27'), fragmentLine('new', 'release notes', 'ran quuxify again before release'))
+
+    // when
+    const { prompts } = await invokeDreaming(agentDir, { vectorEmbedFn: zeroEmbedding })
+
+    // then
+    expect(prompts[0]).toContain('| build-tooling | The user standardized the build pipeline |')
+    expect(prompts[0]).not.toContain('The user works in dark mode')
+  })
+
+  test('gives the oldest and newest fragments of a long batch their related shards', async () => {
+    // given: a batch past the query-embedding chunk cap whose first and last fragments relate to
+    // different shards only by vector, with no word shared with any heading, topic, or body, among
+    // distractors that sit close to the filler text
+    await writeTopicShard(
+      'oldest-match',
+      shardText('The user tracks the first project', 'fragments:\n- streams/2026-04-20#f-a', { cites: 1, days: 1 }),
+    )
+    await writeTopicShard(
+      'newest-match',
+      shardText('The user tracks the second project', 'fragments:\n- streams/2026-04-20#f-b', { cites: 1, days: 1 }),
+    )
+    const axis = (i: number): Float32Array => {
+      const v = new Float32Array(8)
+      v[i] = 1
+      return v
+    }
+    const nearFiller = new Float32Array(8)
+    nearFiller[7] = 0.9
+    nearFiller[2] = Math.sqrt(1 - 0.81)
+    const store = VectorStore.open(join(agentDir, 'memory', '.vectors', 'index.db'))
+    try {
+      for (let d = 0; d < 60; d++) {
+        const key = `distractor-${d}`
+        await writeTopicShard(key, shardText(`Distractor fact ${d}`, `fragments:\n- streams/2026-04-20#f-d${d}`))
+        store.upsert({
+          id: `topic:${key}`,
+          source: 'topic',
+          key,
+          model: EMBEDDING_MODEL_ID,
+          dims: 8,
+          embedding: nearFiller,
+          contentHash: `hash:${key}`,
+        })
+      }
+      for (const [key, i] of [
+        ['oldest-match', 0],
+        ['newest-match', 1],
+      ] as const) {
+        store.upsert({
+          id: `topic:${key}`,
+          source: 'topic',
+          key,
+          model: EMBEDDING_MODEL_ID,
+          dims: 8,
+          embedding: axis(i),
+          contentHash: `hash:${key}`,
+        })
+      }
+    } finally {
+      store.close()
+    }
+    const filler = 'lorem ipsum dolor sit amet '.repeat(90)
+    const lines = Array.from({ length: 11 }, (_, i) =>
+      fragmentLine(`n${i}`, `note ${i}`, i === 0 ? `zorblat ${filler}` : i === 10 ? `vexmoor ${filler}` : filler),
+    )
+    await writeFile(streamFile('2026-04-27'), lines.join(''))
+    const embedByMarker: EmbedFn = async (texts) =>
+      texts.map((text) => (text.includes('zorblat') ? axis(0) : text.includes('vexmoor') ? axis(1) : axis(7)))
+
+    // when
+    const { prompts } = await invokeDreaming(agentDir, { vectorEmbedFn: embedByMarker })
+
+    // then
+    expect(prompts[0]).toContain('| oldest-match | The user tracks the first project |')
+    expect(prompts[0]).toContain('| newest-match | The user tracks the second project |')
   })
 
   test('adds every undreamed fragment id to the dreamed-id set after a successful run', async () => {
@@ -1706,7 +1915,7 @@ describe('dreaming over-budget compaction signal', () => {
     await writeTopicShard('bloated-topic', shardText('a bloated legacy topic', overBudgetBody))
     await createVectorIndex()
 
-    const { prompts } = await invokeDreaming(agentDir)
+    const { prompts } = await invokeDreaming(agentDir, { vectorEmbedFn: zeroEmbedding })
 
     expect(prompts).toHaveLength(1)
     expect(prompts[0]).toContain('Over the embedding budget')
@@ -1732,7 +1941,7 @@ describe('dreaming over-budget compaction signal', () => {
     )
     await createVectorIndex()
 
-    const { prompts } = await invokeDreaming(agentDir)
+    const { prompts } = await invokeDreaming(agentDir, { vectorEmbedFn: zeroEmbedding })
 
     expect(prompts[0]).not.toContain('Over the embedding budget')
   })
