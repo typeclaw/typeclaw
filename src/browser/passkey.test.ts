@@ -1,4 +1,5 @@
 import { describe, expect, onTestFinished, test } from 'bun:test'
+import { randomUUID } from 'node:crypto'
 
 import type { Passkey } from 'typevault'
 
@@ -77,7 +78,9 @@ function fakeChrome(options: {
     },
   })
   onTestFinished(() => void server.stop(true))
-  return { cdpUrl: `ws://127.0.0.1:${server.port}`, calls, connections }
+  // runtimeTabs caches connections by URL until their close event lands, so a port reused from the previous
+  // test's stopped server must not map to that test's dead connection.
+  return { cdpUrl: `ws://127.0.0.1:${server.port}/devtools/browser/${randomUUID()}`, calls, connections }
 }
 
 const chromeCredential = {

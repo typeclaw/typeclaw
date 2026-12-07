@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test'
+import { randomUUID } from 'node:crypto'
 
 import { JSDOM } from 'jsdom'
 
@@ -42,6 +43,8 @@ function fakeChrome(options: FakeOptions): { cdpUrl: string; calls: Call[]; subm
   }
   server = Bun.serve({
     port: 0,
+    // The address cdpUrl dials: a wildcard bind can leave its IPv4 port to another process on a busy machine.
+    hostname: '127.0.0.1',
     fetch: (req, srv) => (srv.upgrade(req, { data: undefined }) ? undefined : new Response('no', { status: 400 })),
     websocket: {
       message(ws, raw) {
@@ -108,7 +111,13 @@ function fakeChrome(options: FakeOptions): { cdpUrl: string; calls: Call[]; subm
       },
     },
   })
-  return { cdpUrl: `ws://127.0.0.1:${server.port}/devtools/browser/x`, calls, submits: () => submits }
+  // runtimeTabs caches connections by URL until their close event lands, so a port reused from the previous
+  // test's stopped server must not map to that test's dead connection.
+  return {
+    cdpUrl: `ws://127.0.0.1:${server.port}/devtools/browser/${randomUUID()}`,
+    calls,
+    submits: () => submits,
+  }
 }
 
 const password: Focus = { kind: 'editable', field: 'input[type=password]' }
