@@ -1,0 +1,131 @@
+import { join } from 'node:path'
+
+import { z } from 'zod'
+
+import { isMissingFileError, readPrivateFile, writePrivateFile } from '@/shared/private-file'
+
+// Per-job record of recent prompt-job runs, read by the self-revision signals
+// (src/cron/self-revise.ts) and the `cronSelfRevision` guard. It lives in a
+// runtime-private directory (src/sandbox/runtime-private.ts) because a run
+// must not be able to fake its own stats or reset its revision limit.
+export const CRON_RUN_STATS_RELATIVE_DIR = '.typeclaw/cron-runs'
+export const CRON_RUN_WINDOW = 20
+
+const runSchema = z.object({
+  at: z.number(),
+  tokens: z.number(),
+  calls: z.number(),
+  noop: z.boolean(),
+  // Fingerprint of the prompt the run executed, so runs before and since a
+  // prompt change can be told apart.
+  prompt: z.string(),
+})
+
+const jobSchema = z.object({
+  runs: z.array(runSchema),
+  lastSelfRevisionAt: z.number().optional(),
+  // Fingerprint of the prompt the in-flight run launched with. The guard
+  // compares it with cron.json so a run gets one prompt revision, even across
+  // several writes in one turn. Cleared when the run is recorded.
+  activePrompt: z.string().optional(),
+})
+
+const fileSchema = z.object({ version: z.literal(1), jobs: z.record(z.string(), jobSchema) })
+
+export type CronRunEntry = z.infer<typeof runSchema>
+export type CronJobRunStats = z.infer<typeof jobSchema>
+type StatsFile = z.infer<typeof fileSchema>
+
+export type CronRunStatsStore = {
+  get: (jobId: string) => Promise<CronJobRunStats>
+  // Marks the run's launched prompt. Skipped when the record exists but cannot
+  // be read, so the guard refuses revisions instead of trusting a blank record.
+  begin: (jobId: string, prompt: string, now: number) => Promise<void>
+  record: (jobId: string, run: CronRunEntry, options?: { selfRevisedAt?: number }) => Promise<void>
+}
+
+export function cronRunStatsPath(agentDir: string): string {
+  return join(agentDir, CRON_RUN_STATS_RELATIVE_DIR, 'stats.json')
+}
+
+export function promptFingerprint(prompt: string): string {
+  return Bun.hash(prompt).toString(36)
+}
+
+// An unreadable record reads as empty here: the stats only decide whether a run
+// sees a short notice, so a corrupt file must never fail a run.
+export async function readCronJobRunStats(agentDir: string, jobId: string): Promise<CronJobRunStats> {
+  return (await readStatsFile(agentDir))?.jobs[jobId] ?? { runs: [] }
+}
+
+export function createCronRunStatsStore(
+  agentDir: string,
+  logger: { warn: (message: string) => void },
+): CronRunStatsStore {
+  let tail: Promise<unknown> = Promise.resolve()
+  return {
+    get: (jobId) => readCronJobRunStats(agentDir, jobId),
+    begin: (jobId, prompt, now) =>
+      update(
+        jobId,
+        (prior) => {
+          const current = promptFingerprint(prompt)
+          // The previous run never recorded its end (the runtime stopped) and the
+          // prompt it launched with has since changed: count that as its revision.
+          const unrecorded = prior.activePrompt !== undefined && prior.activePrompt !== current
+          return { ...prior, activePrompt: current, ...(unrecorded ? { lastSelfRevisionAt: now } : {}) }
+        },
+        { requireReadable: true },
+      ),
+    record: (jobId, run, options = {}) =>
+      update(jobId, ({ activePrompt: _done, ...prior }) => {
+        const lastSelfRevisionAt = options.selfRevisedAt ?? prior.lastSelfRevisionAt
+        return {
+          runs: [...prior.runs, run].slice(-CRON_RUN_WINDOW),
+          ...(lastSelfRevisionAt !== undefined ? { lastSelfRevisionAt } : {}),
+        }
+      }),
+  }
+
+  function update(
+    jobId: string,
+    change: (prior: CronJobRunStats) => CronJobRunStats,
+    { requireReadable = false } = {},
+  ): Promise<void> {
+    const task = tail.then(async () => {
+      const read = await readStatsFile(agentDir)
+      if (read === undefined && requireReadable) throw new Error('run record unreadable; revisions paused this run')
+      const file = read ?? emptyFile()
+      file.jobs[jobId] = change(file.jobs[jobId] ?? { runs: [] })
+      await writePrivateFile(cronRunStatsPath(agentDir), JSON.stringify(file))
+    })
+    tail = task.catch(() => {})
+    return task.catch((error: unknown) => {
+      logger.warn(`[cron] ${jobId}: could not record run stats: ${error instanceof Error ? error.message : error}`)
+    })
+  }
+}
+
+// A missing record is empty; an unreadable or malformed one is undefined. The
+// next recorded run replaces it.
+async function readStatsFile(agentDir: string): Promise<StatsFile | undefined> {
+  let raw: string
+  try {
+    raw = await readPrivateFile(cronRunStatsPath(agentDir))
+  } catch (error) {
+    if (isMissingFileError(error)) return emptyFile()
+    console.warn(`[cron] run stats unreadable: ${String(error)}`)
+    return undefined
+  }
+  try {
+    const parsed = fileSchema.safeParse(JSON.parse(raw))
+    if (parsed.success) return parsed.data
+  } catch {
+    // Malformed JSON is treated like a schema mismatch.
+  }
+  return undefined
+}
+
+function emptyFile(): StatsFile {
+  return { version: 1, jobs: {} }
+}

@@ -69,6 +69,7 @@ import {
   type Scheduler,
 } from '@/cron'
 import { runUnattendedPrompt } from '@/cron/consumer'
+import { createCronRunStatsStore } from '@/cron/run-stats'
 import { logDependencyBinProblems, registerDependencyBinDoctorCheck, validateDependencyBins } from '@/dependencies'
 import { trackGithubGitIdentityEnv } from '@/git/resolve-identity'
 import { CLI_VERSION } from '@/init/cli-version'
@@ -98,6 +99,7 @@ import { createTui as createTuiDefault, type TuiOptions } from '@/tui'
 import { createTunnelManager, type TunnelManager, type TunnelManagerOptions } from '@/tunnels'
 import { setActiveTunnelManager } from '@/tunnels/active'
 import { runtimeTunnels } from '@/typevault/prompt-tunnel'
+import { createRecentTokenCounter } from '@/usage'
 import { deliverChannelWakes } from '@/watches/channel'
 import { WakeDispatcher, renderWatchReminder } from '@/watches/delivery'
 import { createBundledProbeRegistry, createProbeRunner } from '@/watches/runner'
@@ -805,6 +807,10 @@ async function startAgentRuntime(
       increment: (id, job, at) => cronCountStore?.increment(id, job, at) ?? Promise.resolve(false),
     },
     execEnv: cronExecVaultEnv,
+    selfRevise: {
+      store: createCronRunStatsStore(cwd, console),
+      agentTokensSince: createRecentTokenCounter(cwd, { windowMs: 7 * 24 * 60 * 60 * 1000, ttlMs: 60 * 60 * 1000 }),
+    },
     invokeHandler: async (job) => {
       const snap = pluginRuntime.get()
       const registered = snap.registry.cronJobs.find((j) => j.globalId === job.id)

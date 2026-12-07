@@ -2833,6 +2833,7 @@ describe('createServer cron_list handler', () => {
       schedule,
       enabled: true,
       kind: 'prompt',
+      selfRevise: true,
       prompt: 'do it',
       scheduledByRole: 'owner',
     }

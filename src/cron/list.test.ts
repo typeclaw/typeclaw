@@ -13,6 +13,7 @@ function userPromptJob(overrides: Partial<Extract<CronJob, { kind: 'prompt' }>> 
     schedule: '*/5 * * * *',
     enabled: true,
     kind: 'prompt',
+    selfRevise: true,
     prompt: 'do the thing',
     scheduledByRole: 'owner',
     ...overrides,

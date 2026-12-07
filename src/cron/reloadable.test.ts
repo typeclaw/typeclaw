@@ -232,6 +232,7 @@ describe('createCronReloadable', () => {
       schedule: '0 4 * * *',
       enabled: true,
       kind: 'prompt',
+      selfRevise: true,
       prompt: '(internal)',
       subagent: 'dreaming',
       payload: { agentDir: '/x' },
@@ -284,6 +285,7 @@ describe('createCronReloadable', () => {
       schedule: '0 4 * * *',
       enabled: true,
       kind: 'prompt',
+      selfRevise: true,
       prompt: '(internal)',
       subagent: 'dreaming',
       payload: { agentDir: '/x' },
@@ -307,6 +309,7 @@ describe('createCronReloadable', () => {
       schedule: '0 4 * * *',
       enabled: true,
       kind: 'prompt',
+      selfRevise: true,
       prompt: '(internal)',
       subagent: 'dreaming',
       payload: { agentDir: '/x' },
@@ -401,7 +404,7 @@ describe('createCronReloadable', () => {
 })
 
 function job(id: string): CronJob {
-  return { id, schedule: '* * * * *', kind: 'prompt', prompt: 'x', enabled: true }
+  return { id, schedule: '* * * * *', kind: 'prompt', selfRevise: true, prompt: 'x', enabled: true }
 }
 
 test.skipIf(fifosUnavailable)('a FIFO at cron.json fails the reload promptly and keeps the live schedule', async () => {

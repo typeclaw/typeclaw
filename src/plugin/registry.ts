@@ -250,6 +250,7 @@ function toCronJob(globalId: string, spec: PluginCronJob): CronJob {
       schedule: spec.schedule,
       enabled: spec.enabled ?? true,
       kind: 'prompt',
+      selfRevise: false,
       prompt: spec.prompt,
       scheduledByRole,
       ...(spec.timezone !== undefined ? { timezone: spec.timezone } : {}),

@@ -102,6 +102,7 @@ const promptJob = (id: string, schedule: string, overrides: PromptOverrides = {}
   id,
   schedule,
   kind: 'prompt',
+  selfRevise: true,
   prompt: overrides.prompt ?? `run ${id}`,
   enabled: overrides.enabled ?? true,
   ...(overrides.timezone !== undefined && { timezone: overrides.timezone }),
@@ -206,7 +207,7 @@ describe('createScheduler', () => {
     const recorder = createFireRecorder()
     const dueAt = new Date('2026-01-01T00:03:00Z').toISOString()
     const scheduler = createScheduler({
-      jobs: [{ id: 'future', at: dueAt, kind: 'prompt', prompt: 'run', enabled: true }],
+      jobs: [{ id: 'future', at: dueAt, kind: 'prompt', selfRevise: true, prompt: 'run', enabled: true }],
       onFire: recorder.onFire,
       clock,
       logger: silentLogger,
@@ -230,7 +231,16 @@ describe('createScheduler', () => {
     const firedAt: number[] = []
     const dueAt = start + 5 * 60 * 1000
     const scheduler = createScheduler({
-      jobs: [{ id: 'suspended', at: new Date(dueAt).toISOString(), kind: 'prompt', prompt: 'run', enabled: true }],
+      jobs: [
+        {
+          id: 'suspended',
+          at: new Date(dueAt).toISOString(),
+          kind: 'prompt',
+          selfRevise: true,
+          prompt: 'run',
+          enabled: true,
+        },
+      ],
       onFire: () => firedAt.push(clock.now()),
       clock,
       logger: silentLogger,
@@ -250,7 +260,7 @@ describe('createScheduler', () => {
     const recorder = createFireRecorder()
     const dueAt = new Date('2026-01-01T00:10:00Z').toISOString()
     const scheduler = createScheduler({
-      jobs: [{ id: 'resume-bound', at: dueAt, kind: 'prompt', prompt: 'run', enabled: true }],
+      jobs: [{ id: 'resume-bound', at: dueAt, kind: 'prompt', selfRevise: true, prompt: 'run', enabled: true }],
       onFire: recorder.onFire,
       clock,
       logger: silentLogger,
@@ -274,7 +284,7 @@ describe('createScheduler', () => {
     const recorder = createFireRecorder()
     const dueAt = new Date('2026-01-01T00:03:00Z').toISOString()
     const scheduler = createScheduler({
-      jobs: [{ id: 'backward', at: dueAt, kind: 'prompt', prompt: 'run', enabled: true }],
+      jobs: [{ id: 'backward', at: dueAt, kind: 'prompt', selfRevise: true, prompt: 'run', enabled: true }],
       onFire: recorder.onFire,
       clock,
       logger: silentLogger,
@@ -654,6 +664,7 @@ const countedPrompt = (id: string, schedule: string, count: number): CronJob => 
   id,
   schedule,
   kind: 'prompt',
+  selfRevise: true,
   prompt: `run ${id}`,
   enabled: true,
   count,
@@ -709,6 +720,7 @@ describe('end boundaries', () => {
           id: 'bounded',
           schedule: '* * * * *',
           kind: 'prompt',
+          selfRevise: true,
           prompt: 'run',
           enabled: true,
           until: '2026-01-01T00:03:00Z',
@@ -731,7 +743,16 @@ describe('end boundaries', () => {
     const clock = createFakeClock(new Date('2026-01-01T00:00:00Z').getTime())
     const recorder = createFireRecorder()
     const scheduler = createScheduler({
-      jobs: [{ id: 'oneshot', at: '2026-01-01T00:05:00Z', kind: 'prompt', prompt: 'remind', enabled: true }],
+      jobs: [
+        {
+          id: 'oneshot',
+          at: '2026-01-01T00:05:00Z',
+          kind: 'prompt',
+          selfRevise: true,
+          prompt: 'remind',
+          enabled: true,
+        },
+      ],
       onFire: recorder.onFire,
       clock,
       logger: silentLogger,
@@ -754,6 +775,7 @@ describe('end boundaries', () => {
           id: 'both',
           schedule: '* * * * *',
           kind: 'prompt',
+          selfRevise: true,
           prompt: 'run',
           enabled: true,
           until: '2026-01-01T00:10:00Z',
