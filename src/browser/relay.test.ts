@@ -156,6 +156,9 @@ describe('BrowserSkill token stream relay', () => {
   })
 })
 
+// Bun's client closes without a close frame on terminate(), which its WebSocket type does not declare.
+const dropConnection = (ws: WebSocket): void => (ws as WebSocket & { terminate: () => void }).terminate()
+
 describe('CDP relay tab holds', () => {
   // Fake Chrome that echoes each frame, logs what it received, and reports each WebSocket session ending.
   async function startLoggingDevtools() {
@@ -256,9 +259,10 @@ describe('CDP relay tab holds', () => {
     const other = await driverOn(relay, 't2')
     const release = relay.holdTab('t1')
 
-    // when the driver disconnects during the hold
+    // when the driver drops its connection during the hold (a clean close would wait for a close reply the paused
+    // relay reads only after the release)
     const closed = new Promise<void>((resolve) => (driver.ws.onclose = () => resolve()))
-    driver.ws.close()
+    dropConnection(driver.ws)
     await closed
     await other.roundTrip('ping')
 
@@ -277,9 +281,9 @@ describe('CDP relay tab holds', () => {
     const other = await driverOn(relay, 't2')
     const release = relay.holdTab('t1')
 
-    // when it disconnects during the hold
+    // when it drops its connection during the hold
     const closed = new Promise<void>((resolve) => (ws.onclose = () => resolve()))
-    ws.close()
+    dropConnection(ws)
     await closed
     await other.roundTrip('ping')
 
