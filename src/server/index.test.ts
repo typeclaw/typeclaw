@@ -512,7 +512,8 @@ describe('createServer tool event forwarding', () => {
 
     const { ws, waitFor } = await connect(`ws://localhost:${built.port}?token=secret`)
 
-    await expect(waitFor((m) => m.type === 'connected')).resolves.toMatchObject({ type: 'connected' })
+    // Awaited before the assertion: Bun 1.4.5's `.resolves` does not deliver socket messages while it waits.
+    expect(await waitFor((m) => m.type === 'connected')).toMatchObject({ type: 'connected' })
     ws.close()
   })
 
