@@ -1,7 +1,21 @@
-import { describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, test } from 'bun:test'
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 import { noopPermissionService } from '@/permissions'
 import type { PluginContext, PluginExports, ToolAfterEvent } from '@/plugin'
+import { holdSessionTmp, sessionTmpDir } from '@/sandbox'
 
 import toolResultCapPlugin, { resolveCapOptionsFromConfig } from './index'
 
@@ -136,6 +150,143 @@ describe('tool-result-cap plugin', () => {
 
     expect(event.result.content[0]).toEqual({ type: 'image', mimeType: 'image/png', data: 'A'.repeat(5000) })
     expect(logs).toEqual([])
+  })
+})
+
+describe('tool-result-cap spill', () => {
+  const sessionId = `tool-result-cap-spill-${process.pid}-${Date.now()}`
+  const spillDir = join(sessionTmpDir(sessionId), 'tool-results')
+  const big = `HEAD${'x'.repeat(40_000)}TAIL`
+
+  afterEach(() => {
+    rmSync(sessionTmpDir(sessionId), { recursive: true, force: true })
+  })
+
+  async function hooks() {
+    const { ctx } = makeCtx({ config: toolResultCapPlugin.configSchema?.parse(undefined) })
+    const exports = await loadPlugin(ctx)
+    const before = exports.hooks?.['tool.before']
+    const after = exports.hooks?.['tool.after']
+    if (!before || !after) throw new Error('hooks missing')
+    return { before, after }
+  }
+
+  function textOf(event: ToolAfterEvent): string {
+    return (event.result.content[0] as { text: string }).text
+  }
+
+  test('saves an oversized bash result to the session scratch dir and points the model at it', async () => {
+    const { after } = await hooks()
+    const event = defaultEvent({ tool: 'bash', sessionId, result: { content: [{ type: 'text', text: big }] } })
+
+    await after(event, hookCtx())
+
+    const text = textOf(event)
+    const path = /(\/tmp\/tool-results\/[0-9a-f]+\.txt)/.exec(text)?.[1]
+    expect(path).toBeDefined()
+    expect(text.startsWith('HEAD')).toBe(true)
+    expect(text.endsWith('TAIL')).toBe(true)
+    expect(text.length).toBeLessThanOrEqual(32_768)
+    expect(readFileSync(join(sessionTmpDir(sessionId), path!.slice('/tmp/'.length)), 'utf8')).toBe(big)
+  })
+
+  test.skipIf(process.platform === 'win32')(
+    'the middle of a long single line comes back through a bash character range',
+    async () => {
+      const line = `${'a'.repeat(40_000)}MIDDLE-MARKER${'b'.repeat(40_000)}`
+      const { after } = await hooks()
+      const event = defaultEvent({ tool: 'bash', sessionId, result: { content: [{ type: 'text', text: line }] } })
+
+      await after(event, hookCtx())
+
+      expect(textOf(event)).not.toContain('MIDDLE-MARKER')
+      const path = /(\/tmp\/tool-results\/[0-9a-f]+\.txt)/.exec(textOf(event))![1]!
+      const backing = join(sessionTmpDir(sessionId), path.slice('/tmp/'.length))
+      const from = `+${40_001}`
+      const range = await Bun.$`tail -c ${from} ${backing} | head -c 13`.text()
+      expect(range).toBe('MIDDLE-MARKER')
+    },
+  )
+
+  test('does not spill a read of a spill file again', async () => {
+    const { before, after } = await hooks()
+    const first = defaultEvent({ tool: 'bash', sessionId, result: { content: [{ type: 'text', text: big }] } })
+    await after(first, hookCtx())
+    const path = /(\/tmp\/tool-results\/[0-9a-f]+\.txt)/.exec(textOf(first))![1]
+
+    await before({ tool: 'read', sessionId, callId: 'read-1', args: { path } }, hookCtx())
+    const reread = defaultEvent({
+      tool: 'read',
+      sessionId,
+      callId: 'read-1',
+      result: { content: [{ type: 'text', text: `${big}MORE` }] },
+    })
+    await after(reread, hookCtx())
+
+    expect(textOf(reread)).not.toContain('/tmp/tool-results/')
+    expect(textOf(reread)).toContain('textMaxBytes=32768')
+    expect(readdirSync(spillDir)).toHaveLength(1)
+  })
+
+  test.skipIf(process.platform === 'win32')(
+    'a link planted at the spill dir keeps the head only and writes nothing through it',
+    async () => {
+      const outside = mkdtempSync(join(tmpdir(), 'spill-outside-'))
+      try {
+        mkdirSync(sessionTmpDir(sessionId), { recursive: true })
+        symlinkSync(outside, spillDir)
+        const { after } = await hooks()
+        const event = defaultEvent({ tool: 'bash', sessionId, result: { content: [{ type: 'text', text: big }] } })
+
+        await after(event, hookCtx())
+
+        expect(textOf(event)).not.toContain('/tmp/tool-results/')
+        expect(textOf(event).startsWith('HEAD')).toBe(true)
+        expect(readdirSync(outside)).toEqual([])
+      } finally {
+        rmSync(outside, { recursive: true, force: true })
+      }
+    },
+  )
+
+  test.skipIf(process.platform === 'win32')(
+    'a link planted at the spill file is replaced, not written through',
+    async () => {
+      const outside = mkdtempSync(join(tmpdir(), 'spill-outside-'))
+      const target = join(outside, 'victim')
+      try {
+        writeFileSync(target, 'original')
+        const { after } = await hooks()
+        const first = defaultEvent({ tool: 'bash', sessionId, result: { content: [{ type: 'text', text: big }] } })
+        await after(first, hookCtx())
+        const name = /\/tmp\/tool-results\/([0-9a-f]+\.txt)/.exec(textOf(first))![1]!
+        rmSync(join(spillDir, name))
+        symlinkSync(target, join(spillDir, name))
+
+        const second = defaultEvent({ tool: 'bash', sessionId, result: { content: [{ type: 'text', text: big }] } })
+        await after(second, hookCtx())
+
+        expect(readFileSync(target, 'utf8')).toBe('original')
+        expect(lstatSync(join(spillDir, name)).isSymbolicLink()).toBe(false)
+        expect(readFileSync(join(spillDir, name), 'utf8')).toBe(big)
+      } finally {
+        rmSync(outside, { recursive: true, force: true })
+      }
+    },
+  )
+
+  test('spill files go away when the session releases its scratch dir', async () => {
+    const release = holdSessionTmp(sessionId)
+    const { after } = await hooks()
+    await after(
+      defaultEvent({ tool: 'bash', sessionId, result: { content: [{ type: 'text', text: big }] } }),
+      hookCtx(),
+    )
+    expect(readdirSync(spillDir)).toHaveLength(1)
+
+    await release()
+
+    expect(existsSync(spillDir)).toBe(false)
   })
 })
 
