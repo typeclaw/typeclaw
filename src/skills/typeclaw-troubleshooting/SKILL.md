@@ -1,6 +1,6 @@
 ---
 name: typeclaw-troubleshooting
-description: Use this skill when you are stuck in a fix-it loop — you've made roughly three attempts at the same failure and you're still cycling shell commands (kill the process, re-run, `sleep`, `capture-pane`, inspect, retry) without converging. Triggers include a hung or runaway process that won't die, a `C-c` that didn't stop the program, `<defunct>`/zombie processes piling up in `ps`, an interactive program that blocks `bash` waiting for input, a script that "ran" but produced no output and no file, repeated "not found"/timeout/same-error-again loops, and any moment you catch yourself thinking "let me wait a bit more and check again" for the third time. Also read it before you start a minutes-long or input-waiting program in your own session (dev server, REPL, watcher, `docker compose up`, interactive installer) — foreground `bash` blocks until exit, and this skill has the detached tmux start/observe/drive/stop pattern. Read it before you spawn `operator` to take over the debugging — it covers the operator hand-off prompt, the tmux session pattern, killing stuck/zombie processes properly, and the edge-triggered capture-pane polling loop that the inline retry-and-sleep approach gets wrong. Also read it when `gh` works but `git push`/`git fetch` to GitHub fails with 403, "Permission denied", or "Authentication failed", or when `gh` and git seem to act as different GitHub accounts. Also read it when `vault_request` fails with `internal daemon error`.
+description: Use this skill when you are stuck in a fix-it loop — you've made roughly three attempts at the same failure and you're still cycling shell commands (kill the process, re-run, `sleep`, `capture-pane`, inspect, retry) without converging. Triggers include a hung or runaway process that won't die, a `C-c` that didn't stop the program, `<defunct>`/zombie processes piling up in `ps`, an interactive program that blocks `bash` waiting for input, a script that "ran" but produced no output and no file, repeated "not found"/timeout/same-error-again loops, and any moment you catch yourself thinking "let me wait a bit more and check again" for the third time. Also read it before you start a minutes-long or input-waiting program in your own session (dev server, REPL, watcher, `docker compose up`, interactive installer) — foreground `bash` blocks until exit, and this skill has the `run_in_background` pattern plus the tmux pattern for programs that wait for input. Read it before you spawn `operator` to take over the debugging — it covers the operator hand-off prompt, the tmux session pattern, killing stuck/zombie processes properly, and the edge-triggered capture-pane polling loop that the inline retry-and-sleep approach gets wrong. Also read it when `gh` works but `git push`/`git fetch` to GitHub fails with 403, "Permission denied", or "Authentication failed", or when `gh` and git seem to act as different GitHub accounts. Also read it when `vault_request` fails with `internal daemon error`.
 ---
 
 # typeclaw-troubleshooting
@@ -11,7 +11,15 @@ This skill is the runbook for that hand-off. Read it once you've hit the trigger
 
 ## Long-running and interactive commands
 
-Foreground `bash` blocks until the command exits. Run minutes-long or input-waiting programs (dev servers, REPLs, watchers, `docker compose up`, installers) detached in `tmux`:
+Foreground `bash` blocks until the command exits. Start minutes-long programs (builds, test suites, installs, dev servers, watchers, `docker compose up`) with `run_in_background: true`:
+
+```
+bash({ command: "bun run build", run_in_background: true })
+```
+
+The call returns a task id and a log path (`/tmp/<task-id>.log`) at once. Read or `tail` the log to observe progress. When the process exits, a system reminder brings the exit code and the output tail, so do not `sleep` and poll; do other work or end your turn. Stop a job early with `subagent_cancel` where that tool is available; a job still running when the session ends is stopped. `timeout` still applies as a kill deadline.
+
+Use `tmux` only for a program that waits for input (a REPL, a prompting installer):
 
 ```sh
 tmux new-session -d -s <name> "<cmd>"      # start
@@ -20,7 +28,7 @@ tmux send-keys -t <name> "<input>" Enter   # drive
 tmux kill-session -t <name>                # stop
 ```
 
-Use tmux only for work that belongs in your session. In an interactive session that can spawn subagents, delegate self-contained long work (builds, tests, installs, batches) to `operator` instead, so the conversation stays responsive. If the command starts failing in a loop, the rest of this skill applies.
+Use background jobs and tmux only for work that belongs in your session. In an interactive session that can spawn subagents, delegate self-contained long work (builds, tests, installs, batches) to `operator` instead, so the conversation stays responsive. If the command starts failing in a loop, the rest of this skill applies.
 
 ## The trigger, concretely
 
@@ -49,7 +57,7 @@ Spawn `operator` (background by default) so your session stays free, then keep t
 [ALREADY TRIED]: <each attempt and what happened, so operator doesn't repeat your dead ends>
 [SUCCESS CONDITION]: <something operator can verify with bash alone — "screenshot_now.png exists and is larger than 1KB", "the dev server answers 200 on :3000", "pgrep -f repro.py returns nothing">
 [CONSTRAINTS]: <don't touch X, the relevant tmux session is named Y, the workdir is Z>
-[REQUEST]: Drive the diagnose → fix → verify loop. Use a tmux session for any hung or interactive process so it can't block you (start detached, kill stuck processes by PID not C-c, poll on the success condition not a fixed sleep). Return root cause, what you changed, and whether the success condition is met.
+[REQUEST]: Drive the diagnose → fix → verify loop. Start long commands with bash run_in_background: true and act on the completion reminder instead of sleeping; use a tmux session only for a process that waits for input, and kill stuck processes by PID, not C-c. Return root cause, what you changed, and whether the success condition is met.
 ```
 
 State the success condition as something operator can check with `bash` — file exists and is non-trivially sized, a port answers, a process is gone. Operator has **no vision tools** (`look_at` is yours, not its), so "the screenshot looks right" is **not** a condition operator can verify. If the fix ultimately needs a visual check, have operator confirm the file is written and reasonably sized, then **you** call `look_at` on it after operator reports back — that final eyeball stays in your session.
