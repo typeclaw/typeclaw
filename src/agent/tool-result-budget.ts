@@ -84,11 +84,14 @@ export function wrapAgentToolWithBudget<TParams extends TSchema, TDetails = unkn
       if (state.exhausted) {
         return buildExhaustedResult(budget, state) as Awaited<ReturnType<typeof originalExecute>>
       }
-      const result = await originalExecute(toolCallId, args, signal, onUpdate)
-      state.used += bytesOfContent(result.content as { type: string; text?: string }[] | undefined)
-      if (state.used >= budget.maxTotalBytes) {
-        state.exhausted = true
+      let result: Awaited<ReturnType<typeof originalExecute>>
+      try {
+        result = await originalExecute(toolCallId, args, signal, onUpdate)
+      } catch (error) {
+        chargeBytes(budget, state, error instanceof Error ? Buffer.byteLength(error.message, 'utf8') : 0)
+        throw error
       }
+      chargeBytes(budget, state, bytesOfContent(result.content as { type: string; text?: string }[] | undefined))
       return result
     },
   }
@@ -110,12 +113,24 @@ export function wrapToolDefinitionWithBudget<TParams extends TSchema, TDetails =
       if (state.exhausted) {
         return buildExhaustedResult(budget, state) as Awaited<ReturnType<typeof originalExecute>>
       }
-      const result = await originalExecute(toolCallId, args, signal, onUpdate, ctx)
-      state.used += bytesOfContent(result.content as { type: string; text?: string }[] | undefined)
-      if (state.used >= budget.maxTotalBytes) {
-        state.exhausted = true
+      let result: Awaited<ReturnType<typeof originalExecute>>
+      try {
+        result = await originalExecute(toolCallId, args, signal, onUpdate, ctx)
+      } catch (error) {
+        // Pi shows a thrown message to the model as the tool result, so it
+        // draws from the same budget (a failed codemode cell carries its output).
+        chargeBytes(budget, state, error instanceof Error ? Buffer.byteLength(error.message, 'utf8') : 0)
+        throw error
       }
+      chargeBytes(budget, state, bytesOfContent(result.content as { type: string; text?: string }[] | undefined))
       return result
     },
+  }
+}
+
+function chargeBytes(budget: ToolResultBudget, state: BudgetState, bytes: number): void {
+  state.used += bytes
+  if (state.used >= budget.maxTotalBytes) {
+    state.exhausted = true
   }
 }

@@ -252,7 +252,7 @@ describe.skipIf(!bwrapAvailable)('codemode real bwrap boundary', () => {
     }
   }, 60_000)
 
-  test("repeated print-only cells exhaust the reviewer's tool-result budget", async () => {
+  test("printed output of successful and failed cells exhausts the reviewer's tool-result budget", async () => {
     // given the reviewer's budgeted tool names with a small cap
     const reviewerBudget = createReviewerSubagent().toolResultBudget
     if (reviewerBudget === undefined) throw new Error('reviewer has no budget')
@@ -279,18 +279,16 @@ describe.skipIf(!bwrapAvailable)('codemode real bwrap boundary', () => {
     try {
       const tool = tools.find((definition) => definition.name === 'codemode')
       if (tool === undefined) throw new Error('missing codemode definition')
-      const cell = () =>
-        tool.execute('codemode-budget', { code: 'print("x".repeat(1000))' }, undefined, undefined, testContext(dir))
+      const cell = (code: string) => tool.execute('codemode-budget', { code }, undefined, undefined, testContext(dir))
 
-      // when cells with no nested tool calls print past the cap
-      const first = await cell()
-      const second = await cell()
-      const third = await cell()
+      // when one cell prints and succeeds, then one prints and fails, past the cap
+      const printed = await cell('print("x".repeat(1000))')
+      await expect(cell('print("x".repeat(1000)); throw new Error("boom")')).rejects.toThrow('boom')
+      const next = await cell('print("x")')
 
-      // then the cell that crosses the cap still returns, and the next one is refused
-      expect(first.details).not.toMatchObject({ budgetExhausted: true })
-      expect(second.details).not.toMatchObject({ budgetExhausted: true })
-      expect(third.details).toMatchObject({ budgetExhausted: true })
+      // then the failed cell's output counts too, and the next cell is refused
+      expect(printed.details).not.toMatchObject({ budgetExhausted: true })
+      expect(next.details).toMatchObject({ budgetExhausted: true })
     } finally {
       await runtime.dispose()
     }
