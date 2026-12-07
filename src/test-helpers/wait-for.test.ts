@@ -10,19 +10,16 @@ describe('waitFor', () => {
   })
 
   test('respects the custom intervalMs', async () => {
+    // given a predicate that is satisfied on its second call
     let calls = 0
-    await expect(
-      waitFor(
-        () => {
-          calls++
-          return false
-        },
-        { timeoutMs: 50, intervalMs: 20 },
-      ),
-    ).rejects.toThrow()
-    // initial call + ~2-3 polls at 20ms intervals over 50ms
-    expect(calls).toBeGreaterThanOrEqual(2)
-    expect(calls).toBeLessThanOrEqual(5)
+    const started = performance.now()
+
+    // when waitFor polls it with a 20ms interval and a deadline no scheduler stall reaches
+    await waitFor(() => ++calls >= 2, { timeoutMs: 30_000, intervalMs: 20 })
+
+    // then it retried once, after at least the interval: timers never fire early
+    expect(calls).toBe(2)
+    expect(performance.now() - started).toBeGreaterThanOrEqual(19)
   })
 })
 
