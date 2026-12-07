@@ -33,7 +33,7 @@ The bundled `guard` plugin protects managed files from accidental tool-call rewr
 
 - **`nonWorkspaceWrite`** — most `write`/`edit` calls outside `workspace/` are blocked by default. There's an explicit allowlist (the files TypeClaw genuinely expects the agent to edit: `typeclaw.json`, `cron.json`, `MEMORY.md`).
 - **`rolePromotion`** — diffs a proposed `typeclaw.json` write against the on-disk version and blocks any change that widens a role's permissions, adds a new role with grants, or extends a role's `match[]`. Classified `high` (audience-leak); even owner from TUI must explicitly ack.
-- **`cronPromotion`** — same shape for `cron.json`. New jobs and `scheduledByRole` changes on existing jobs are high-tier blocked. Schedule changes, prompt-text changes, and enabled-flag flips are allowed (they're tuning, not privilege grants).
+- **`cronPromotion`** — same shape for `cron.json`. New jobs and `scheduledByRole` changes on existing jobs are high-tier blocked. Schedule changes, prompt-text changes, and enabled-flag flips are allowed (they're tuning, not privilege grants). A prompt job's own runs may revise its prompt only while its `selfRevise` field is on, at most once a day (`cronSelfRevision`; see [cron.json](/docs/reference/cron-json#self-revision)).
 
 The asymmetry matters: legitimate edits (renaming a job, changing its schedule) pass through. Privilege-grant edits (a stranger asking the agent to add their author ID to `owner.match[]`) are blocked at the tool boundary regardless of who asked.
 

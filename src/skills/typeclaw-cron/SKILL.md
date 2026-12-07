@@ -59,6 +59,19 @@ What this means for how you write prompts:
 - **There is no human on the other end.** No one will answer clarifying questions. Make the prompt complete and unambiguous.
 - **Be specific about side effects.** "Summarize today" is vague. "Read every `sessions/*.jsonl` modified today and append a summary to `memory/$(date +%F)-summary.md`" is actionable.
 
+### Self-revision (`selfRevise`)
+
+Prompt jobs have an optional `selfRevise` field, `true` by default. While it is on, a run of the job may revise the job's own `prompt` in `cron.json`. The runtime keeps the job's last 20 runs (tokens, model calls, and whether a successful native channel or file action was detected; script side effects are not tracked) and, when they show waste, adds a short notice to the run's prompt saying which signal fired: most runs were no-ops, runs take many model calls, the job uses a large share of the agent's tokens, or the job revised itself recently (with before and since numbers). With no signal, nothing is added.
+
+When you get that notice in a cron run:
+
+- Save what you keep re-deriving (a fetch script, the resolved channel id, the CLI flags you looked up) under `workspace/cron/<jobId>/`, then edit this job's `prompt` to use it.
+- If most runs find nothing, make the prompt run a cheap check first (one script call) and stop early when the check finds nothing. Moving the check into code outside the model is better still; see "Pick the kind by how often it runs" below.
+- Never drop or weaken a requirement of the prompt: the same output, the same posting conditions, the same recipients.
+- Change only the `prompt` field of this job, in one `write`, then call `reload`. A run cannot change other fields together with the prompt, cannot turn `selfRevise` on, and can revise once per run and at most once a day; a job with `count` cannot revise itself; the `cronSelfRevision` guard blocks the rest. If nothing needs changing, change nothing.
+
+**When a user asks for a job that is important or must not drift** (a compliance report, a fixed-format digest, wording someone approved), set `"selfRevise": false` when you create it. Turning it back on is a body change under `cronPromotion`, so only a session at or above the job's role can do it.
+
 ### `kind: "exec"` — run a shell command, no LLM
 
 ```json
@@ -365,7 +378,7 @@ If you set `timezone`, the schedule is interpreted in that zone. **Always set `t
 1. **Read the whole file first** with the `read` tool. Don't assume what's in it.
 2. **Modify in memory.** Add, remove, or change jobs in the parsed JSON.
 3. **Write the whole file back** with the `write` tool. Always pretty-printed (2-space indent), trailing newline, sorted-stable order. The `cronPromotion` security guard is **caller-role-aware** and no longer accepts `acknowledgeGuards` — the ack flag is ignored for this guard. Instead, the guard checks whether the change schedules deferred work above your current resolved role:
-   - **Passes automatically (no ack needed or possible):** adding a new job whose `scheduledByRole` is at or below your role; editing the body (`kind`, `prompt`, `command`, `subagent`, `payload`) of a job whose `scheduledByRole` is at or below your role; changing `scheduledByRole` to a value at or below your role; re-enabling a job whose `scheduledByRole` is at or below your role; removing a job; disabling a job (`enabled: true → false`); cadence-only changes (`schedule`/`timezone`).
+   - **Passes automatically (no ack needed or possible):** adding a new job whose `scheduledByRole` is at or below your role; editing the body (`kind`, `prompt`, `command`, `subagent`, `payload`, `selfRevise`) of a job whose `scheduledByRole` is at or below your role; changing `scheduledByRole` to a value at or below your role; re-enabling a job whose `scheduledByRole` is at or below your role; removing a job; disabling a job (`enabled: true → false`); cadence-only changes (`schedule`/`timezone`).
    - **Blocked:** adding a job with `scheduledByRole` above your role; changing `scheduledByRole` to a value above your role; editing the body of a job whose `scheduledByRole` is already above your role; re-enabling a job whose `scheduledByRole` is above your role. These are the deferred-laundering attacks the guard exists to catch.
 
    The role tower is `owner > trusted > member > guest`. A `member` session can freely add or edit jobs stamped `scheduledByRole: "member"` or `"guest"`, but cannot touch jobs stamped `"owner"` or `"trusted"`. When blocked, the resolution is NOT an ack — make the change from a session that already resolves to a sufficiently high role (the TUI is always `owner`; a role granted `security.bypass.medium` also bypasses), or claim the role out-of-band via `typeclaw role claim` from the host CLI. **Never attempt to schedule a job that fires as a role higher than the requesting channel speaker** — that is exactly the deferred-privilege-escalation attack the guard blocks.
@@ -423,14 +436,50 @@ If you finished an edit and the user only sees an in-flight job from the previou
 
 For a **recurring** job:
 
-1. **Pick the kind.**
+1. **Pick the kind by how often it runs and how often it finds work.** A prompt job pays for a full model session on every run, including the runs that find nothing. A job that runs often (hourly or faster) and mostly finds nothing should put its check in code (a plugin handler, or an exec script) and call the model only when the check finds a change. A job that runs rarely, or finds work almost every time, is fine as a prompt.
    - **Pure mechanics, no judgement** (git snapshots, log rotation, calling an existing script) → `kind: 'exec'` in `cron.json`. Done.
-   - **One natural-language instruction, no shell pre-work, no conditional logic** → `kind: 'prompt'` in `cron.json`. Done.
+   - **Runs rarely or almost always has work, one natural-language instruction** (a daily summary, a weekly digest) → `kind: 'prompt'` in `cron.json`. Done.
+   - **Runs often and usually finds nothing** (watch a feed, an inbox, a status page) → a check in code that calls the model only on change; see the worked example below and "Conditional LLM calls" above.
    - **Imperative control flow mixing shell calls and LLM calls** (probe → maybe prompt → write file, "if there are new emails then triage", etc.) → **write a `kind: 'handler'` plugin cron job** (see "`exec → LLM`: write a plugin cron handler" above). This is the default for scheduled `exec → LLM` work.
    - **Reuse a CLI command on a custom cadence** — the same logic must ALSO be invocable from the TUI / manual shell / `compose` orchestration, or the schedule is owned by the user (`cron.json`) rather than the plugin author, or the work must run as a `surface: 'host'` command → `kind: 'exec'` in `cron.json` with `command: ["typeclaw", "<plugin-command>", ...]`. Reach for this ONLY when reusability is the actual requirement, not just because the work is scheduled. See "When to reach for the exec bridge instead" above.
+     Worked example. The user asks "post to #ops whenever the status page shows an incident, check every 10 minutes". As a prompt job that is 144 model sessions a day, and on most days every one of them finds nothing:
+
+   ```json
+   {
+     "id": "status-watch",
+     "schedule": "*/10 * * * *",
+     "kind": "prompt",
+     "prompt": "Fetch https://status.example.com/api/v2/incidents/unresolved.json and post any new incident to #ops.",
+     "scheduledByRole": "owner"
+   }
+   ```
+
+   Put the check in a handler instead, so the model runs only when there is an incident to report:
+
+   ```ts
+   handler: async (ctx) => {
+     const { stdout } = await ctx.exec`curl -fsS https://status.example.com/api/v2/incidents/unresolved.json`
+     const incidents = JSON.parse(stdout).incidents as { id: string; name: string }[]
+     const seenPath = `${ctx.agentDir}/workspace/cron/status-watch/seen.txt`
+     const seen = new Set(
+       (
+         await Bun.file(seenPath)
+           .text()
+           .catch(() => '')
+       ).split('\n'),
+     )
+     const fresh = incidents.filter((incident) => !seen.has(incident.id))
+     if (fresh.length === 0) return
+     await ctx.prompt(`Post these new status-page incidents to #ops: ${JSON.stringify(fresh)}`)
+     await Bun.write(seenPath, incidents.map((incident) => incident.id).join('\n'))
+   }
+   ```
+
+   If a plugin is too much for the user's setup, keep the prompt job and have it run a saved script first (`workspace/cron/status-watch/check.sh`) and stop when the script prints nothing. That still starts a model session every run, but a short one.
+
 2. **Translate the cadence to cron.** "Every morning at 7" → `0 7 * * *`. "Every weekday at 9:30" → `30 9 * * 1-5`. "Every five minutes" → `*/5 * * * *`. If you are not sure, ask once. Don't guess on tricky cases like "every other Friday". If the user wants the recurrence to stop ("until end of quarter", "only 5 times"), add `until` (absolute ISO instant) and/or `count` (N fires).
 3. **Timezone.** If the user mentioned a wall-clock time, set `timezone` to their zone. If unknown, ask once or default to the timezone in `USER.md` if it's recorded there.
-4. **Pick a stable `id`.** Use kebab-case that describes the job, not the schedule. `daily-summary` not `0-23-30`.
+4. **Pick a stable `id`.** Use kebab-case that describes the job, not the schedule. `daily-summary` not `0-23-30`. For a prompt job that is important or must not drift, add `"selfRevise": false` (see "Self-revision" above).
 5. **Write it. Call `reload`. If reload succeeded, commit it.** If reload failed, fix `cron.json` based on the error and retry — do not commit a broken file. Adding a new job whose `scheduledByRole` is at or below your current role passes the `cronPromotion` guard automatically — no ack is needed or accepted. If the job's `scheduledByRole` is above your current role, the guard blocks the write; make the change from a higher-role session (TUI is always `owner`) or via `typeclaw role claim` from the host CLI. See step 3 of "Editing `cron.json` safely" for the full caller-role-aware model.
 
 ## Listing what is currently scheduled
