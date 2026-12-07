@@ -423,7 +423,7 @@ function enumeratePaths(obj: Record<string, unknown>, prefix = ''): string[] {
 }
 
 function shouldRecurse(path: string): boolean {
-  return path === 'docker' || path === 'git' || path === 'permissions' || path === 'watches'
+  return path === 'docker' || path === 'git' || path === 'permissions' || path === 'watches' || path === 'experimental'
 }
 
 // `roles.match` / `roles.permissions` are optional virtual paths and `git.user`

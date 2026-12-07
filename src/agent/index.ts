@@ -1427,8 +1427,9 @@ export async function createResourceLoader(options: CreateResourceLoaderOptions 
       : options.subagentRegistry !== undefined
         ? renderPublicSubagentRoster(options.subagentRegistry)
         : DEFAULT_SUBAGENT_ROSTER
-  const branding = getConfig().branding
-  const policy = buildSystemPolicy(branding)
+  const { branding, experimental } = getConfig()
+  const obsessiveTodo = experimental.obsessiveTodo
+  const policy = buildSystemPolicy(branding, obsessiveTodo)
 
   // Kick off the independent I/O paths concurrently. Sequential awaits
   // here used to be the dominant cold-start cost amplifier: loadSelf is 2
@@ -1501,6 +1502,7 @@ export async function createResourceLoader(options: CreateResourceLoaderOptions 
   const systemPrompt = composeSystemPrompt({
     mode,
     branding,
+    obsessiveTodo,
     self,
     subagentRoster,
     ...(options.runtimeVersion !== undefined ? { runtimeVersion: options.runtimeVersion } : {}),

@@ -1010,6 +1010,12 @@ export const configSchema = z
       .object({ maxTriggerTokens: z.number().int().min(60_000).optional() })
       .strict()
       .default({}),
+    // Opt-in experiments; each may change or graduate to a regular field.
+    // `obsessiveTodo` asks the agent to record every actionable request as a
+    // todo, single-step ones included, so todo continuation resumes requests
+    // that stop before their result is delivered. Read per session, so a
+    // reload applies to sessions created afterwards.
+    experimental: z.strictObject({ obsessiveTodo: z.boolean().default(false) }).prefault({}),
   })
   .catchall(z.unknown())
 
@@ -1302,6 +1308,7 @@ export const FIELD_EFFECTS: Record<string, FieldEffect> = {
   'roles.permissions': 'restart-required',
   branding: 'applied',
   compaction: 'applied',
+  'experimental.obsessiveTodo': 'applied',
 }
 
 // Stable JSON for value comparison. Fields are small JSON-shaped objects, so

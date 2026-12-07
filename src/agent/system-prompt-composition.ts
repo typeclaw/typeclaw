@@ -64,6 +64,9 @@ export type SystemPromptComposition = {
   // block is dropped, and the runtime-disclosure rule is appended. Defaults to
   // true. Mirrors `config.branding`.
   branding?: boolean
+  // Mirrors `config.experimental.obsessiveTodo`: the policy asks for a todo
+  // per actionable request. Defaults to false.
+  obsessiveTodo?: boolean
   self: string
   // Pre-rendered interactive-context roster (from `renderPublicSubagentRoster`).
   // Kept as a ready string so this composer stays pure and registry-free; the
@@ -119,7 +122,7 @@ export type SystemPromptComposition = {
 // inline layout for sessions whose persisted prompt already carries them.
 export function composeSystemPrompt(parts: SystemPromptComposition): string {
   const branding = parts.branding ?? true
-  let prompt = `${buildSystemPolicy(branding)}\n\n${parts.self}`
+  let prompt = `${buildSystemPolicy(branding, parts.obsessiveTodo ?? false)}\n\n${parts.self}`
   if (branding && parts.runtimeVersion !== undefined) {
     prompt = `${prompt}\n\n${renderRuntimeBlock(parts.runtimeVersion)}`
   }
