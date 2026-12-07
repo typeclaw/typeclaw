@@ -10,6 +10,9 @@ import { isMissingFileError, readPrivateFile, writePrivateFile } from '@/shared/
 // must not be able to fake its own stats or reset its revision limit.
 export const CRON_RUN_STATS_RELATIVE_DIR = '.typeclaw/cron-runs'
 export const CRON_RUN_WINDOW = 20
+// Once a job's completion check has stayed idle for a full window, it is sent
+// on one run in this many until it acts again.
+export const COMPLETION_CHECK_SAMPLE_EVERY = 5
 
 const runSchema = z.object({
   at: z.number(),
@@ -19,6 +22,10 @@ const runSchema = z.object({
   // Fingerprint of the prompt the run executed, so runs before and since a
   // prompt change can be told apart.
   prompt: z.string(),
+  // What the end-of-run completion check did: made a tool call (`acted`), made
+  // none (`idle`), or was left out by sampling (`skipped`). Absent when the
+  // check did not run for another reason, which keeps the job fully checked.
+  check: z.enum(['acted', 'idle', 'skipped']).optional(),
 })
 
 const jobSchema = z.object({
@@ -46,6 +53,20 @@ export type CronRunStatsStore = {
 
 export function cronRunStatsPath(agentDir: string): string {
   return join(agentDir, CRON_RUN_STATS_RELATIVE_DIR, 'stats.json')
+}
+
+// The completion check exists to catch fixable give-ups, and on most runs of a
+// frequent job it changes nothing. A job whose check stayed idle over a full
+// window of runs moves to sampled checking; one acting run, or a run whose
+// check outcome is unknown, restores checking on every run.
+export function completionCheckSampled(runs: readonly CronRunEntry[]): boolean {
+  const window = runs.slice(-CRON_RUN_WINDOW)
+  return window.length >= CRON_RUN_WINDOW && window.every((run) => run.check === 'idle' || run.check === 'skipped')
+}
+
+export function shouldSendCompletionCheck(runs: readonly CronRunEntry[]): boolean {
+  if (!completionCheckSampled(runs)) return true
+  return runs.slice(-(COMPLETION_CHECK_SAMPLE_EVERY - 1)).every((run) => run.check === 'skipped')
 }
 
 export function promptFingerprint(prompt: string): string {

@@ -78,6 +78,12 @@ The bundled security plugin's `cronSelfRevision` guard bounds what a run of a pr
 
 Rescheduling or removing itself without a prompt change, and edits to other jobs, follow the usual `cronPromotion` rules. Each self-revision writes one operator log line (`[cron] <id>: run revised its own prompt in cron.json`). Turning `selfRevise` on counts as an executable-body change for `cronPromotion`, so a session cannot enable it on a job that runs above its own role.
 
+## Completion check
+
+Before a prompt run ends, the runtime may send its session a completion check: the run may end only once the job's result is delivered, it verified there is nothing to do, or a failing step still fails after a different approach. Every run gets the check unless the job is in sampled mode. Watch wakes and `subagent` jobs never get it.
+
+The run record notes whether each run's check made any tool call. A job whose last 20 runs of its current prompt all had a finished check with no tool call (or were sampled out) gets the check on one run in five. An acting check restores the check on every run, and so does an unknown outcome: a run that failed before the check, a check that did not finish, or a run recorded before outcomes were kept. A job with fewer than 20 recorded runs of its current prompt, including a job whose prompt was just edited, is always checked. Each switch writes one operator log line (`[cron] <id>: completion check idle for 20 runs; sending it on 1 run in 5`, `[cron] <id>: completion check back on every run`).
+
 ## Per-job coalescing
 
 If a job is still running when its next tick fires, the next tick is dropped for that specific job (and logged), not queued. Other jobs are unaffected.
