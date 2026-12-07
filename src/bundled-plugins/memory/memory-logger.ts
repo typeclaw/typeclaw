@@ -296,7 +296,12 @@ function renderPreload(preload: TranscriptPreload): string {
   ]
   if (preload.repeatedSystemRecordIds.length > 0) {
     header.push(
-      `${preload.repeatedSystemRecordIds.length} parent system record(s) appear as "repeated-system-record" stubs: each is byte-identical to a system record an earlier committed page already covered. If this page's evidence depends on one, read it with the repeated-system-record reader tool (pass its id, then the returned offset to continue); this is allowed even when the page reaches the end of the transcript.`,
+      `${preload.repeatedSystemRecordIds.length} parent system record(s) appear as "repeated-system-record" stubs: each is byte-identical to a system record an earlier committed page already covered. If this page's evidence depends on one, read it with the full-record reader tool (pass its id, then the returned offset to continue); this is allowed even when the page reaches the end of the transcript.`,
+    )
+  }
+  if (preload.clampedToolResultIds.length > 0) {
+    header.push(
+      `${preload.clampedToolResultIds.length} tool result(s) show only the head and tail of their output around a "[memory-logger view: N bytes of tool output omitted]" marker. If the surrounding conversation shows durable evidence sits in an omitted part (for example, the user asked to learn a rule from a long file), read that record with the full-record reader tool (pass its id, then the returned offset to continue); this is allowed even when the page reaches the end of the transcript.`,
     )
   }
   return [...header, '<transcript>', preload.text, '</transcript>'].join('\n')
@@ -383,6 +388,7 @@ export function createMemoryLoggerSubagent(
         entries: Set<string>
         systemRecords: string[]
         repeatedSystemRecordIds: Set<string>
+        clampedToolResultIds: Set<string>
         committed: boolean
         closed: boolean
         pending: number
@@ -451,7 +457,7 @@ export function createMemoryLoggerSubagent(
   })
   const systemRecordTool = createSystemRecordTool({
     transcriptPath: () => currentTranscriptPath,
-    repeatedIds: () => page?.repeatedSystemRecordIds ?? new Set(),
+    readableIds: () => new Set([...(page?.repeatedSystemRecordIds ?? []), ...(page?.clampedToolResultIds ?? [])]),
   })
   const customTools = [findEntryTool, appendTool, storeReferenceTool, pageWatermarkTool, systemRecordTool]
   return {
@@ -554,6 +560,7 @@ export function createMemoryLoggerSubagent(
               entries: new Set(preload.entryIds),
               systemRecords: preload.systemRecords,
               repeatedSystemRecordIds: new Set(preload.repeatedSystemRecordIds),
+              clampedToolResultIds: new Set(preload.clampedToolResultIds),
               committed: false,
               closed: false,
               pending: 0,

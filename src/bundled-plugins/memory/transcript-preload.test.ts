@@ -113,6 +113,28 @@ describe('buildTranscriptPreload', () => {
     expect(sawNext).toBe(true)
   })
 
+  test('covers a clamped tool result whole on the page and continues to later records', async () => {
+    const result = JSON.stringify({
+      type: 'message',
+      id: 'result',
+      parentId: 'call',
+      message: {
+        role: 'toolResult',
+        toolCallId: 'call-1',
+        content: [{ type: 'text', text: `${'출력 '.repeat(40_000)}종료 코드 0` }],
+      },
+    })
+    const path = transcript([result, entry('next', '이 결정을 기억해 주세요.')])
+
+    const preload = await buildTranscriptPreload(path, null, { maxBytes: 32 * 1024 })
+    const [shown, next] = preload!.text.split('\n').map((line) => JSON.parse(line))
+
+    expect(shown).toMatchObject({ type: 'message', id: 'result', parentId: 'call', message: { toolCallId: 'call-1' } })
+    expect(shown.message.content[0].text).toEndWith('종료 코드 0')
+    expect(next.id).toBe('next')
+    expect(preload).toMatchObject({ entryIds: ['result', 'next'], checkpoint: 'next', nextOffset: null })
+  })
+
   test('replays a changed partial entry instead of applying a stale cursor to new content', async () => {
     const path = transcript([entry('big', 'first '.repeat(2000))])
     const first = await buildTranscriptPreload(path, null, { maxBytes: 1024 })
