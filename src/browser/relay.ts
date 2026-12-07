@@ -1,7 +1,8 @@
 import { timingSafeEqual } from 'node:crypto'
 import { connect, createServer, type Server, type Socket } from 'node:net'
+import { Writable } from 'node:stream'
 
-import { createTextMessageTap } from './ws-tap'
+import { createCloseFrameFilter, createTextMessageTap } from './ws-tap'
 
 // The managed Chrome runs in a network-isolated sandbox, so its DevTools port
 // is unreachable from model bash. This relay is the only path in: a loopback
@@ -234,14 +235,24 @@ function pipeUpgrade(
           upstream.on('data', skipResponseHead(taps.fromBrowser))
         }
         // The close handler below owns upstream teardown, so a reply Chrome still
-        // owes this connection is not cut off by the client's end.
-        client.pipe(upstream, { end: false })
+        // owes this connection is not cut off by the client's end. Chrome ends
+        // the session on the driver's close frame, so the relay ends the
+        // driver's connection itself instead of forwarding it. No close reply
+        // is written: it could land inside a Chrome frame still being piped.
+        const toUpstream =
+          taps === undefined
+            ? upstream
+            : closeFramesDropped(upstream, () => {
+                upstream.unpipe(client)
+                client.end()
+              })
+        client.pipe(toUpstream, { end: false })
         upstream.pipe(client)
         client.resume()
         if (taps !== undefined)
           holds.track({
             client,
-            upstream,
+            upstream: toUpstream,
             targets: taps.targets,
             webAuthnOn: taps.webAuthnOn,
             resetWebAuthn: taps.resetWebAuthn,
@@ -430,9 +441,21 @@ function tabTaps(
   }
 }
 
+function closeFramesDropped(upstream: Socket, onClose: () => void): Writable {
+  const filter = createCloseFrameFilter(onClose)
+  return new Writable({
+    write(chunk: Buffer, _encoding, done) {
+      const kept = filter(chunk)
+      // A write failure is the upstream's own error, which its handler already turns into teardown.
+      if (kept.length === 0 || upstream.destroyed) return done()
+      upstream.write(kept, () => done())
+    },
+  })
+}
+
 type Piped = {
   client: Socket
-  upstream: Socket
+  upstream: Writable
   targets: ReadonlySet<string>
   webAuthnOn: (targetId: string) => boolean
   resetWebAuthn: (targetId: string) => void

@@ -68,6 +68,43 @@ export function createTextMessageTap(onText: (text: string) => void, maxMessageB
   }
 }
 
+// Passes a WebSocket byte stream through with its close frames removed, calling `onClose` for each. Bytes go out
+// as they arrive; only an incomplete frame header waits for the next chunk.
+export function createCloseFrameFilter(onClose: () => void): (chunk: Buffer) => Buffer {
+  let pending: Buffer = Buffer.alloc(0)
+  let passBytes = 0
+  let dropBytes = 0
+  return (chunk) => {
+    const data = pending.length === 0 ? chunk : Buffer.concat([pending, chunk])
+    pending = Buffer.alloc(0)
+    const kept: Buffer[] = []
+    let offset = 0
+    while (offset < data.length) {
+      if (passBytes > 0 || dropBytes > 0) {
+        const run = Math.min(passBytes || dropBytes, data.length - offset)
+        if (passBytes > 0) {
+          kept.push(data.subarray(offset, offset + run))
+          passBytes -= run
+        } else dropBytes -= run
+        offset += run
+        continue
+      }
+      const header = readFrameHeader(data, offset)
+      if (header === undefined) {
+        pending = Buffer.from(data.subarray(offset))
+        break
+      }
+      if (header.opcode === CLOSE_OPCODE) {
+        dropBytes = header.headerBytes + header.length
+        onClose()
+      } else passBytes = header.headerBytes + header.length
+    }
+    return kept.length === 1 ? kept[0]! : Buffer.concat(kept)
+  }
+}
+
+const CLOSE_OPCODE = 8
+
 type FrameHeader = { fin: boolean; opcode: number; length: number; mask: Buffer | undefined; headerBytes: number }
 
 function readFrameHeader(data: Buffer, offset: number): FrameHeader | undefined {

@@ -68,7 +68,7 @@ export async function runBunInstall(cwd: string, opts?: InstallRunnerOptions): P
     return await withOperatorDotenvHidden(cwd, async () => {
       await opts?.beforeInstall?.()
       return await runTimedBunProcess({
-        cmd: hostBunCommand(['install', ...HOST_INSTALL_FLAGS, ...(opts?.force ? ['--force'] : [])]),
+        cmd: hostBunCommand(['install', ...agentFolderInstallFlags(cwd), ...(opts?.force ? ['--force'] : [])]),
         cwd,
         env: env.env,
         timeoutMs: opts?.timeoutMs ?? INSTALL_TIMEOUT_MS,
@@ -131,7 +131,7 @@ export async function runBunUpdate(cwd: string, pkg: string, opts?: UpdateRunner
     // runBunInstall above.
     return await withOperatorDotenvHidden(cwd, () =>
       runTimedBunProcess({
-        cmd: hostBunCommand(['update', pkg, '--latest', ...HOST_INSTALL_FLAGS]),
+        cmd: hostBunCommand(['update', pkg, '--latest', ...agentFolderInstallFlags(cwd)]),
         cwd,
         env: env.env,
         timeoutMs: opts?.timeoutMs ?? INSTALL_TIMEOUT_MS,
@@ -297,6 +297,17 @@ export async function runBunPmViewVersion(
 //   install without them, but one carrying credentials is refused rather than
 //   exposed.
 const HOST_INSTALL_FLAGS = ['--linker=hoisted', '--ignore-scripts', '--backend=copyfile']
+
+// A tree the agent installed with the isolated linker keeps it: Bun 1.4.5 relinks an existing tree to the linker
+// it is given, and with scripts off the relinked packages would lose their postinstall output. Hosts older than
+// Bun 1.3.14, whose isolated linker can hang on a failed fetch, stay hoisted.
+export function agentFolderInstallFlags(cwd: string, bunVersion: string = Bun.version): string[] {
+  if (!existsSync(join(cwd, 'node_modules', '.bun'))) return HOST_INSTALL_FLAGS
+  if (Bun.semver.order(bunVersion, ISOLATED_LINKER_MIN_BUN) < 0) return HOST_INSTALL_FLAGS
+  return ['--linker=isolated', ...HOST_INSTALL_FLAGS.filter((flag) => !flag.startsWith('--linker='))]
+}
+
+const ISOLATED_LINKER_MIN_BUN = '1.3.14'
 
 function hostBunCommand(args: string[]): string[] {
   return ['bun', `--config=${join(operatorConfigDir(), 'bunfig.toml')}`, ...args]

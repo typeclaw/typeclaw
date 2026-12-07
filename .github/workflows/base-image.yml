@@ -79,7 +79,7 @@ jobs:
           # Dockerfile this workflow emits doesn't itself depend on the
           # Bun version (only its TypeScript imports do); matches the pin
           # in ci.yml and release.yml so all three jobs use the same Bun.
-          bun-version: 1.4.0
+          bun-version: 1.4.5
 
       # dockerfile.ts has runtime imports (e.g. validateDockerfileAppendLine
       # from @/config/config, which pulls in pi-ai), so the emit script needs

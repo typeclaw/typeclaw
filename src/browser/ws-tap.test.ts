@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 
-import { createTextMessageTap } from './ws-tap'
+import { createCloseFrameFilter, createTextMessageTap } from './ws-tap'
 
 type FrameOptions = { opcode?: number; fin?: boolean; mask?: boolean }
 
@@ -74,5 +74,26 @@ describe('WebSocket text message tap', () => {
     tap(frame('after'))
 
     expect(seen).toEqual(['after'])
+  })
+})
+
+describe('WebSocket close frame filter', () => {
+  test('drops close frames and passes every other frame through unchanged, across any chunking', () => {
+    // given a client stream with a close frame between a large text frame and a ping
+    const text = frame('x'.repeat(70_000), { mask: true })
+    const ping = frame('p', { opcode: 9, mask: true })
+    const stream = Buffer.concat([text, frame(Buffer.from([0x03, 0xe8]), { opcode: 8, mask: true }), ping])
+
+    for (const size of [1, 7, stream.length]) {
+      // when it arrives in chunks of that size
+      let closes = 0
+      const filter = createCloseFrameFilter(() => closes++)
+      const out: Buffer[] = []
+      for (let i = 0; i < stream.length; i += size) out.push(filter(stream.subarray(i, i + size)))
+
+      // then only the close frame is gone, and it was reported once
+      expect(Buffer.concat(out).equals(Buffer.concat([text, ping]))).toBe(true)
+      expect(closes).toBe(1)
+    }
   })
 })

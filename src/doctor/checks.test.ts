@@ -47,8 +47,8 @@ describe('bunRuntime', () => {
   })
 
   test('passes on a current host Bun', async () => {
-    const result = await bunRuntime('1.4.3').run(ctx)
-    expect(result).toEqual({ status: 'ok', message: 'Bun 1.4.3' })
+    const result = await bunRuntime('1.5.0').run(ctx)
+    expect(result).toEqual({ status: 'ok', message: 'Bun 1.5.0' })
   })
 })
 

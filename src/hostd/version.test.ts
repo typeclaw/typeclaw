@@ -193,7 +193,7 @@ describe('hostBunVersionWarning', () => {
 
   test('is silent on the tested version or newer', () => {
     expect(hostBunVersionWarning(TESTED_BUN_VERSION)).toBeNull()
-    expect(hostBunVersionWarning('1.4.3')).toBeNull()
+    expect(hostBunVersionWarning('1.5.0')).toBeNull()
     expect(hostBunVersionWarning('2.0.0')).toBeNull()
   })
 
