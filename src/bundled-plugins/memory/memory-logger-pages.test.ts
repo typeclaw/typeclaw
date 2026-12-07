@@ -13,8 +13,11 @@ import {
 } from '@earendil-works/pi-ai'
 
 import { wrapPluginTool } from '@/agent/plugin-tools'
+import toolResultCapPlugin from '@/bundled-plugins/tool-result-cap'
 import { capToolResult } from '@/bundled-plugins/tool-result-cap/cap-result'
-import { createHookBus } from '@/plugin'
+import { SPILLED_TEXT_DETAILS_KEY } from '@/bundled-plugins/tool-result-cap/spill'
+import { createHookBus, type ToolResult } from '@/plugin'
+import { sessionTmpDir } from '@/sandbox'
 import { formatLocalDate } from '@/shared'
 
 import { createMemoryLoggerSubagent } from './memory-logger'
@@ -616,6 +619,47 @@ describe('memory logger repeated system records', () => {
     expect(JSON.parse(fetched).message.content[0].text).toBe(runbook)
     expect(String(refusal)).toContain('not a repeated system record')
     expect(await readLatestWatermark(streamsDir(root), 'parent')).toBe('result')
+  })
+
+  test('a tool result spilled by tool-result-cap stays readable in full after the session scratch is gone', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'memory-spilled-result-'))
+    roots.push(root)
+    const rule = '규칙 17: 배포는 목요일 오전에만 한다.'
+    const output = `${'서론 문단입니다. '.repeat(1000)}${rule}${' 부록 문단입니다.'.repeat(1000)}`
+    const sessionId = `memory-spill-${process.pid}-${Date.now()}`
+    const cap = await toolResultCapPlugin.plugin({
+      config: toolResultCapPlugin.configSchema?.parse(undefined),
+      logger: noopPluginLogger,
+    } as never)
+    const result: ToolResult = { content: [{ type: 'text', text: output }] }
+    await cap.hooks!['tool.after']!(
+      { tool: 'bash', sessionId, callId: 'call-1', result },
+      { agentDir: root, pluginName: 'tool-result-cap', logger: noopPluginLogger },
+    )
+    await rm(sessionTmpDir(sessionId), { recursive: true, force: true })
+    expect(result.content[0]).not.toEqual({ type: 'text', text: output })
+    const path = join(root, 'parent.jsonl')
+    const records = [
+      { type: 'message', id: 'ask', message: { role: 'user', content: '런북을 읽고 규칙을 기억해 줘.' } },
+      {
+        type: 'message',
+        id: 'result',
+        parentId: 'ask',
+        message: { role: 'toolResult', toolCallId: 'call-1', toolName: 'bash', ...result },
+      },
+    ]
+    await writeFile(path, records.map((record) => JSON.stringify(record)).join('\n') + '\n')
+    const payload = { parentSessionId: 'parent', parentTranscriptPath: path, agentDir: root }
+    const logger = worker()
+
+    let fetched = ''
+    const shown = await runPage(logger, root, payload, true, async () => {
+      fetched = await readRepeatedRecord(logger, root, 'result')
+    })
+
+    expect(shown.prompt).not.toContain(rule)
+    expect(JSON.stringify(shown.records[1])).not.toContain(SPILLED_TEXT_DETAILS_KEY)
+    expect(JSON.parse(fetched).message.content[0].text).toBe(output)
   })
 
   test('keeps showing a system record in full when the page that showed it was not committed', async () => {

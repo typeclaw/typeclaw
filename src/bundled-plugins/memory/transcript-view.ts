@@ -1,3 +1,5 @@
+import { SPILLED_TEXT_DETAILS_KEY } from '@/bundled-plugins/tool-result-cap/spill'
+
 import { transcriptDigest } from './transcript-cursor'
 
 // This is an extractor view only. The source transcript and its replay
@@ -14,7 +16,11 @@ export function projectTranscriptLine(line: string, options: { fullToolResults?:
   }
   if (!isRecord(entry) || !isRecord(entry.message)) return line
   if (entry.message.role === 'toolResult') {
-    return options.fullToolResults === true ? line : (projectToolResult(entry, entry.message) ?? line)
+    const restored = restoreSpilledText(entry, entry.message)
+    const full = restored === null ? line : JSON.stringify(restored)
+    if (options.fullToolResults === true) return full
+    const source = restored ?? entry
+    return projectToolResult(source, source.message as Record<string, unknown>) ?? full
   }
   if (entry.message.role !== 'assistant') return line
 
@@ -44,6 +50,26 @@ export function projectTranscriptLine(line: string, options: { fullToolResults?:
 // output and the tail keeps exit status and errors.
 export const TOOL_RESULT_HEAD_CHARS = 2048
 export const TOOL_RESULT_TAIL_CHARS = 2048
+
+// tool-result-cap keeps the text it spilled in `details`. The logger reads that
+// original in place of the spill preview, whose path points into another
+// session's scratch dir.
+function restoreSpilledText(
+  entry: Record<string, unknown>,
+  message: Record<string, unknown>,
+): Record<string, unknown> | null {
+  if (!isRecord(message.details) || !isRecord(message.details[SPILLED_TEXT_DETAILS_KEY])) return null
+  const { [SPILLED_TEXT_DETAILS_KEY]: spilled, ...details } = message.details
+  const content = Array.isArray(message.content)
+    ? message.content.map((block: unknown, index) => {
+        const original = spilled[String(index)]
+        return isRecord(block) && block.type === 'text' && typeof original === 'string'
+          ? { ...block, text: original }
+          : block
+      })
+    : message.content
+  return { ...entry, message: { ...message, content, details } }
+}
 
 function projectToolResult(entry: Record<string, unknown>, message: Record<string, unknown>): string | null {
   if (!Array.isArray(message.content)) return null
