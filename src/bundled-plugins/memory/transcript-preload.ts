@@ -46,6 +46,8 @@ export type TranscriptPreload = {
   systemRecords: string[]
   // Ids of system records replaced by a stub because an earlier page already showed them.
   repeatedSystemRecordIds: string[]
+  // Ids of tool results shown with their output clamped; the reader tool serves them in full.
+  clampedToolResultIds: string[]
   // First unread line when the byte cap stopped the preload early; null when
   // the preload reaches the end of the transcript.
   nextOffset: number | null
@@ -95,6 +97,7 @@ export async function buildTranscriptPreload(
   const entryIds: string[] = []
   const systemRecords: string[] = []
   const repeatedSystemRecordIds: string[] = []
+  const clampedToolResultIds: string[] = []
   let bytes = 0
   let checkpoint = watermark
   const firstId = recordId(lines[startIndex] ?? '')
@@ -110,6 +113,7 @@ export async function buildTranscriptPreload(
     // A live writer's incomplete tail is never acknowledged.
     if (id === null) break
     const text = projectTranscriptLine(source)
+    const clamped = text !== projectTranscriptLine(source, { fullToolResults: true })
     const offset = index === startIndex ? startOffset : 0
     const separatorBytes = out.length === 0 ? 0 : 1
     const fingerprint = offset === 0 ? systemRecordFingerprint(text) : null
@@ -118,6 +122,7 @@ export async function buildTranscriptPreload(
     if (offset === 0 && bytes + separatorBytes + Buffer.byteLength(packed, 'utf8') <= maxBytes) {
       out.push(packed)
       entryIds.push(id)
+      if (clamped) clampedToolResultIds.push(id)
       bytes += separatorBytes + Buffer.byteLength(packed, 'utf8')
       checkpoint = id
       if (repeated) repeatedSystemRecordIds.push(id)
@@ -151,6 +156,7 @@ export async function buildTranscriptPreload(
     if (end <= offset) throw new Error('Memory transcript page budget cannot hold the next character.')
     out.push(JSON.stringify({ type: 'entry-part', id, context, offset, precedingText, text: text.slice(offset, end) }))
     entryIds.push(id)
+    if (clamped) clampedToolResultIds.push(id)
     checkpoint = end === text.length ? id : encodeTranscriptCursor(path, id, text, end)
     partial = end < text.length
     if (end === text.length) index++
@@ -169,6 +175,7 @@ export async function buildTranscriptPreload(
     entryIds,
     systemRecords,
     repeatedSystemRecordIds,
+    clampedToolResultIds,
     nextOffset: index < totalLines ? index + 1 : null,
   }
 }

@@ -579,6 +579,45 @@ describe('memory logger repeated system records', () => {
     expect(String(refusal)).toContain('not a repeated system record')
   })
 
+  test('a clamped tool result shows head and tail while its omitted middle stays readable on that page', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'memory-clamped-result-'))
+    roots.push(root)
+    const rule = '규칙 17: 배포는 목요일 오전에만 한다.'
+    const runbook = `${'서론 문단입니다. '.repeat(1000)}${rule}${' 부록 문단입니다.'.repeat(1000)}`
+    const path = join(root, 'parent.jsonl')
+    const records = [
+      { type: 'message', id: 'ask', message: { role: 'user', content: '런북을 읽고 규칙을 기억해 줘.' } },
+      {
+        type: 'message',
+        id: 'result',
+        parentId: 'ask',
+        message: {
+          role: 'toolResult',
+          toolCallId: 'call-1',
+          toolName: 'read',
+          content: [{ type: 'text', text: runbook }],
+        },
+      },
+    ]
+    await writeFile(path, records.map((record) => JSON.stringify(record)).join('\n') + '\n')
+    const payload = { parentSessionId: 'parent', parentTranscriptPath: path, agentDir: root }
+    const logger = worker()
+
+    let fetched = ''
+    let refusal: unknown
+    const shown = await runPage(logger, root, payload, true, async () => {
+      fetched = await readRepeatedRecord(logger, root, 'result')
+      refusal = await logger.customTools![4]!.execute({ id: 'ask' }, toolContext(root)).catch((error) => error)
+    })
+
+    expect(shown.records[1].message.content[0].text).toContain('bytes of tool output omitted')
+    expect(shown.records[1].message.content[0].text).not.toContain(rule)
+    expect(shown.prompt).toContain('full-record reader tool')
+    expect(JSON.parse(fetched).message.content[0].text).toBe(runbook)
+    expect(String(refusal)).toContain('not a repeated system record')
+    expect(await readLatestWatermark(streamsDir(root), 'parent')).toBe('result')
+  })
+
   test('keeps showing a system record in full when the page that showed it was not committed', async () => {
     const root = await mkdtemp(join(tmpdir(), 'memory-system-record-'))
     roots.push(root)
