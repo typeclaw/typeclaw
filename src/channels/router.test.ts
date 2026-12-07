@@ -21669,12 +21669,13 @@ describe('GitHub review follow-up round composition', () => {
     releaseHead.resolve()
     expect(await completion).toEqual({ kind: 'completed' })
     expect(router.__testing!.githubReviewRoundFor(key)).toBeNull()
+    // stop() drains the completion's fire-and-forget persist before the file is read.
+    await router.stop()
     expect(
       (await loadChannelSessions(dir)).find((record) => record.thread === '101')?.githubReviewRound,
     ).toBeUndefined()
 
     __resetReviewVerdictGuardForTest()
-    await router.stop()
   })
 
   test('a verdict on a PR with no follow-up round is not logged as a rejection', async () => {
