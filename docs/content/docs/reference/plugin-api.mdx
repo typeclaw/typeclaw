@@ -229,6 +229,8 @@ Return nothing (or `undefined`) to allow; return `{ block: true, reason }` to bl
 
 `tool.after` runs in plugin registration order and may rewrite `event.result` in place; the bundled plugins use it for redaction, result capping, and appended advice. For the builtin `bash` tool, `event.completeOutput` carries pi's complete bounded output when the result shows only pi's tail window. It is never stored, and it is absent when pi had to cut even that bound.
 
+A `bash` call with `run_in_background: true` sees the flag already removed: `tool.before` fires before the process spawns, as for any bash call, and can block it. `tool.after` fires when the process exits, not when the call returns its task id. Its rewritten result becomes the output tail in the completion reminder.
+
 `session.prompt` brackets system-prompt assembly — mutate near the **end** of `event.prompt` to preserve provider prompt-cache hits; mutations near the start invalidate the cache on every call. `session.turn.start` / `session.turn.end` bracket every `session.prompt(...)` turn (distinct from `session.start` / `session.end`, which bracket session lifetime). `session.idle` carries an `idleMs` window; plugins wanting delayed reactions install their own `setTimeout`.
 
 #### Channel edge hooks
