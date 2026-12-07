@@ -1102,7 +1102,7 @@ async function runToolAfterOnError(
 ): Promise<unknown> {
   const errorResult = toErrorResult(error)
   if (isRecord(context.details)) errorResult.details = { ...context.details, ...(errorResult.details as object) }
-  await runToolAfterSafely(opts, tool, callId, errorResult, context.completeOutput)
+  await runToolAfterSafely(opts, tool, callId, errorResult, context.completeOutput, true)
   return errorWithResultText(error, errorResult)
 }
 
@@ -1123,6 +1123,7 @@ async function runToolAfterSafely(
   callId: string,
   result: ToolResult,
   completeOutput?: string,
+  isError?: true,
 ): Promise<void> {
   try {
     await opts.hooks.runToolAfter({
@@ -1131,6 +1132,7 @@ async function runToolAfterSafely(
       callId,
       result,
       ...(completeOutput !== undefined ? { completeOutput } : {}),
+      ...(isError ? { isError } : {}),
     })
   } catch {
     // intentionally ignored: never mask the originating tool error

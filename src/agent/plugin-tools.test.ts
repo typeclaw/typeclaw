@@ -39,7 +39,14 @@ import { hooklessGitArgs } from '@/git/hookless'
 import { DeclaredSkillBinUnresolvedError, IncidentLedger, readIncidentLedger, RemediationRegistry } from '@/operations'
 import { grantRole } from '@/permissions/grant'
 import { createPermissionService } from '@/permissions/permissions'
-import { createHookBus, defineTool, type PluginRegistry, type ToolContext, type ToolResult } from '@/plugin'
+import {
+  createHookBus,
+  defineTool,
+  type PluginRegistry,
+  type ToolAfterEvent,
+  type ToolContext,
+  type ToolResult,
+} from '@/plugin'
 import { emptyRegistry } from '@/plugin/registry'
 import {
   buildSandboxedCommand,
@@ -3599,6 +3606,33 @@ describe('wrapBuiltinToolDefinition (hook + guard pipeline)', () => {
         .join('\n')
       expect(afterText).toContain('tool input did not exist while being authorized')
       expect(afterText).toContain('the path does not exist')
+    } finally {
+      await rm(agentDir, { recursive: true, force: true })
+    }
+  })
+
+  test('a builtin tool that throws reaches tool.after marked isError', async () => {
+    const agentDir = await mkdtemp(path.join(tmpdir(), 'typeclaw-thrown-is-error-'))
+    const events: ToolAfterEvent[] = []
+    const tool = {
+      name: 'read',
+      label: 'read',
+      description: '',
+      parameters: Type.Object({ path: Type.String() }),
+      async execute() {
+        return { content: [{ type: 'text' as const, text: 'unreachable' }], details: {} }
+      },
+    }
+    const hooks = createHookBus()
+    hooks.registerAll('p1', agentDir, noopLogger, { 'tool.after': (event) => void events.push(event) })
+    const wrapped = wrapBuiltinToolDefinition(tool, { agentDir, sessionId: 's', hooks })
+
+    try {
+      await wrapped
+        .execute('c', { path: path.join(agentDir, 'missing.txt') } as never, undefined, undefined, {} as never)
+        .catch(() => undefined)
+
+      expect(events.map((event) => event.isError)).toEqual([true])
     } finally {
       await rm(agentDir, { recursive: true, force: true })
     }

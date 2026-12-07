@@ -267,6 +267,9 @@ export type ToolAfterEvent = {
   // the displayed tail window. Never stored; for hooks that must scan what the
   // window cut off (secret redaction).
   completeOutput?: string
+  // The tool threw. Its stored result is rebuilt from the text parts alone, so
+  // anything a hook puts in `details` is dropped.
+  isError?: true
 }
 
 export type HookContext = {

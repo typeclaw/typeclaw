@@ -73,7 +73,13 @@ export function capJsonlFileInPlace(path: string, options: CapOptions): CapJsonl
   }
 
   const lines = raw.split('\n')
-  const stats: CapJsonlStats = { imagesReplaced: 0, textsTruncated: 0, bytesElided: 0, entriesMutated: 0 }
+  const stats: CapJsonlStats = {
+    imagesReplaced: 0,
+    textsTruncated: 0,
+    textsSpilled: 0,
+    bytesElided: 0,
+    entriesMutated: 0,
+  }
   const out: string[] = Array.from({ length: lines.length })
   let anyMutated = false
 
