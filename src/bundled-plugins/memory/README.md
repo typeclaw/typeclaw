@@ -123,7 +123,7 @@ The hook trigger matters: `SessionPromptEvent.prompt` (`session.prompt`) carries
 
 ## Memory saturation
 
-The dreaming subagent treats topic shards like human long-term memory: **repetition strengthens, lack of repetition saturates**. On every run the runtime computes per-shard strength signals from each shard's frontmatter (`cites`, `days`, `lastReinforced`) and renders them as a table at the top of the dreaming subagent's user prompt.
+The dreaming subagent treats topic shards like human long-term memory: **repetition strengthens, lack of repetition saturates**. On every run the runtime computes per-shard strength signals from each shard's frontmatter (`cites`, `days`, `lastReinforced`) and renders them as a table at the top of the dreaming subagent's user prompt. Only the up-to-30 shards related to the run's fragments (one `hybridSearch` per fragment, topped up by keyword overlap, which is all there is without a vector index) carry their heading; a second table lists every other shard by slug and numbers only, and the subagent reads a shard file for any other heading.
 
 The subagent uses these signals to:
 
