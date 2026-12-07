@@ -54,7 +54,7 @@ jobs:
           # to resolve the version, which intermittently 401s under GHA
           # token contention; a pinned version skips that lookup and goes
           # straight to the release download URL.
-          bun-version: 1.4.0
+          bun-version: 1.4.5
 
       - uses: actions/setup-node@v4
         with:
@@ -441,7 +441,7 @@ jobs:
 
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.0
+          bun-version: 1.4.5
 
       - uses: actions/setup-node@v4
         with:

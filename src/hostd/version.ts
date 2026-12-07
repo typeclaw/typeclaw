@@ -124,7 +124,7 @@ export const UNVERSIONED_SENTINEL: SourceVersion = 'unversioned'
 
 // The Bun that CI and the container base image (`BUN_BASE_IMAGE`) run. Bump it
 // together with the `bun-version:` pins in .github/workflows/*.yml.
-export const TESTED_BUN_VERSION = '1.4.0'
+export const TESTED_BUN_VERSION = '1.4.5'
 
 // The host daemon runs on the host's Bun, not the container's pinned one, so an
 // operator can silently stay on a runtime CI never tested (Bun 1.3.14's
