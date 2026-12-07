@@ -15,6 +15,13 @@ export const SPILL_DIR = '/tmp/tool-results'
 
 const SPILL_SUBDIR = posix.basename(SPILL_DIR)
 
+// A spilled part's original text, up to the configured cap, keyed by part
+// index in the result's `details`. The provider never sees `details`, so this
+// costs no replay tokens, while transcript readers (the memory logger's
+// full-record reader) can still recover what the transcript held before
+// spilling, after the session's scratch dir is gone.
+export const SPILLED_TEXT_DETAILS_KEY = 'toolResultCapSpilledText'
+
 // The name is a content hash, so spilling the same text again (a `cat` of a
 // spill file) reuses the name instead of growing a chain of copies.
 export function spillPathFor(text: string): string {

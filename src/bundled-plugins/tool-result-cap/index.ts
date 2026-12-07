@@ -1,9 +1,9 @@
 import { z } from 'zod'
 
-import { definePlugin } from '@/plugin'
+import { type ContentPart, definePlugin, type ToolResult } from '@/plugin'
 
 import { type CapOptions, capToolResult } from './cap-result'
-import { isSpillPath, spillPathFor, writeSpill } from './spill'
+import { isSpillPath, SPILLED_TEXT_DETAILS_KEY, spillPathFor, writeSpill } from './spill'
 
 const DEFAULT_IMAGE_MAX_BYTES = 262_144
 const DEFAULT_TEXT_MAX_BYTES = 32_768
@@ -44,6 +44,20 @@ export function resolveCapOptionsFromConfig(raw: unknown): CapOptions | null {
     textMaxBytes: parsed.textMaxBytes,
     exemptTools: new Set(parsed.exemptTools),
   }
+}
+
+function retainSpilledText(result: ToolResult, original: ContentPart[], limit: number): void {
+  const details = result.details
+  if (details !== undefined && !isPlainObject(details)) return
+  const spilled: Record<string, string> = {}
+  original.forEach((part, index) => {
+    if (part.type === 'text' && result.content[index] !== part) spilled[index] = part.text.slice(0, limit)
+  })
+  result.details = { ...details, [SPILLED_TEXT_DETAILS_KEY]: spilled }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && Object.getPrototypeOf(value) === Object.prototype
 }
 
 export default definePlugin({
@@ -94,6 +108,7 @@ export default definePlugin({
             event.result.content.splice(0, event.result.content.length, ...original)
             stats = capToolResult(event.tool, event.result, options)
           }
+          if (stats.textsSpilled > 0) retainSpilledText(event.result, original, textMaxBytes)
           if (stats.imagesReplaced > 0 || stats.textsTruncated > 0 || stats.textsSpilled > 0) {
             ctx.logger.info(
               `[tool-result-cap] capped ${event.tool} call=${event.callId}: imagesReplaced=${stats.imagesReplaced} textsTruncated=${stats.textsTruncated} textsSpilled=${stats.textsSpilled} bytesElided=${stats.bytesElided}`,
