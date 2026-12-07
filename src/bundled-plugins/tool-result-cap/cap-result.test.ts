@@ -148,7 +148,7 @@ describe('capToolResult', () => {
 
     const stats = capToolResult('read', result, baseOptions)
 
-    expect(stats).toEqual({ imagesReplaced: 0, textsTruncated: 0, bytesElided: 0 })
+    expect(stats).toEqual({ imagesReplaced: 0, textsTruncated: 0, textsSpilled: 0, bytesElided: 0 })
   })
 
   test('is idempotent even when the placeholder text exceeds textMaxBytes', () => {
@@ -192,6 +192,72 @@ describe('capToolResult', () => {
     const stats = capToolResult('read', result, { imageMaxBytes: 100, textMaxBytes: 50 })
 
     expect(stats.imagesReplaced).toBe(1)
+  })
+})
+
+describe('capToolResult with spill', () => {
+  const text = `HEAD${'x'.repeat(5000)}TAIL`
+  const spillOptions = (spilled: string[]) => ({
+    imageMaxBytes: 100,
+    textMaxBytes: 1024,
+    spill: (full: string) => {
+      spilled.push(full)
+      return '/tmp/tool-results/abc.txt'
+    },
+  })
+
+  test('saves the full text and keeps the head, the tail, and the path within the cap', () => {
+    const spilled: string[] = []
+    const result: ToolResult = { content: [{ type: 'text', text }] }
+
+    const stats = capToolResult('bash', result, spillOptions(spilled))
+
+    expect(spilled).toEqual([text])
+    expect(stats.textsSpilled).toBe(1)
+    expect(stats.textsTruncated).toBe(0)
+    const part = result.content[0] as { type: 'text'; text: string }
+    expect(part.text.startsWith('HEAD')).toBe(true)
+    expect(part.text.endsWith('TAIL')).toBe(true)
+    expect(part.text).toContain('/tmp/tool-results/abc.txt')
+    expect(part.text.length).toBeLessThanOrEqual(1024)
+    const kept = part.text.replace(/\n\n\[tool-result-cap: [^\]]*\]\n\n/, '')
+    expect(kept.length).toBe(text.length - stats.bytesElided)
+    expect(part.text).toContain(`${stats.bytesElided} of ${text.length} chars elided`)
+  })
+
+  test('leaves an already spilled part alone on a second pass', () => {
+    const spilled: string[] = []
+    const result: ToolResult = { content: [{ type: 'text', text }] }
+    capToolResult('bash', result, spillOptions(spilled))
+    const afterFirst = JSON.stringify(result.content)
+
+    const second = capToolResult('bash', result, spillOptions(spilled))
+
+    expect(second.textsSpilled).toBe(0)
+    expect(spilled).toHaveLength(1)
+    expect(JSON.stringify(result.content)).toBe(afterFirst)
+  })
+
+  test('keeps the head only when the text could not be saved', () => {
+    const result: ToolResult = { content: [{ type: 'text', text }] }
+
+    const stats = capToolResult('bash', result, { imageMaxBytes: 100, textMaxBytes: 1024, spill: () => undefined })
+
+    expect(stats.textsSpilled).toBe(0)
+    expect(stats.textsTruncated).toBe(1)
+    const part = result.content[0] as { type: 'text'; text: string }
+    expect(part.text).not.toContain('TAIL')
+    expect(part.text).toContain('textMaxBytes=1024')
+  })
+
+  test('does not spill web_fetch text', () => {
+    const spilled: string[] = []
+    const result: ToolResult = { content: [{ type: 'text', text }] }
+
+    capToolResult('web_fetch', result, spillOptions(spilled))
+
+    expect(spilled).toEqual([])
+    expect(result.content[0]).toEqual({ type: 'text', text })
   })
 })
 
