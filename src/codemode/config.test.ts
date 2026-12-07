@@ -53,16 +53,15 @@ describe('codemode eligibility', () => {
     expect(enabled).toBe(true)
   })
 
-  test('reviewer remains excluded when its origin is enabled', () => {
+  test('the fenced reviewer is eligible when its origin is enabled', () => {
     const reviewer = createReviewerSubagent()
     const settings = configSchema.parse({ codemode: { enabled: true, origins: ['subagent'] } }).codemode
     const enabled = codemodeEnabledForSession({
       settings,
       origin: { kind: 'subagent', subagent: 'renamed-reviewer', parentSessionId: 'test' },
       tools: (reviewer.tools ?? []).map((tool) => tool.__builtinTool),
-      bashPolicy: reviewer.bashPolicy,
     })
-    expect(enabled).toBe(false)
+    expect(enabled).toBe(true)
   })
 
   test('sessions without bash remain excluded', () => {

@@ -48,7 +48,6 @@ export function registerCodemodeTool(options: {
       settings: options.settings,
       origin: options.wrappers.getOrigin?.(),
       tools: options.getActiveNames(),
-      bashPolicy: options.wrappers.bashPolicy,
       linkedConfig: linkedManagedConfig(options.wrappers.agentDir),
     })
   if (!eligible()) {
@@ -63,6 +62,9 @@ export function registerCodemodeTool(options: {
     sessionId: options.wrappers.sessionId,
     permissions: options.wrappers.permissions ?? noopPermissionService,
     getOrigin: () => options.wrappers.getOrigin?.(),
+    // A fenced session's tool.bash still goes through its fence; raw code gets
+    // no writes outside the session /tmp and no network.
+    readOnly: options.wrappers.bashPolicy !== undefined,
   })
   const tool = wrapSystemTool(
     defineTool({
@@ -71,7 +73,11 @@ export function registerCodemodeTool(options: {
       description:
         'Run foreground JavaScript in a persistent, sandboxed Bun kernel. Await active `tool.*` calls with their normal arguments. Use `parallel(thunks)` (up to 8 workers) and `text(result, maxChars = 2000)`; `print` or `display` only selected output. ' +
         'Check `result.isError` for ordinary tool failures; only refused or unavailable calls, invalid arguments, and cancellation reject. `tool.grep` returns `No matches found` on zero matches; use `literal: true` for plain text. Ripgrep regex requires escaping metacharacters and does not support lookaround. ' +
-        'No recursive calls, orchestration, posting, role changes, or MCP dispatch. Timeout defaults to 30s, caps at 60s, and resets the kernel. Load modules with `await import(...)`.',
+        'No recursive calls, orchestration, posting, role changes, or MCP dispatch. Timeout defaults to 30s, caps at 60s, and resets the kernel. Load modules with `await import(...)`. ' +
+        "Each `tool.*` result keeps its tool's size cap; fetch large inputs in bounded pieces." +
+        (options.wrappers.bashPolicy === undefined
+          ? ''
+          : ' Here raw code is read-only except /tmp, and `tool.bash` keeps its command restrictions.'),
       parameters: Type.Object({
         code: Type.String({ maxLength: CODEMODE_LIMITS.codeBytes }),
         timeoutMs: Type.Optional(Type.Integer({ minimum: 1, maximum: CODEMODE_LIMITS.maxTimeoutMs })),
@@ -79,7 +85,7 @@ export function registerCodemodeTool(options: {
       async execute(_id, args, signal, _onUpdate, context) {
         if (!eligible()) {
           await kernel.dispose()
-          throw new CodemodeError('refused', 'codemode requires active, unrestricted bash in an enabled origin')
+          throw new CodemodeError('refused', 'codemode requires active bash in an enabled origin')
         }
         const result = await kernel.run(args.code, {
           signal,

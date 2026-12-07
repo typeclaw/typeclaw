@@ -56,6 +56,7 @@ export function createSandboxedCodemodeKernel(options: {
   readonly sessionId: string
   readonly permissions: PermissionService
   readonly getOrigin: () => SessionOrigin | undefined
+  readonly readOnly?: boolean
 }): CodemodeKernel {
   return new CodemodeKernel(async () => {
     const origin = options.getOrigin()
@@ -64,6 +65,7 @@ export function createSandboxedCodemodeKernel(options: {
       getGithubSelf: options.getGithubSelf,
       command: `exec ${shellQuote(process.execPath)} --no-install ${shellQuote(entry)}`,
       confineAgentRoot: !holdsEverySecurityBypass(options.permissions, origin),
+      readOnly: options.readOnly,
       agentDir: options.agentDir,
       sessionId: options.sessionId,
       permissions: options.permissions,

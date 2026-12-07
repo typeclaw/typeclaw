@@ -204,6 +204,27 @@ describe('wrapToolDefinitionWithBudget', () => {
     expect((result.content[0] as { text: string }).text).toContain('budget exhausted')
   })
 
+  test('a thrown error message counts against the budget, since the model sees it as the result', async () => {
+    const tool = definePiTool({
+      name: 'codemode',
+      label: 'codemode',
+      description: 'test',
+      parameters: Type.Object({}),
+      async execute() {
+        throw new Error('z'.repeat(2500))
+      },
+    })
+    const state = createBudgetState()
+    const wrapped = wrapToolDefinitionWithBudget(tool, { maxTotalBytes: 4000, toolNames: ['codemode'] }, state)
+
+    await expect(wrapped.execute('c1', {} as never, undefined, () => {}, {} as never)).rejects.toThrow()
+    await expect(wrapped.execute('c2', {} as never, undefined, () => {}, {} as never)).rejects.toThrow()
+    const result = await wrapped.execute('c3', {} as never, undefined, () => {}, {} as never)
+
+    expect(state.used).toBe(5000)
+    expect((result.content[0] as { text: string }).text).toContain('budget exhausted')
+  })
+
   test('returns the underlying tool unchanged when the name is not budgeted', async () => {
     const tool = definePiTool({
       name: 'append',

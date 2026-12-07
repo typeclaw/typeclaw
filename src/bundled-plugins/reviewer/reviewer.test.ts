@@ -99,6 +99,11 @@ describe('reviewer subagent declaration', () => {
     expect(sub.toolResultBudget?.toolNames).toContain('load_skill')
   })
 
+  test('tool-result budget covers codemode so printed cell output counts against the same cap', () => {
+    const sub = createReviewerSubagent()
+    expect(sub.toolResultBudget?.toolNames).toContain('codemode')
+  })
+
   test('budget sits between explorer (256KB) and operator (1MB) — read-only deep analysis, larger than explorer but bounded', () => {
     const sub = createReviewerSubagent()
     const budget = sub.toolResultBudget?.maxTotalBytes ?? 0

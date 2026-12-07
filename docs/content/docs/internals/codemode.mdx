@@ -21,9 +21,9 @@ In the host-stage `typeclaw.json`:
 
 The whole block is restart-required. Omitting `origins` permits all named origins: `tui`, `channel`, `cron`, `subagent`, and `system`. An empty list enables none. An unspecified session origin is excluded.
 
-Configuration is necessary but not sufficient. The session must already expose **unrestricted bash**. A session without active `bash`, or with a `bashPolicy` command fence, never gets `codemode`. This comes from the same policy passed to the bash wrapper, not subagent names. In particular, the reviewer remains excluded even when `subagent` is enabled or the reviewer is renamed.
+Configuration is necessary but not sufficient. The session must already expose **bash**; a session without active `bash` never gets `codemode`.
 
-Raw JavaScript has native filesystem and subprocess capabilities, just like arbitrary bash. A command allowlist cannot constrain those APIs. The reviewer coverage loss is intentional in v1; codemode does not bypass or remove its read-only fence.
+Raw JavaScript has native filesystem and subprocess capabilities, just like arbitrary bash, and a command allowlist cannot constrain those APIs. So a session whose bash carries a `bashPolicy` command fence (the reviewer) gets a **read-only kernel** instead: `prepareBashSandbox`'s `readOnly` binds the whole agent root read-only, writable zones included, whatever the spawning role, and only the session `/tmp` stays writable. With the kernel's isolated network namespace, raw code gets no writes outside `/tmp` and no network. One exception to the fence: raw code can connect to a Unix socket visible in its mount view, such as one in a host directory the operator mounted under the agent root, which fenced commands cannot reach. The runtime's own sockets are not in that view; only operator-mounted ones are. Raw reads also skip the wrapped tools' read guards, so a fenced kernel can read a non-masked file such as a project-local `.netrc` that `read` denies; only the canonical masks hold. A deployment that keeps a role away from raw code (for example by restricting its bash with a `tool.before` hook) should leave `subagent` out of `codemode.origins`. `tool.bash` from a cell still dispatches through the fenced wrapper. The choice comes from the policy passed to the bash wrapper, not subagent names.
 
 ## Cells
 

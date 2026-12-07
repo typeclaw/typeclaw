@@ -321,7 +321,7 @@ Off switch — the broker is constructed but never opens a WS, no LISTEN gets fo
 
 - `enabled` (default `true`) switches the tool on; set it to `false` to turn it off. If `typeclaw.json` or `cron.json` is a symlink, omitting `enabled` leaves it off; set `true` to opt in.
 - `origins` limits which session kinds get it: `tui`, `channel`, `cron`, `subagent`, `system`. Omit it to allow all of them; `[]` allows none.
-- **Eligibility gate:** even when enabled, `codemode` only appears in sessions that already have unrestricted bash. A session without bash, or with a bash command fence (for example the `reviewer` subagent), never gets it.
+- **Eligibility gate:** even when enabled, `codemode` only appears in sessions that already have bash. A session with a bash command fence (for example the `reviewer` subagent) gets a read-only kernel that can write only `/tmp`.
 - **Restart-required.** The whole block is read at boot.
 - **Formerly `eval`.** The tool and its block were renamed from `eval`. TypeClaw rewrites a leftover `eval` block to `codemode` when it reads the config; never write a new `eval` key.
 
