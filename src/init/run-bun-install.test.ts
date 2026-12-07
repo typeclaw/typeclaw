@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import {
+  agentFolderInstallFlags,
   COPYFILE_INSTALL_MARKER,
   markIndependentInstall,
   recoverHiddenOperatorDotenv,
@@ -523,6 +524,25 @@ describe('linked agent package entries', () => {
       }
     },
   )
+})
+
+describe('agentFolderInstallFlags', () => {
+  test('keeps an isolated tree isolated from Bun 1.3.14 on, and installs hoisted otherwise', async () => {
+    const isolated = await mkdtemp(join(tmpdir(), 'tc-bun-linker-'))
+    const hoisted = await mkdtemp(join(tmpdir(), 'tc-bun-linker-'))
+    try {
+      await mkdir(join(isolated, 'node_modules', '.bun'), { recursive: true })
+      await mkdir(join(hoisted, 'node_modules'), { recursive: true })
+
+      expect(agentFolderInstallFlags(isolated, '1.3.14')).toContain('--linker=isolated')
+      expect(agentFolderInstallFlags(isolated, '1.4.5')).toContain('--linker=isolated')
+      expect(agentFolderInstallFlags(isolated, '1.3.13')).toContain('--linker=hoisted')
+      expect(agentFolderInstallFlags(hoisted, '1.4.5')).toContain('--linker=hoisted')
+    } finally {
+      await rm(isolated, { recursive: true, force: true })
+      await rm(hoisted, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('runBunPmViewVersion', () => {
