@@ -17,7 +17,7 @@ import {
   type CronConsumerLogger,
   type CronSession,
 } from './consumer'
-import { createCronRunStatsStore, promptFingerprint } from './run-stats'
+import { createCronRunStatsStore, type CronRunEntry, promptFingerprint } from './run-stats'
 import type { CronJob, ExecJob, HandlerJob, PromptJob } from './schema'
 import { evaluateSelfReviseSignals, renderSelfReviseBlock } from './self-revise'
 
@@ -1749,17 +1749,24 @@ describe('createCronConsumer background subagents', () => {
 describe('self-revision', () => {
   // A session that reports one model call of `tokens` per prompt, plus a
   // channel post when `posts` is set, through the events the meter watches.
-  function meteredSession(onPrompt: (text: string) => Promise<void>, opts: { tokens: number; posts: boolean }) {
+  function meteredSession(
+    onPrompt: (text: string) => Promise<void>,
+    opts: { tokens: number; posts: boolean; checkActs?: boolean; checkStop?: string },
+  ) {
     const listeners = new Set<(event: unknown) => void>()
     const emit = (event: unknown) => listeners.forEach((listener) => listener(event))
     const prompt = async (text: string) => {
       await onPrompt(text)
+      if (opts.checkActs && text === CRON_COMPLETION_CHECK_PROMPT) {
+        emit({ type: 'tool_execution_start', toolName: 'bash' })
+      }
       if (opts.posts) emit({ type: 'tool_execution_end', toolName: 'channel_send', isError: false })
       const t = opts.tokens
       emit({
         type: 'message_end',
         message: {
           role: 'assistant',
+          stopReason: text === CRON_COMPLETION_CHECK_PROMPT ? (opts.checkStop ?? 'stop') : 'stop',
           usage: { input: t, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: t, cost: { total: 0 } },
         },
       })
@@ -1776,7 +1783,13 @@ describe('self-revision', () => {
 
   async function runOnce(
     job: PromptJob,
-    opts: { tokens?: number; posts?: boolean; onPrompt?: (text: string) => Promise<void> } = {},
+    opts: {
+      tokens?: number
+      posts?: boolean
+      checkActs?: boolean
+      checkStop?: string
+      onPrompt?: (text: string) => Promise<void>
+    } = {},
   ): Promise<{ prompts: string[]; info: string[] }> {
     const stream = createStream()
     const prompts: string[] = []
@@ -1799,7 +1812,12 @@ describe('self-revision', () => {
             prompts.push(text)
             await opts.onPrompt?.(text)
           },
-          { tokens: opts.tokens ?? 100, posts: opts.posts ?? false },
+          {
+            tokens: opts.tokens ?? 100,
+            posts: opts.posts ?? false,
+            checkActs: opts.checkActs ?? false,
+            ...(opts.checkStop !== undefined ? { checkStop: opts.checkStop } : {}),
+          },
         ),
     })
     consumer.start()
@@ -1873,5 +1891,177 @@ describe('self-revision', () => {
     const stats = await createCronRunStatsStore(root, silentLogger).get(job.id)
     expect(stats.lastSelfRevisionAt).toBeNumber()
     expect(info.filter((m) => m.includes('revised its own prompt'))).toHaveLength(1)
+  })
+
+  describe('completion check sampling', () => {
+    const checked = (prompts: string[]) => prompts.includes(CRON_COMPLETION_CHECK_PROMPT)
+
+    async function seedRuns(job: PromptJob, checks: (CronRunEntry['check'] | undefined)[]): Promise<void> {
+      const store = createCronRunStatsStore(root, silentLogger)
+      for (const [i, check] of checks.entries()) {
+        const run = { at: i, tokens: 100, calls: 2, noop: true, prompt: promptFingerprint(job.prompt) }
+        await store.record(job.id, check === undefined ? run : { ...run, check })
+      }
+    }
+
+    test('a job checked on every run moves to 1 in 5 after 20 runs where the check never acted', async () => {
+      // given
+      const job = promptJob('feed', 'check the feed')
+
+      // when
+      const runs = []
+      for (let i = 0; i < 30; i++) runs.push(await runOnce(job))
+
+      // then: the first 20 runs are all checked, then every fifth run
+      expect(runs.map((run) => checked(run.prompts))).toEqual([
+        ...Array.from({ length: 20 }, () => true),
+        false,
+        false,
+        false,
+        false,
+        true,
+        false,
+        false,
+        false,
+        false,
+        true,
+      ])
+      const entered = runs.flatMap((run) => run.info).filter((m) => m.includes('completion check idle'))
+      expect(entered).toEqual(['[cron] feed: completion check idle for 20 runs; sending it on 1 run in 5'])
+    })
+
+    test('a sampled check that acts restores checking on every run', async () => {
+      // given: sampled, with the next run due a check
+      const job = promptJob('feed', 'check the feed')
+      await seedRuns(job, [
+        ...Array.from({ length: 16 }, () => 'idle' as const),
+        ...Array.from({ length: 4 }, () => 'skipped' as const),
+      ])
+
+      // when
+      const acting = await runOnce(job, { checkActs: true })
+      const next = [await runOnce(job), await runOnce(job)]
+
+      // then
+      expect(checked(acting.prompts)).toBe(true)
+      expect(acting.info).toContain('[cron] feed: completion check back on every run')
+      expect(next.map((run) => checked(run.prompts))).toEqual([true, true])
+      const stats = await createCronRunStatsStore(root, silentLogger).get(job.id)
+      expect(stats.runs.slice(-3).map((run) => run.check)).toEqual(['acted', 'idle', 'idle'])
+    })
+
+    // Sampled, with the next run due to skip the check.
+    const sampledJob = async (prompt = 'check the feed'): Promise<PromptJob> => {
+      const job = promptJob('feed', prompt)
+      await seedRuns(
+        job,
+        Array.from({ length: 20 }, () => 'idle' as const),
+      )
+      return job
+    }
+
+    test('a run that fails before the check is not counted as sampled out', async () => {
+      // given
+      const job = await sampledJob()
+
+      // when: the first sampled run fails, then the next succeeds
+      await runOnce(job, {
+        onPrompt: async () => {
+          throw new Error('provider down')
+        },
+      })
+      const next = await runOnce(job)
+
+      // then: the failed run's outcome is unknown, so the next run is checked
+      expect(checked(next.prompts)).toBe(true)
+      const stats = await createCronRunStatsStore(root, silentLogger).get(job.id)
+      expect(stats.runs.at(-2)?.check).toBeUndefined()
+    })
+
+    test('a check cut off before finishing leaves its outcome unknown', async () => {
+      // given: idle for 19 runs
+      const job = promptJob('feed', 'check the feed')
+      await seedRuns(
+        job,
+        Array.from({ length: 19 }, () => 'idle' as const),
+      )
+
+      // when: the 20th check stops at the output limit without a tool call
+      await runOnce(job, { checkStop: 'length' })
+
+      // then: the job is not sampled
+      expect(checked((await runOnce(job)).prompts)).toBe(true)
+      const stats = await createCronRunStatsStore(root, silentLogger).get(job.id)
+      expect(stats.runs.at(-2)?.check).toBeUndefined()
+    })
+
+    test('a prompt edit starts the new prompt on every-run checking', async () => {
+      // given
+      await sampledJob('check the feed')
+
+      // when
+      const edited = await runOnce(promptJob('feed', 'check the feed and the inbox'))
+
+      // then
+      expect(checked(edited.prompts)).toBe(true)
+    })
+
+    test('runs without a recorded check outcome keep the job fully checked', async () => {
+      // given: a full window recorded before check outcomes were kept
+      const job = promptJob('feed', 'check the feed')
+      await seedRuns(
+        job,
+        Array.from({ length: 20 }, () => undefined),
+      )
+
+      // when
+      const run = await runOnce(job)
+
+      // then
+      expect(checked(run.prompts)).toBe(true)
+    })
+
+    test('a watch wake never gets the check', async () => {
+      // given
+      const prompts: string[] = []
+      const session = meteredSession(async (text) => void prompts.push(text), { tokens: 1, posts: false })
+
+      // when
+      const ok = await runUnattendedPrompt(
+        { id: 'watch-1', prompt: 'a watch fired' },
+        async () => ({ ...session, origin: { kind: 'cron', jobId: 'watch-1', jobKind: 'watch' } }),
+        silentLogger,
+      )
+
+      // then
+      expect(ok).toBe(true)
+      expect(prompts).toEqual([expect.stringContaining('a watch fired')])
+    })
+
+    test('a subagent cron gets no check and records no run', async () => {
+      // given
+      const stream = createStream()
+      const spawned = Promise.withResolvers<void>()
+      stream.subscribe({ target: { kind: 'new-session' } }, () => spawned.resolve())
+      const prompts: string[] = []
+      const consumer = createCronConsumer({
+        stream,
+        cwd: root,
+        selfRevise: { store: createCronRunStatsStore(root, silentLogger), agentTokensSince: async () => 0 },
+        logger: silentLogger,
+        createSessionForCron: async () =>
+          meteredSession(async (t) => void prompts.push(t), { tokens: 1, posts: false }),
+      })
+      consumer.start()
+
+      // when
+      publishCron(stream, { ...promptJob('dream', 'consolidate'), subagent: 'dreaming' })
+      await spawned.promise
+      consumer.stop()
+
+      // then
+      expect(prompts).toEqual([])
+      expect((await createCronRunStatsStore(root, silentLogger).get('dream')).runs).toEqual([])
+    })
   })
 })
