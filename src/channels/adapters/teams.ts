@@ -1,7 +1,7 @@
 import { TeamsClient, TeamsError, TeamsListener } from 'agent-messenger/teams'
 import type { TeamsListenerEventMap, TeamsMessage, TeamsUser } from 'agent-messenger/teams'
 
-import type { ChannelRouter } from '@/channels/router'
+import { prependQuoteAnchor, type ChannelRouter } from '@/channels/router'
 import type { ChannelAdapterConfig } from '@/channels/schema'
 import { fallbackChannelAccountIdentity } from '@/channels/types'
 import type {
@@ -86,10 +86,27 @@ const SELF_ECHO_TTL_MS = 2 * 60_000
 const SELF_ECHO_CONTENT_ONLY_TTL_MS = 5_000
 const MAX_SENT_ECHOES = 200
 
-type SentEcho = { chatId: string; textKey: string; sentAt: number; consumed: boolean }
+// Teams renders a `<blockquote itemtype="…/Reply" itemid="<target>">` as a
+// native quoted-reply card. The SDK flattens that card into the message text,
+// so the echo of our own native reply reads `<author> <preview> <text>`.
+const TEAMS_REPLY_ITEMTYPE = 'http://schema.skype.com/Reply'
+
+// The quote card the SDK builds for a native reply, as the echo will carry it.
+export type TeamsEchoQuote = { targetId: string; authorName: string; preview: string }
+
+// `quoteTargetId` is null for a plain send. A native-quote reservation matches
+// only an echo carrying a quote card for the same target, so a human's own
+// native reply can never consume it (or a plain one) by sharing a suffix.
+type SentEcho = {
+  chatId: string
+  textKey: string
+  quoteTargetId: string | null
+  sentAt: number
+  consumed: boolean
+}
 
 export function createOutboundCallback(deps: {
-  client: Pick<TeamsClient, 'sendChatMessage' | 'sendMessage'>
+  client: Pick<TeamsClient, 'sendChatMessage' | 'sendMessage' | 'getChatMessage'>
   logger: TeamsAdapterLogger
   // Reserve the self-echo fingerprint BEFORE the send is awaited and return a
   // rollback. Teams delivers a send back over the listener socket, and that
@@ -97,7 +114,7 @@ export function createOutboundCallback(deps: {
   // leave a window where the agent's own message routes back in. The key is the
   // conversation id the echo will carry (chatId for chats, channelId for
   // channels). The rollback drops the reservation if the send ultimately fails.
-  reserveEcho?: (conversationId: string, text: string) => () => void
+  reserveEcho?: (conversationId: string, text: string, quote?: TeamsEchoQuote) => () => void
 }): OutboundCallback {
   const { client, logger } = deps
   return async (msg: OutboundMessage): Promise<SendResult> => {
@@ -108,16 +125,39 @@ export function createOutboundCallback(deps: {
     if (decoded === null) return { ok: false, error: `unsupported Teams conversation id: ${msg.chat}` }
 
     const conversationId = decoded.kind === 'chat' ? decoded.chatId : decoded.channelId
-    logger.info(`[teams] outbound ${decoded.kind}=${conversationId} text_len=${text.length}`)
-    const rollbackEcho = deps.reserveEcho?.(conversationId, text)
+    // Chats quote natively. The SDK builds the quote card from the target
+    // message and fails the whole send when that lookup fails, without telling
+    // it apart from a failed post, so resolve the target first. Channel posts
+    // have no reply primitive. Both degrade to the router's blockquote anchor.
+    let outboundText = text
+    let quote: TeamsEchoQuote | undefined
+    if (msg.replyTo !== undefined) {
+      const target =
+        decoded.kind === 'chat'
+          ? await fetchQuoteTarget(client, decoded.chatId, msg.replyTo.externalMessageId, logger)
+          : undefined
+      if (target !== undefined) {
+        quote = { targetId: target.id, authorName: target.author.displayName, preview: target.content }
+      } else if (msg.replyTo.source !== undefined) {
+        outboundText = prependQuoteAnchor(text, msg.replyTo.source)
+      }
+    }
+    logger.info(
+      `[teams] outbound ${decoded.kind}=${conversationId} text_len=${outboundText.length}${quote !== undefined ? ` reply_to=${quote.targetId}` : ''}`,
+    )
+    const rollbackEcho = deps.reserveEcho?.(conversationId, outboundText, quote)
     try {
       const sent =
         decoded.kind === 'chat'
-          ? await client.sendChatMessage(decoded.chatId, text, TEAMS_OUTBOUND_FORMAT)
+          ? quote !== undefined
+            ? await client.sendChatMessage(decoded.chatId, outboundText, TEAMS_OUTBOUND_FORMAT, {
+                replyTo: quote.targetId,
+              })
+            : await client.sendChatMessage(decoded.chatId, outboundText, TEAMS_OUTBOUND_FORMAT)
           : await client.sendMessage(
               decoded.teamId,
               decoded.channelId,
-              text,
+              outboundText,
               msg.thread ?? undefined,
               TEAMS_OUTBOUND_FORMAT,
             )
@@ -176,8 +216,14 @@ export function createTeamsAdapter(options: TeamsAdapterOptions): TeamsAdapter {
   const selfIdentityResolver: ChannelSelfIdentityResolver = () =>
     self !== null ? { id: self.id, username: self.userPrincipalName ?? self.email ?? self.displayName } : null
 
-  const reserveEcho = (chatId: string, text: string): (() => void) => {
-    const echo: SentEcho = { chatId, textKey: teamsEchoTextKey(text), sentAt: now(), consumed: false }
+  const reserveEcho = (chatId: string, text: string, quote?: TeamsEchoQuote): (() => void) => {
+    const echo: SentEcho = {
+      chatId,
+      textKey: teamsEchoTextKey(quote !== undefined ? `${quote.authorName} ${quote.preview} ${text}` : text),
+      quoteTargetId: quote?.targetId ?? null,
+      sentAt: now(),
+      consumed: false,
+    }
     sentEchoes.push(echo)
     if (sentEchoes.length > MAX_SENT_ECHOES) sentEchoes = sentEchoes.slice(-MAX_SENT_ECHOES)
     return () => {
@@ -189,11 +235,13 @@ export function createTeamsAdapter(options: TeamsAdapterOptions): TeamsAdapter {
   const isSelfEcho = (event: TeamsInboundEvent): boolean => {
     const conversationId = echoConversationId(event)
     const textKey = teamsEchoTextKey(event.content)
+    const quoteTargetId = event.html !== undefined ? quotedTargetId(event.html) : null
     const authorName = event.author.displayName.trim().toLocaleLowerCase()
     const selfName = (self?.displayName ?? '').trim().toLocaleLowerCase()
     const nowMs = now()
     for (const echo of sentEchoes) {
       if (echo.consumed || echo.chatId !== conversationId || echo.textKey !== textKey) continue
+      if (echo.quoteTargetId !== null && echo.quoteTargetId !== quoteTargetId) continue
       const age = nowMs - echo.sentAt
       if (age > SELF_ECHO_TTL_MS) continue
       const authorLooksSelf =
@@ -490,6 +538,28 @@ function mapTeamsHistoryMessage(msg: TeamsMessage, selfId: string | null): Chann
     isBot: selfId !== null && msg.author.id === selfId,
     replyToBotMessageId: null,
   }
+}
+
+async function fetchQuoteTarget(
+  client: Pick<TeamsClient, 'getChatMessage'>,
+  chatId: string,
+  messageId: string,
+  logger: TeamsAdapterLogger,
+): Promise<TeamsMessage | undefined> {
+  try {
+    return await client.getChatMessage(chatId, messageId)
+  } catch (err) {
+    logger.warn(`[teams] quote target ${messageId} unavailable, using blockquote: ${describeError(err)}`)
+    return undefined
+  }
+}
+
+function quotedTargetId(html: string): string | null {
+  for (const tag of html.match(/<blockquote\b[^>]*>/gi) ?? []) {
+    if (!tag.includes(`itemtype="${TEAMS_REPLY_ITEMTYPE}"`)) continue
+    return /\bitemid="([^"]*)"/.exec(tag)?.[1] ?? null
+  }
+  return null
 }
 
 function warnIfTokenExpiring(account: TeamsAccountRecord, logger: TeamsAdapterLogger, nowMs: number): void {

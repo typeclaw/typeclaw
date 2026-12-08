@@ -341,8 +341,12 @@ describe('resolveReplyRenderMode', () => {
     }
   })
 
+  test('Teams with text uses the native reply primitive', () => {
+    expect(resolveReplyRenderMode({ adapter: 'teams', workspace: 'w', chat: 'c', text: 'hi' })).toBe('native')
+  })
+
   test('attachment-only sends degrade to quote on text-gated native adapters (file send has no reply param)', () => {
-    for (const adapter of ['telegram-bot', 'kakaotalk'] as const) {
+    for (const adapter of ['telegram-bot', 'kakaotalk', 'teams'] as const) {
       expect(resolveReplyRenderMode({ adapter, workspace: 'w', chat: 'c', attachments: [{ path: '/f.png' }] })).toBe(
         'quote',
       )

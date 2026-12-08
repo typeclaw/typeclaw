@@ -11,7 +11,7 @@ import type {
 
 import type { ChannelRouter } from '@/channels/router'
 import { channelsSchema } from '@/channels/schema'
-import type { InboundMessage, OutboundCallback, OutboundMessage } from '@/channels/types'
+import type { InboundMessage, OutboundCallback, OutboundMessage, QuoteAnchorSource } from '@/channels/types'
 import type { TeamsAccountRecord } from '@/secrets/schema'
 
 import {
@@ -62,6 +62,13 @@ function realtime(overrides: Partial<TeamsRealtimeMessage> = {}): TeamsRealtimeM
 }
 
 const CHANNEL_KEY = 'channel:team-guid:19:abc@thread.tacv2'
+
+const QUOTE_SOURCE: QuoteAnchorSource = {
+  adapter: 'teams',
+  authorId: 'user-1',
+  authorName: 'Alice',
+  text: 'lunch at 12?',
+}
 
 // A Teams mention marker plus the bare characters Teams' HTML renderer would
 // otherwise swallow — the exact content whose rendering the format choice decides.
@@ -169,7 +176,13 @@ function router(): TestRouter {
 type ClientOverrides = {
   chats?: TeamsChatInfo[]
   channelTeamMap?: Map<string, string>
-  sendChatMessage?: (chatId: string, content: string, format?: TeamsMessageFormat) => Promise<TeamsMessage>
+  sendChatMessage?: (
+    chatId: string,
+    content: string,
+    format?: TeamsMessageFormat,
+    options?: { replyTo?: string },
+  ) => Promise<TeamsMessage>
+  getChatMessage?: (chatId: string, messageId: string) => Promise<TeamsMessage>
   sendMessage?: (
     teamId: string,
     channelId: string,
@@ -183,7 +196,7 @@ type ClientOverrides = {
 }
 
 function fakeClient(overrides: ClientOverrides = {}) {
-  const sends: Array<{ chatId: string; content: string; format?: TeamsMessageFormat }> = []
+  const sends: Array<{ chatId: string; content: string; format?: TeamsMessageFormat; replyTo?: string }> = []
   const channelSends: Array<{
     teamId: string
     channelId: string
@@ -198,10 +211,13 @@ function fakeClient(overrides: ClientOverrides = {}) {
     buildChannelTeamMap: async () => overrides.channelTeamMap ?? new Map<string, string>(),
     sendChatMessage:
       overrides.sendChatMessage ??
-      (async (chatId: string, content: string, format?: TeamsMessageFormat) => {
-        sends.push({ chatId, content, format })
+      (async (chatId: string, content: string, format?: TeamsMessageFormat, options?: { replyTo?: string }) => {
+        sends.push({ chatId, content, format, ...(options?.replyTo !== undefined ? { replyTo: options.replyTo } : {}) })
         return teamsMessage({ id: 'sent', content })
       }),
+    getChatMessage:
+      overrides.getChatMessage ??
+      (async (chatId: string, messageId: string) => teamsMessage({ id: messageId, channel_id: chatId })),
     sendMessage:
       overrides.sendMessage ??
       (async (
@@ -218,6 +234,35 @@ function fakeClient(overrides: ClientOverrides = {}) {
     getMessages: overrides.getMessages ?? (async () => []),
   }
   return { sends, channelSends, client }
+}
+
+const SELF_AUTHOR = { id: 'x', displayName: SELF.displayName }
+
+// The quote target every test reply points at, as `getChatMessage` returns it.
+function quoteTargetClient(overrides: ClientOverrides = {}) {
+  return fakeClient({
+    getChatMessage: async (chatId, messageId) =>
+      teamsMessage({ id: messageId, channel_id: chatId, content: 'lunch at 12?' }),
+    ...overrides,
+  })
+}
+
+// A realtime message carrying a native quote card, flattened the way the SDK does.
+function quotedRealtime(args: {
+  id: string
+  target: string
+  body: string
+  author?: { id: string; displayName: string }
+}): TeamsRealtimeMessage {
+  return realtime({
+    id: args.id,
+    content: `Alice\nlunch at 12?\n${args.body}`,
+    html:
+      `<blockquote itemscope itemtype="http://schema.skype.com/Reply" itemid="${args.target}">` +
+      `<strong itemprop="mri" itemid="8:orgid:alice">Alice</strong><span itemprop="time" itemid="${args.target}"></span>` +
+      `<p itemprop="preview">lunch at 12?</p></blockquote><p>${args.body}</p>`,
+    ...(args.author !== undefined ? { author: args.author } : {}),
+  })
 }
 
 function adapterWith(deps: {
@@ -367,6 +412,38 @@ describe('teams outbound', () => {
     await cb(outbound({ text: 'hi there' }))
 
     expect(rolledBack).toBe(1)
+  })
+
+  test('replies in a chat with a native Teams quote of the target message', async () => {
+    const { sends, client } = fakeClient()
+    const cb = createOutboundCallback({ client, logger: logger() })
+
+    await cb(outbound({ text: 'yes', replyTo: { externalMessageId: '1700000000000', source: QUOTE_SOURCE } }))
+
+    expect(sends).toEqual([{ chatId: 'chat-1', content: 'yes', format: 'text', replyTo: '1700000000000' }])
+  })
+
+  test('falls back to the blockquote anchor when the chat quote target cannot be fetched', async () => {
+    const { sends, client } = fakeClient({
+      getChatMessage: async () => {
+        throw new TeamsError('not found', 'http_404')
+      },
+    })
+    const cb = createOutboundCallback({ client, logger: logger() })
+
+    const result = await cb(outbound({ text: 'yes', replyTo: { externalMessageId: 'gone', source: QUOTE_SOURCE } }))
+
+    expect(result.ok).toBe(true)
+    expect(sends).toEqual([{ chatId: 'chat-1', content: '> Alice: lunch at 12?\n\nyes', format: 'text' }])
+  })
+
+  test('quotes a team-channel reply with the blockquote anchor (no native primitive)', async () => {
+    const { channelSends, client } = fakeClient()
+    const cb = createOutboundCallback({ client, logger: logger() })
+
+    await cb(outbound({ chat: CHANNEL_KEY, text: 'yes', replyTo: { externalMessageId: 'ch-1', source: QUOTE_SOURCE } }))
+
+    expect(channelSends.map((s) => s.content)).toEqual(['> Alice: lunch at 12?\n\nyes'])
   })
 })
 
@@ -756,6 +833,88 @@ describe('createTeamsAdapter', () => {
     expect(r.routed[0]?.chat).toBe(CHANNEL_KEY)
     expect(r.routed[0]?.isDm).toBe(false)
     expect(r.routed[0]?.isBotMention).toBe(true)
+  })
+
+  test('suppresses the echo of a native quoted reply, whose text leads with the quote card', async () => {
+    const r = router()
+    const listener = new FakeListener()
+    let clock = 1_000
+    const adapter = adapterWith({ r, listener, client: quoteTargetClient().client, now: () => clock })
+
+    await adapter.start()
+    await r.outboundCb!(outbound({ text: 'sounds good', replyTo: { externalMessageId: 'q-1', source: QUOTE_SOURCE } }))
+    clock += 30_000
+    listener.emit(
+      'message',
+      quotedRealtime({ id: 'quote-echo', target: 'q-1', body: 'sounds good', author: SELF_AUTHOR }),
+    )
+    await adapter.stop()
+
+    expect(r.routed).toHaveLength(0)
+  })
+
+  test('suppresses a native quoted echo delivered before the send promise resolves', async () => {
+    const r = router()
+    const listener = new FakeListener()
+    const posting = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<TeamsMessage>()
+    const adapter = adapterWith({
+      r,
+      listener,
+      client: quoteTargetClient({
+        sendChatMessage: () => {
+          posting.resolve()
+          return release.promise
+        },
+      }).client,
+    })
+
+    await adapter.start()
+    const sendResult = r.outboundCb!(
+      outbound({ text: 'sounds good', replyTo: { externalMessageId: 'q-1', source: QUOTE_SOURCE } }),
+    )
+    // the echo lands after the quote target lookup, while the post is in flight
+    await posting.promise
+    listener.emit('message', quotedRealtime({ id: 'quote-echo', target: 'q-1', body: 'sounds good' }))
+    release.resolve(teamsMessage({ id: 'sent' }))
+    await sendResult
+    await adapter.stop()
+
+    expect(r.routed).toHaveLength(0)
+  })
+
+  test('routes a human native reply that ends with the text of an in-flight plain send', async () => {
+    const r = router()
+    const listener = new FakeListener()
+    const release = Promise.withResolvers<TeamsMessage>()
+    const adapter = adapterWith({
+      r,
+      listener,
+      client: quoteTargetClient({ sendChatMessage: () => release.promise }).client,
+    })
+
+    await adapter.start()
+    const sendResult = r.outboundCb!(outbound({ text: 'done' }))
+    listener.emit('message', quotedRealtime({ id: 'human-quote', target: 'q-1', body: 'I thought it was done' }))
+    listener.emit('message', realtime({ id: 'plain-echo', content: 'done' }))
+    release.resolve(teamsMessage({ id: 'sent' }))
+    await sendResult
+    await adapter.stop()
+
+    expect(r.routed.map((m) => m.externalMessageId)).toEqual(['human-quote'])
+  })
+
+  test('does not treat a native reply quoting a different message as the echo', async () => {
+    const r = router()
+    const listener = new FakeListener()
+    const adapter = adapterWith({ r, listener, client: quoteTargetClient().client })
+
+    await adapter.start()
+    await r.outboundCb!(outbound({ text: 'sounds good', replyTo: { externalMessageId: 'q-1', source: QUOTE_SOURCE } }))
+    listener.emit('message', quotedRealtime({ id: 'other-quote', target: 'q-2', body: 'sounds good' }))
+    await adapter.stop()
+
+    expect(r.routed.map((m) => m.externalMessageId)).toEqual(['other-quote'])
   })
 
   test('suppresses a channel self-echo keyed by channelId', async () => {
