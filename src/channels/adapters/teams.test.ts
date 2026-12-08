@@ -16,6 +16,7 @@ import type {
   OutboundCallback,
   OutboundMessage,
   QuoteAnchorSource,
+  TypingCallback,
   TypingTarget,
 } from '@/channels/types'
 import type { TeamsAccountRecord } from '@/secrets/schema'
@@ -147,19 +148,23 @@ type TestRouter = ChannelRouter & {
   registered: string[]
   unregistered: string[]
   outboundCb: OutboundCallback | null
+  typingCb: TypingCallback | null
 }
 
 function router(): TestRouter {
   const routed: InboundMessage[] = []
   const registered: string[] = []
   const unregistered: string[] = []
-  const state = { outboundCb: null as OutboundCallback | null }
+  const state = { outboundCb: null as OutboundCallback | null, typingCb: null as TypingCallback | null }
   return {
     routed,
     registered,
     unregistered,
     get outboundCb() {
       return state.outboundCb
+    },
+    get typingCb() {
+      return state.typingCb
     },
     route: async (msg: InboundMessage) => {
       routed.push(msg)
@@ -176,7 +181,10 @@ function router(): TestRouter {
     unregisterHistory: (adapter: string) => unregistered.push(`history:${adapter}`),
     registerEditMessage: (adapter: string) => registered.push(`edit:${adapter}`),
     unregisterEditMessage: (adapter: string) => unregistered.push(`edit:${adapter}`),
-    registerTyping: (adapter: string) => registered.push(`typing:${adapter}`),
+    registerTyping: (adapter: string, cb: TypingCallback) => {
+      registered.push(`typing:${adapter}`)
+      state.typingCb = cb
+    },
     unregisterTyping: (adapter: string) => unregistered.push(`typing:${adapter}`),
     getSelfAliases: () => [],
   } as unknown as TestRouter
@@ -503,6 +511,25 @@ describe('teams typing', () => {
 
     expect(log.lines).toEqual(['warn:[teams] typing chat=chat-1 failed: typing boom'])
   })
+
+  test('skips the pulse that arrives right after its own send in that chat', async () => {
+    const { typings, client } = fakeClient()
+    let clock = 10_000
+    const sentAt = new Map([['chat-1', 9_500]])
+    const cb = createTeamsTypingCallback({
+      client,
+      logger: logger(),
+      lastChatSendAt: (chatId) => sentAt.get(chatId),
+      now: () => clock,
+    })
+
+    await cb(typingTarget())
+    await cb(typingTarget({ chat: 'chat:chat-2' }))
+    clock += 8_000
+    await cb(typingTarget())
+
+    expect(typings).toEqual(['chat-2', 'chat-1'])
+  })
 })
 
 describe('teams history', () => {
@@ -550,6 +577,25 @@ describe('teams history', () => {
 })
 
 describe('createTeamsAdapter', () => {
+  test('does not re-arm the typing indicator right after a reply, but does on the next heartbeat', async () => {
+    const r = router()
+    const { typings, client } = fakeClient()
+    let clock = 1_000
+    const adapter = adapterWith({ r, listener: new FakeListener(), client, now: () => clock })
+
+    await adapter.start()
+    // given the router's post-reply tick fires as soon as the send resolves
+    await r.outboundCb!(outbound({ text: 'done' }))
+    await r.typingCb!({ adapter: 'teams', workspace: 'teams', chat: 'chat:chat-1', phase: 'tick' })
+    // when the turn keeps working until the next 8s heartbeat
+    clock += 8_000
+    await r.typingCb!({ adapter: 'teams', workspace: 'teams', chat: 'chat:chat-1', phase: 'tick' })
+    await adapter.stop()
+
+    // then only the heartbeat pulses, so the reply is what the chat sees last
+    expect(typings).toEqual(['chat-1'])
+  })
+
   test('start logs in with the account token and wires router callbacks', async () => {
     const r = router()
     const listener = new FakeListener()
