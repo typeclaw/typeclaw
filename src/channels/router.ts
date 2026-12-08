@@ -11822,7 +11822,9 @@ export type ReplyRenderMode = 'native' | 'quote'
 // KakaoTalk is `native` here even though its reply payload can fail to resolve
 // at send time — the adapter degrades to the blockquote fallback itself using
 // `replyTo.source`, so the router still routes it down the native branch.
-const NATIVE_REPLY_TEXT_ADAPTERS = new Set<AdapterId>(['telegram-bot', 'kakaotalk'])
+// Teams does the same for team channels (no reply primitive) and for a chat
+// quote target it cannot fetch.
+const NATIVE_REPLY_TEXT_ADAPTERS = new Set<AdapterId>(['telegram-bot', 'kakaotalk', 'teams'])
 
 // Webex's `parentId` rides on both `sendMessage` and `uploadFile`, so a reply is
 // native for every shape — including attachment-only, which the text-gated set
