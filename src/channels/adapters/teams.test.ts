@@ -11,13 +11,20 @@ import type {
 
 import type { ChannelRouter } from '@/channels/router'
 import { channelsSchema } from '@/channels/schema'
-import type { InboundMessage, OutboundCallback, OutboundMessage, QuoteAnchorSource } from '@/channels/types'
+import type {
+  InboundMessage,
+  OutboundCallback,
+  OutboundMessage,
+  QuoteAnchorSource,
+  TypingTarget,
+} from '@/channels/types'
 import type { TeamsAccountRecord } from '@/secrets/schema'
 
 import {
   createOutboundCallback,
   createTeamsAdapter,
   createTeamsHistoryCallback,
+  createTeamsTypingCallback,
   type TeamsAdapterLogger,
   type TeamsChatInfo,
 } from './teams'
@@ -169,6 +176,8 @@ function router(): TestRouter {
     unregisterHistory: (adapter: string) => unregistered.push(`history:${adapter}`),
     registerEditMessage: (adapter: string) => registered.push(`edit:${adapter}`),
     unregisterEditMessage: (adapter: string) => unregistered.push(`edit:${adapter}`),
+    registerTyping: (adapter: string) => registered.push(`typing:${adapter}`),
+    unregisterTyping: (adapter: string) => unregistered.push(`typing:${adapter}`),
     getSelfAliases: () => [],
   } as unknown as TestRouter
 }
@@ -197,6 +206,7 @@ type ClientOverrides = {
 
 function fakeClient(overrides: ClientOverrides = {}) {
   const sends: Array<{ chatId: string; content: string; format?: TeamsMessageFormat; replyTo?: string }> = []
+  const typings: string[] = []
   const channelSends: Array<{
     teamId: string
     channelId: string
@@ -218,6 +228,9 @@ function fakeClient(overrides: ClientOverrides = {}) {
     getChatMessage:
       overrides.getChatMessage ??
       (async (chatId: string, messageId: string) => teamsMessage({ id: messageId, channel_id: chatId })),
+    sendChatTyping: async (chatId: string) => {
+      typings.push(chatId)
+    },
     sendMessage:
       overrides.sendMessage ??
       (async (
@@ -233,7 +246,7 @@ function fakeClient(overrides: ClientOverrides = {}) {
     getChatMessages: overrides.getChatMessages ?? (async () => []),
     getMessages: overrides.getMessages ?? (async () => []),
   }
-  return { sends, channelSends, client }
+  return { sends, channelSends, typings, client }
 }
 
 const SELF_AUTHOR = { id: 'x', displayName: SELF.displayName }
@@ -447,6 +460,51 @@ describe('teams outbound', () => {
   })
 })
 
+describe('teams typing', () => {
+  const typingTarget = (overrides: Partial<TypingTarget> = {}): TypingTarget => ({
+    adapter: 'teams',
+    workspace: 'teams',
+    chat: 'chat:chat-1',
+    phase: 'tick',
+    ...overrides,
+  })
+
+  test('pulses the chat typing indicator on tick', async () => {
+    const { typings, client } = fakeClient()
+    const cb = createTeamsTypingCallback({ client, logger: logger() })
+
+    await cb(typingTarget())
+
+    expect(typings).toEqual(['chat-1'])
+  })
+
+  test('sends nothing on stop or for a team channel', async () => {
+    const { typings, client } = fakeClient()
+    const cb = createTeamsTypingCallback({ client, logger: logger() })
+
+    await cb(typingTarget({ phase: 'stop' }))
+    await cb(typingTarget({ chat: CHANNEL_KEY }))
+
+    expect(typings).toEqual([])
+  })
+
+  test('logs a failed pulse instead of throwing', async () => {
+    const log = logger()
+    const cb = createTeamsTypingCallback({
+      client: {
+        sendChatTyping: async () => {
+          throw new Error('typing boom')
+        },
+      },
+      logger: log,
+    })
+
+    await cb(typingTarget())
+
+    expect(log.lines).toEqual(['warn:[teams] typing chat=chat-1 failed: typing boom'])
+  })
+})
+
 describe('teams history', () => {
   test('maps chat messages to chronological history', async () => {
     const { client } = fakeClient({
@@ -500,7 +558,7 @@ describe('createTeamsAdapter', () => {
     await adapter.start()
 
     expect(adapter.isConnected()).toBe(true)
-    expect(r.registered).toEqual(['outbound:teams', 'self:teams', 'history:teams', 'edit:teams'])
+    expect(r.registered).toEqual(['outbound:teams', 'self:teams', 'history:teams', 'edit:teams', 'typing:teams'])
 
     await adapter.stop()
   })
@@ -726,7 +784,7 @@ describe('createTeamsAdapter', () => {
     await adapter.start()
     expect(adapter.isConnected()).toBe(false)
     // the REST callbacks stay registered — only the listener is torn down
-    expect(r.registered).toEqual(['outbound:teams', 'self:teams', 'history:teams', 'edit:teams'])
+    expect(r.registered).toEqual(['outbound:teams', 'self:teams', 'history:teams', 'edit:teams', 'typing:teams'])
     expect(r.unregistered).toEqual([])
     expect(listener.stopped).toBe(true)
 

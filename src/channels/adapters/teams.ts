@@ -13,6 +13,8 @@ import type {
   OutboundCallback,
   OutboundMessage,
   SendResult,
+  TypingCallback,
+  TypingTarget,
 } from '@/channels/types'
 import type { TeamsAccountRecord } from '@/secrets/schema'
 
@@ -172,6 +174,26 @@ export function createOutboundCallback(deps: {
   }
 }
 
+// Teams expires the indicator on its own a few seconds after the last pulse,
+// and the router re-fires `tick` every 8s while the turn runs, so `stop` has
+// nothing to clear. The SDK's typing pulse targets chat conversations only;
+// team channels get no indicator.
+export function createTeamsTypingCallback(deps: {
+  client: Pick<TeamsClient, 'sendChatTyping'>
+  logger: TeamsAdapterLogger
+}): TypingCallback {
+  return async (target: TypingTarget): Promise<void> => {
+    if (target.adapter !== 'teams' || target.phase === 'stop') return
+    const decoded = decodeTeamsConversationKey(target.chat)
+    if (decoded === null || decoded.kind !== 'chat') return
+    try {
+      await deps.client.sendChatTyping(decoded.chatId)
+    } catch (err) {
+      deps.logger.warn(`[teams] typing chat=${decoded.chatId} failed: ${describeError(err)}`)
+    }
+  }
+}
+
 export function createTeamsHistoryCallback(deps: {
   client: Pick<TeamsClient, 'getChatMessages' | 'getMessages'>
   logger: TeamsAdapterLogger
@@ -259,6 +281,7 @@ export function createTeamsAdapter(options: TeamsAdapterOptions): TeamsAdapter {
   )
   const historyCallback = createTeamsHistoryCallback({ client, logger, selfIdRef: () => self?.id ?? null })
   const editMessageCallback = createTeamsEditMessageCallback({ client })
+  const typingCallback = createTeamsTypingCallback({ client, logger })
 
   const refreshChats = async (): Promise<void> => {
     const chats = await client.listChats()
@@ -380,6 +403,7 @@ export function createTeamsAdapter(options: TeamsAdapterOptions): TeamsAdapter {
       options.router.registerSelfIdentity('teams', selfIdentityResolver)
       options.router.registerHistory('teams', historyCallback)
       options.router.registerEditMessage('teams', editMessageCallback)
+      options.router.registerTyping('teams', typingCallback)
 
       listener = createListener(client)
       const activeListener = listener
@@ -456,6 +480,7 @@ export function createTeamsAdapter(options: TeamsAdapterOptions): TeamsAdapter {
       options.router.unregisterSelfIdentity('teams', selfIdentityResolver)
       options.router.unregisterHistory('teams', historyCallback)
       options.router.unregisterEditMessage('teams', editMessageCallback)
+      options.router.unregisterTyping('teams', typingCallback)
       listener?.stop()
       listener = null
       if (inflightInbounds > 0) {
