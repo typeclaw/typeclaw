@@ -117,6 +117,7 @@ export function createOutboundCallback(deps: {
   // conversation id the echo will carry (chatId for chats, channelId for
   // channels). The rollback drops the reservation if the send ultimately fails.
   reserveEcho?: (conversationId: string, text: string, quote?: TeamsEchoQuote) => () => void
+  onChatSent?: (chatId: string) => void
 }): OutboundCallback {
   const { client, logger } = deps
   return async (msg: OutboundMessage): Promise<SendResult> => {
@@ -164,6 +165,7 @@ export function createOutboundCallback(deps: {
               TEAMS_OUTBOUND_FORMAT,
             )
       logger.info(`[teams] sent id=${sent.id} ${decoded.kind}=${conversationId}`)
+      if (decoded.kind === 'chat') deps.onChatSent?.(decoded.chatId)
       return { ok: true, messageId: sent.id, messageIds: [sent.id] }
     } catch (err) {
       rollbackEcho?.()
@@ -174,18 +176,29 @@ export function createOutboundCallback(deps: {
   }
 }
 
-// Teams expires the indicator on its own a few seconds after the last pulse,
-// and the router re-fires `tick` every 8s while the turn runs, so `stop` has
-// nothing to clear. The SDK's typing pulse targets chat conversations only;
-// team channels get no indicator.
+// A message landing in the chat hides the sender's typing indicator; there is
+// no clear to send (current Teams clients send no ClearTyping). The router
+// re-fires `tick` every 8s while the turn runs and once more right after each
+// reply, so that post-reply pulse would land after the message and keep the
+// indicator up for its full 20-30s expiry. Skip a pulse that arrives right
+// after our own send; a later 8s tick still re-arms it if the turn keeps
+// working. The SDK's typing pulse targets chat conversations only; team
+// channels get no indicator.
+const POST_SEND_TYPING_SKIP_MS = 2_000
+
 export function createTeamsTypingCallback(deps: {
   client: Pick<TeamsClient, 'sendChatTyping'>
   logger: TeamsAdapterLogger
+  lastChatSendAt?: (chatId: string) => number | undefined
+  now?: () => number
 }): TypingCallback {
+  const now = deps.now ?? Date.now
   return async (target: TypingTarget): Promise<void> => {
     if (target.adapter !== 'teams' || target.phase === 'stop') return
     const decoded = decodeTeamsConversationKey(target.chat)
     if (decoded === null || decoded.kind !== 'chat') return
+    const sentAt = deps.lastChatSendAt?.(decoded.chatId)
+    if (sentAt !== undefined && now() - sentAt < POST_SEND_TYPING_SKIP_MS) return
     try {
       await deps.client.sendChatTyping(decoded.chatId)
     } catch (err) {
@@ -276,12 +289,19 @@ export function createTeamsAdapter(options: TeamsAdapterOptions): TeamsAdapter {
     return false
   }
 
-  const outboundCallback = withOutboundAccount(createOutboundCallback({ client, logger, reserveEcho }), (workspace) =>
-    fallbackChannelAccountIdentity('teams', workspace, self?.id),
+  const lastChatSendAt = new Map<string, number>()
+  const outboundCallback = withOutboundAccount(
+    createOutboundCallback({ client, logger, reserveEcho, onChatSent: (chatId) => lastChatSendAt.set(chatId, now()) }),
+    (workspace) => fallbackChannelAccountIdentity('teams', workspace, self?.id),
   )
   const historyCallback = createTeamsHistoryCallback({ client, logger, selfIdRef: () => self?.id ?? null })
   const editMessageCallback = createTeamsEditMessageCallback({ client })
-  const typingCallback = createTeamsTypingCallback({ client, logger })
+  const typingCallback = createTeamsTypingCallback({
+    client,
+    logger,
+    lastChatSendAt: (chatId) => lastChatSendAt.get(chatId),
+    now,
+  })
 
   const refreshChats = async (): Promise<void> => {
     const chats = await client.listChats()
@@ -492,6 +512,7 @@ export function createTeamsAdapter(options: TeamsAdapterOptions): TeamsAdapter {
       chatsById = new Map()
       channelTeamMap = new Map()
       sentEchoes = []
+      lastChatSendAt.clear()
     },
 
     isConnected(): boolean {
