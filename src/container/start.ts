@@ -276,7 +276,14 @@ export type StartOptions = {
   acquireBuildCache?: typeof acquireManagedBuildCache | null
   // Test seam for the macOS Spotlight Privacy-list exclusion of the agent folder.
   excludeFromSpotlight?: (cwd: string) => Promise<SpotlightExclusionOutcome>
+  // An image restart built while the old container still ran. Used in place of
+  // the build only when the Dockerfile this start rendered is identical to the
+  // one it was built from; any drift (config edited, a newer in-range version
+  // installed) builds here as before.
+  preparedImage?: PreparedImage
 }
+
+export type PreparedImage = { tag: string; dockerfile: string }
 
 export type HostDaemonStatus =
   | { state: 'registered' }
@@ -350,6 +357,7 @@ async function runStart({
   buildCacheStateDir,
   acquireBuildCache = acquireManagedBuildCache,
   excludeFromSpotlight = (dir) => ensureSpotlightExclusion(dir, { platform }),
+  preparedImage,
 }: StartOptions): Promise<StartResult> {
   try {
     const containerName = containerNameFromCwd(cwd)
@@ -804,8 +812,13 @@ async function runStart({
       })
     }
 
-    let built = false
-    if (plan.needsBuild) {
+    // Retag only here, after the install succeeded, so an aborted start never
+    // leaves the agent's tag on a base newer than its installed runtime.
+    let built =
+      plan.needsBuild &&
+      preparedImage?.dockerfile === dockerfileRefresh.content &&
+      (await exec(['image', 'tag', preparedImage.tag, plan.imageTag])).exitCode === 0
+    if (plan.needsBuild && !built) {
       const buildWarning = (warning: string): void => {
         if (streamOutput) process.stderr.write(`typeclaw: ${warning}\n`)
         else onWarning?.(warning)
@@ -824,6 +837,7 @@ async function runStart({
           cacheScope: containerName,
           imageTag: plan.imageTag,
           buildContext: plan.buildContext,
+          writeLegacyDockerfile: () => refreshDockerfile(cwd, { buildKit: false }),
           hasBuildx,
           acquireBuildCache,
           buildCacheStateDir,
@@ -1473,7 +1487,21 @@ async function resolvePublishHost(exec: DockerExec): Promise<string> {
 export async function refreshDockerfile(
   cwd: string,
   opts: { buildKit?: boolean } = {},
-): Promise<{ changed: boolean; warnings: string[] }> {
+): Promise<{ changed: boolean; warnings: string[]; content: string }> {
+  const { content, warnings } = await renderAgentDockerfile(cwd, opts)
+  const path = join(cwd, DOCKERFILE)
+  const prev = await readFile(path, 'utf8').catch(() => null)
+  if (prev === content) return { changed: false, warnings, content }
+  await writeFile(path, content)
+  return { changed: true, warnings, content }
+}
+
+// `typeclawVersion` overrides the installed version for the base-image pin, so
+// a restart can render the Dockerfile of the version it is about to install.
+export async function renderAgentDockerfile(
+  cwd: string,
+  opts: { buildKit?: boolean; typeclawVersion?: string } = {},
+): Promise<{ content: string; warnings: string[]; readsBuildContext: boolean }> {
   const cfg = await loadTypeclawConfig(cwd)
   // A local-spec (`file:`/`link:`) dev install must inline the heavy stack: its
   // unreleased version has no published `typeclaw-base` tag, and
@@ -1483,21 +1511,19 @@ export async function refreshDockerfile(
   // `FROM ghcr.io/...:<version>`. `null` selects the inline `oven/bun:1-slim`
   // path. Mirrors the same gate in writeDockerAssets (src/init/index.ts).
   const devMode = await hasLocallyLinkedTypeclawDep(cwd)
-  const next = buildDockerfile(cfg.docker.file, {
+  const content = buildDockerfile(cfg.docker.file, {
     browser: cfg.browser,
-    baseImageVersion: devMode ? null : resolveBaseImageVersion(cwd),
+    baseImageVersion: devMode ? null : (opts.typeclawVersion ?? resolveBaseImageVersion(cwd)),
     cjkFontsAuto: hostLocaleIsCjk(),
     buildKit: opts.buildKit,
     typevault: cfg.typevault.enabled,
   })
   // Reuse the renderer's classifier so reported warnings match exactly what was
   // stripped/kept in the Dockerfile above (single source of truth).
-  const { warnings } = classifyDockerfileAppend(cfg.docker.file.append)
-  const path = join(cwd, DOCKERFILE)
-  const prev = await readFile(path, 'utf8').catch(() => null)
-  if (prev === next) return { changed: false, warnings }
-  await writeFile(path, next)
-  return { changed: true, warnings }
+  const { kept, warnings } = classifyDockerfileAppend(cfg.docker.file.append)
+  // RUN --mount=type=bind defaults its source to the build context; any RUN
+  // --mount is treated as reading it.
+  return { content, warnings, readsBuildContext: kept.some((line) => /^\s*(COPY|ADD)\s|--mount/i.test(line)) }
 }
 
 // Builds the agent image with a managed-buildx -> current-buildx -> legacy
@@ -1514,12 +1540,17 @@ export async function refreshDockerfile(
 // broken helper hooks — anonymous pulls then succeed and the user's real config
 // is left untouched. This is checked BEFORE the buildx->legacy strip so a
 // cred-helper failure doesn't get misdiagnosed as a buildx problem.
-async function runImageBuild(args: {
+export async function runImageBuild(args: {
   exec: DockerExec
   cwd: string
   cacheScope: string
   imageTag: string
   buildContext: string
+  // Omitted: Docker reads `<buildContext>/Dockerfile`.
+  dockerfilePath?: string
+  // Rewrites the Dockerfile the build reads without BuildKit-only syntax for
+  // the legacy `docker build` fallback.
+  writeLegacyDockerfile: () => Promise<unknown>
   hasBuildx: boolean
   acquireBuildCache: typeof acquireManagedBuildCache | null
   buildCacheStateDir?: string
@@ -1532,6 +1563,8 @@ async function runImageBuild(args: {
     cacheScope,
     imageTag,
     buildContext,
+    dockerfilePath,
+    writeLegacyDockerfile,
     hasBuildx,
     acquireBuildCache,
     buildCacheStateDir,
@@ -1539,6 +1572,7 @@ async function runImageBuild(args: {
     onWarning,
   } = args
   let lease: ManagedBuildCacheLease | undefined
+  const dockerfileArgs = dockerfilePath !== undefined ? ['-f', dockerfilePath] : []
   const buildArgv = (frontend: 'buildx' | 'legacy'): string[] =>
     frontend === 'buildx'
       ? [
@@ -1548,9 +1582,10 @@ async function runImageBuild(args: {
           '--load',
           '-t',
           imageTag,
+          ...dockerfileArgs,
           buildContext,
         ]
-      : ['build', '-t', imageTag, buildContext]
+      : ['build', '-t', imageTag, ...dockerfileArgs, buildContext]
 
   let sanitizedConfig: SanitizedDockerConfig | null = null
   const attempt = async (
@@ -1612,7 +1647,7 @@ async function runImageBuild(args: {
     if (frontend === 'buildx') {
       // Both managed and current buildx failed. Strip BuildKit-only syntax only
       // now, preserving the current builder as the first compatibility fallback.
-      await refreshDockerfile(cwd, { buildKit: false })
+      await writeLegacyDockerfile()
       frontend = 'legacy'
       ;({ result, config: sanitizedConfig } = await attemptWithCredentialRecovery(frontend, sanitizedConfig))
       if (result.exitCode === 0) return { ok: true }
@@ -1691,7 +1726,7 @@ function sessionScratchVolumeName(cwd: string, containerName: string): string {
   return `typeclaw-${containerName}-${agentId}-session-tmp`
 }
 
-async function inspectImageEntrypointShim(exec: DockerExec, tag: string): Promise<string | null> {
+export async function inspectImageEntrypointShim(exec: DockerExec, tag: string): Promise<string | null> {
   const result = await exec([
     'image',
     'inspect',
@@ -1703,7 +1738,7 @@ async function inspectImageEntrypointShim(exec: DockerExec, tag: string): Promis
   return result.stdout.trim() || null
 }
 
-async function inspectImageId(exec: DockerExec, tag: string): Promise<string | null> {
+export async function inspectImageId(exec: DockerExec, tag: string): Promise<string | null> {
   const result = await exec(['image', 'inspect', '--format', '{{.Id}}', tag])
   if (result.exitCode !== 0) return null
   return result.stdout.trim() || null
@@ -1750,7 +1785,7 @@ type InspectedState =
   | { kind: 'malformed'; reason: string }
   | { kind: 'indeterminate'; reason: string }
 
-async function inspectContainer(exec: DockerExec, name: string): Promise<InspectedState> {
+export async function inspectContainer(exec: DockerExec, name: string): Promise<InspectedState> {
   let result: DockerExecResult
   try {
     result = await exec(['inspect', '--format', '{{.Id}}|{{.State.Running}}', name])

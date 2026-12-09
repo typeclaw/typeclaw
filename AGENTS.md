@@ -189,7 +189,7 @@ The user's cwd after `typeclaw init`. Holds `typeclaw.json`, `.env`, `package.js
 
 - `typeclaw start` — `docker run` the configured container.
 - `typeclaw stop` — `docker stop`, archive and prune logs, then non-force `docker rm`; archive failure preserves the container unless Docker reports that it can no longer serve the logs. Removal remains non-force, and a container stuck in `removing` is reported with the Docker/OrbStack restart remedy.
-- `typeclaw restart` — `stop` then `start`.
+- `typeclaw restart` — `stop` then `start`. When the running agent needs a new image, it is built first under a temporary tag while the old container serves (`src/container/prebuild.ts`, no agent-folder writes); `start` retags it only if its own rendered Dockerfile matches after the install, else builds as before. A failed prebuild leaves the agent running.
 - `typeclaw logs [-f]` — container logs with local-time prefix reformatting.
 - `typeclaw tui` — attach a TUI over websocket.
 - `typeclaw compose` — orchestrate multiple agents.

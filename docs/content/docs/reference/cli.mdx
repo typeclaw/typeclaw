@@ -12,7 +12,7 @@ TypeClaw runs code in three stages with different filesystems ([/concepts/archit
 | ------------------ | -------------------------------------------------------------------------------------------------------------------------------- |
 | `typeclaw init`    | Interactive wizard. Scaffolds the agent folder; optionally wires the first provider + first channel.                             |
 | `typeclaw start`   | `docker run` with configured ports + mounts + env-file. Spawns `hostd` on first call per host. Flags: `--port`, `--build`.       |
-| `typeclaw restart` | `stop` + `start` with the same flag set as `start`.                                                                              |
+| `typeclaw restart` | `stop` + `start` with the same flag set as `start`; a needed image rebuild runs first while the agent keeps serving.             |
 | `typeclaw stop`    | Stops the container, archives its timestamped logs under `.typeclaw/logs/`, then removes it.                                     |
 | `typeclaw status`  | Container + daemon registration state.                                                                                           |
 | `typeclaw stats`   | Live resource snapshot for the container: cpu %, memory usage, and pid count (a `docker stats --no-stream` for this one agent).  |

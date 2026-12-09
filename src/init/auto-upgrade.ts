@@ -40,6 +40,9 @@ export type AutoUpgradeOptions = {
   // Test seam: the local spec to relink to in dev-mode, so tests don't depend
   // on the test runner's actual checkout path.
   localSpec?: string
+  // Decide the outcome without rewriting package.json. A restart uses this to
+  // predict the version it will install while the old container still runs.
+  dryRun?: boolean
 }
 
 export async function autoUpgradeTypeclawDep(options: AutoUpgradeOptions): Promise<AutoUpgradeOutcome> {
@@ -62,7 +65,7 @@ export async function autoUpgradeTypeclawDep(options: AutoUpgradeOptions): Promi
       return { kind: 'skipped-dev-mode' }
     }
     if (classifyDepSpec(declared).kind === 'exact') return { kind: 'skipped-dev-mode' }
-    await writeDepSpec(cwd, pkg.raw, pkg.parsed, localSpec)
+    if (!options.dryRun) await writeDepSpec(cwd, pkg.raw, pkg.parsed, localSpec)
     return { kind: 'relinked-to-local', from: declared, to: localSpec }
   }
 
@@ -75,7 +78,7 @@ export async function autoUpgradeTypeclawDep(options: AutoUpgradeOptions): Promi
     // a dev checkout but is now run by an npm CLI — restore the registry range.
     if (declared.startsWith('file:') || declared.startsWith('link:')) {
       const newSpec = `^${cliVersion}`
-      await writeDepSpec(cwd, pkg.raw, pkg.parsed, newSpec)
+      if (!options.dryRun) await writeDepSpec(cwd, pkg.raw, pkg.parsed, newSpec)
       return { kind: 'spec-rewritten', from: declared, to: newSpec, cliVersion }
     }
     return { kind: 'skipped-non-release-spec', declared }
@@ -118,7 +121,7 @@ export async function autoUpgradeTypeclawDep(options: AutoUpgradeOptions): Promi
 
   if (!rangeSatisfies(declaredKind, cliVersion)) {
     const newSpec = `^${cliVersion}`
-    await writeDepSpec(cwd, pkg.raw, pkg.parsed, newSpec)
+    if (!options.dryRun) await writeDepSpec(cwd, pkg.raw, pkg.parsed, newSpec)
     return { kind: 'spec-rewritten', from: declared, to: newSpec, cliVersion }
   }
 

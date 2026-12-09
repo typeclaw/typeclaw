@@ -28,6 +28,7 @@ describe('buildHostdRestart', () => {
       cliEntry: '/repo/src/cli/index.ts',
       reuseCurrentHostDaemon: true,
       forceBuild: false,
+      continueOnPrebuildFailure: true,
     })
   })
 

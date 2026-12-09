@@ -31,7 +31,7 @@ Agents are sorted by folder name so output across `start` / `stop` / `status` / 
 | -------------------------- | -------------------- | -------- | --------------------------------------------------------------------------------------------- |
 | `typeclaw compose start`   | `typeclaw start`     | yes      | host port collisions fall back to ephemeral per agent                                         |
 | `typeclaw compose stop`    | `typeclaw stop`      | yes      | already-stopped agents report `not running`, not failure                                      |
-| `typeclaw compose restart` | `typeclaw restart`   | yes      | `stop` then `start` per agent; surfaces both phases on the progress board                     |
+| `typeclaw compose restart` | `typeclaw restart`   | yes      | `stop` then `start` per agent, image rebuilds first one at a time; both phases on the board   |
 | `typeclaw compose status`  | (inspects Docker)    | yes      | running / stopped / absent + resolved host port for running agents                            |
 | `typeclaw compose stats`   | `typeclaw stats`     | yes      | cpu %, memory usage, and pid count per running agent; stopped / absent agents show no metrics |
 | `typeclaw compose logs`    | `typeclaw logs`      | yes      | multiplexed; each line prefixed with the agent name and a deterministic color                 |
