@@ -242,6 +242,18 @@ describe('autoUpgradeTypeclawDep — upgrade-only invariant', () => {
     expect((pkg.dependencies as Record<string, string>).typeclaw).toBe('^0.2.0')
   })
 
+  test('dryRun reports the rewrite without touching package.json', async () => {
+    // given: the same pre-1.0 crossing a restart predicts while the old container runs
+    await writePackageJson({ dependencies: { typeclaw: '^0.1.0' } })
+    await writeInstalledTypeclaw('0.1.2')
+
+    const outcome = await autoUpgradeTypeclawDep({ cwd: root, scaffoldVersion: '^0.2.0', dryRun: true })
+
+    expect(outcome).toEqual({ kind: 'spec-rewritten', from: '^0.1.0', to: '^0.2.0', cliVersion: '0.2.0' })
+    const pkg = await readPackageJson()
+    expect((pkg.dependencies as Record<string, string>).typeclaw).toBe('^0.1.0')
+  })
+
   test('spec-rewritten across a major boundary (^1.x → ^2.x)', async () => {
     await writePackageJson({ dependencies: { typeclaw: '^1.5.0' } })
     await writeInstalledTypeclaw('1.5.0')
