@@ -1473,7 +1473,21 @@ async function resolvePublishHost(exec: DockerExec): Promise<string> {
 export async function refreshDockerfile(
   cwd: string,
   opts: { buildKit?: boolean } = {},
-): Promise<{ changed: boolean; warnings: string[] }> {
+): Promise<{ changed: boolean; warnings: string[]; content: string }> {
+  const { content, warnings } = await renderAgentDockerfile(cwd, opts)
+  const path = join(cwd, DOCKERFILE)
+  const prev = await readFile(path, 'utf8').catch(() => null)
+  if (prev === content) return { changed: false, warnings, content }
+  await writeFile(path, content)
+  return { changed: true, warnings, content }
+}
+
+// `typeclawVersion` overrides the installed version for the base-image pin, so
+// a restart can render the Dockerfile of the version it is about to install.
+export async function renderAgentDockerfile(
+  cwd: string,
+  opts: { buildKit?: boolean; typeclawVersion?: string } = {},
+): Promise<{ content: string; warnings: string[]; readsBuildContext: boolean }> {
   const cfg = await loadTypeclawConfig(cwd)
   // A local-spec (`file:`/`link:`) dev install must inline the heavy stack: its
   // unreleased version has no published `typeclaw-base` tag, and
@@ -1483,21 +1497,19 @@ export async function refreshDockerfile(
   // `FROM ghcr.io/...:<version>`. `null` selects the inline `oven/bun:1-slim`
   // path. Mirrors the same gate in writeDockerAssets (src/init/index.ts).
   const devMode = await hasLocallyLinkedTypeclawDep(cwd)
-  const next = buildDockerfile(cfg.docker.file, {
+  const content = buildDockerfile(cfg.docker.file, {
     browser: cfg.browser,
-    baseImageVersion: devMode ? null : resolveBaseImageVersion(cwd),
+    baseImageVersion: devMode ? null : (opts.typeclawVersion ?? resolveBaseImageVersion(cwd)),
     cjkFontsAuto: hostLocaleIsCjk(),
     buildKit: opts.buildKit,
     typevault: cfg.typevault.enabled,
   })
   // Reuse the renderer's classifier so reported warnings match exactly what was
   // stripped/kept in the Dockerfile above (single source of truth).
-  const { warnings } = classifyDockerfileAppend(cfg.docker.file.append)
-  const path = join(cwd, DOCKERFILE)
-  const prev = await readFile(path, 'utf8').catch(() => null)
-  if (prev === next) return { changed: false, warnings }
-  await writeFile(path, next)
-  return { changed: true, warnings }
+  const { kept, warnings } = classifyDockerfileAppend(cfg.docker.file.append)
+  // RUN --mount=type=bind defaults its source to the build context; any RUN
+  // --mount is treated as reading it.
+  return { content, warnings, readsBuildContext: kept.some((line) => /^\s*(COPY|ADD)\s|--mount/i.test(line)) }
 }
 
 // Builds the agent image with a managed-buildx -> current-buildx -> legacy
