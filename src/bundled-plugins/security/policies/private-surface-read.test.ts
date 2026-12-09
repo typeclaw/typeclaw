@@ -1299,6 +1299,20 @@ describe('private-surface-read guard — honors a tool author fileOperands.nonFi
     ).toBe(true)
   })
 
+  test('a declared nonFile operand covers values nested under it, but not a sibling key', () => {
+    const check = (args: Record<string, unknown>) =>
+      checkPrivateSurfaceReadGuard({
+        tool: 'plugin_reader',
+        args,
+        agentDir: AGENT,
+        hidden: guestHidden,
+        fileOperands: { nonFile: ['properties'] },
+      })
+
+    expect(check({ properties: { Tenant: 'memory' } })).toBeUndefined()
+    expect(check({ propertiesBackup: 'memory' })?.block).toBe(true)
+  })
+
   test('skips a declared nonFile operand colliding with a hidden dir', () => {
     expect(
       checkPrivateSurfaceReadGuard({

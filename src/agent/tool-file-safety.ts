@@ -57,6 +57,7 @@ import { CANONICAL_AGENT_SECRET_FILES } from '@/sandbox/canonical-secrets'
 import type { HiddenPaths } from '@/sandbox/hidden-paths'
 
 import { normalizeFileReference } from './file-reference'
+import { isNonFileOperand } from './non-file-operand'
 import {
   excludedSearchEntry,
   extendSearchScope,
@@ -548,7 +549,7 @@ function collectGenericFileTargets(
     // fails closed. Both the static first-party table and a plugin's declared
     // `fileOperands.nonFile` are tool+operand-path scoped, so an unknown tool
     // never inherits an exemption from a common key name.
-    const declaredNonFile = !declaredInput && operands?.nonFile?.includes(parentPath) === true
+    const declaredNonFile = !declaredInput && isNonFileOperand(operands?.nonFile, parentPath)
     const knownNonFile = !declaredInput && knownNonFileOperands?.has(parentPath) === true
     for (const [index, item] of value.entries()) {
       if (typeof item === 'string') {
@@ -583,7 +584,7 @@ function collectGenericFileTargets(
       // falls to the file:/heuristic scan below. Scoped by exact tool+operand-
       // path so an undeclared plugin reader using `content`/`prompt` still
       // fails closed.
-      const declaredNonFile = !declaredInput && operands?.nonFile?.includes(operandPath) === true
+      const declaredNonFile = !declaredInput && isNonFileOperand(operands?.nonFile, operandPath)
       const knownNonFile = !declaredInput && knownNonFileOperands?.has(operandPath) === true
       if (declaredNonFile || (knownNonFile && !isFileUri(item))) continue
       if (!nonInput && (isFileUri(item) || declaredInput)) {
