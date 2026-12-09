@@ -11,6 +11,7 @@ import { c, errorLine, renderStartSuccess, reportConfigWarnings, spinner } from 
 
 export type RestartCommandEvent =
   | { kind: 'stop-spinner-start'; message: string }
+  | { kind: 'stop-spinner-message'; message: string }
   | { kind: 'stop-spinner-stop'; message: string }
   | { kind: 'stop-spinner-error'; message: string }
   | { kind: 'start-spinner-start'; message: string }
@@ -34,6 +35,12 @@ export async function runRestartCommand(
   const result = await deps.restart({
     ...options,
     onWarning: (warning) => warnings.push(warning),
+    onPrebuild: (phase) =>
+      deps.onEvent({
+        kind: 'stop-spinner-message',
+        message:
+          phase === 'building' ? 'Building the new image while the agent keeps running...' : 'Stopping container...',
+      }),
     onStopped: (stopResult) => {
       stopped = true
       deps.onEvent({
@@ -133,6 +140,9 @@ export const restartCommand = defineCommand({
           switch (event.kind) {
             case 'stop-spinner-start':
               stopSpin.start(event.message)
+              break
+            case 'stop-spinner-message':
+              stopSpin.message(event.message)
               break
             case 'stop-spinner-stop':
               stopSpin.stop(event.message)

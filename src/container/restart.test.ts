@@ -24,7 +24,7 @@ describe('restart', () => {
       return { ok: true, value: successfulStart(lease.containerName) as T }
     }
 
-    const result = await restart({ cwd, preferredHostPort: 8973, operationLock })
+    const result = await restart({ cwd, preferredHostPort: 8973, operationLock, prebuild: skipPrebuild })
 
     expect(result.ok).toBe(true)
     expect(calls).toEqual([
@@ -80,12 +80,154 @@ describe('restart', () => {
       return { ok: true, value: { ok: false, reason: 'cannot stop' } as T }
     }
 
-    const result = await restart({ cwd: '/tmp/test-agent', preferredHostPort: 8973, operationLock })
+    const result = await restart({
+      cwd: '/tmp/test-agent',
+      preferredHostPort: 8973,
+      operationLock,
+      prebuild: skipPrebuild,
+    })
 
     expect(result).toEqual({ ok: false, reason: 'stop failed: cannot stop' })
     expect(operations).toEqual(['restart', 'stop'])
   })
+
+  test('builds the new image before stopping and releases its tag after start', async () => {
+    const events: string[] = []
+    const operationLock = recordingLock(events, { ok: true })
+
+    const result = await restart({
+      cwd: '/tmp/test-agent',
+      preferredHostPort: 8973,
+      operationLock,
+      onPrebuild: (phase) => events.push(`prebuild:${phase}`),
+      prebuild: async ({ onBuildStart }) => {
+        onBuildStart?.()
+        return {
+          kind: 'built',
+          image: { tag: 'typeclaw-test-agent:prepared-1', dockerfile: 'FROM base\n' },
+          release: async () => {
+            events.push('release')
+          },
+        }
+      },
+    })
+
+    expect(result.ok).toBe(true)
+    expect(events).toEqual(['prebuild:building', 'prebuild:built', 'stop', 'start', 'release'])
+  })
+
+  test('releases the prepared tag when the start fails', async () => {
+    const events: string[] = []
+    const operationLock = recordingLock(events, { ok: false, reason: 'docker run failed' })
+
+    const result = await restart({
+      cwd: '/tmp/test-agent',
+      preferredHostPort: 8973,
+      operationLock,
+      prebuild: async () => ({
+        kind: 'built',
+        image: { tag: 'typeclaw-test-agent:prepared-1', dockerfile: 'FROM base\n' },
+        release: async () => {
+          events.push('release')
+        },
+      }),
+    })
+
+    expect(result).toEqual({ ok: false, reason: 'start failed: docker run failed' })
+    expect(events).toEqual(['stop', 'start', 'release'])
+  })
+
+  test('keeps the agent running when the new image fails to build', async () => {
+    const events: string[] = []
+    const operationLock = recordingLock(events, { ok: true })
+
+    const result = await restart({
+      cwd: '/tmp/test-agent',
+      preferredHostPort: 8973,
+      operationLock,
+      prebuild: async () => ({ kind: 'failed', reason: 'docker build failed (exit code 1)' }),
+    })
+
+    expect(result).toEqual({
+      ok: false,
+      reason: 'docker build failed (exit code 1); the agent is still running on its current image',
+    })
+    expect(events).toEqual([])
+  })
+
+  test('an agent-requested restart still stops and starts when the new image fails to build', async () => {
+    // given: hostd restarts an agent that exits on its own once it asked
+    const events: string[] = []
+    const warnings: string[] = []
+    const operationLock = recordingLock(events, { ok: true })
+
+    const result = await restart({
+      cwd: '/tmp/test-agent',
+      preferredHostPort: 8973,
+      operationLock,
+      continueOnPrebuildFailure: true,
+      onWarning: (warning) => warnings.push(warning),
+      prebuild: async () => ({ kind: 'failed', reason: 'docker build failed (exit code 1)' }),
+    })
+
+    // then: the replacement is still started, and the failure is logged
+    expect(result.ok).toBe(true)
+    expect(events).toEqual(['stop', 'start'])
+    expect(warnings).toEqual(['docker build failed (exit code 1) before the stop; restarting with a fresh build'])
+  })
+
+  test('treats a prebuild that throws like a failed build', async () => {
+    const throwing = async (): Promise<never> => {
+      throw new Error('ENOSPC: no space left on device, mkdtemp')
+    }
+
+    // when: an operator restart, then an agent-requested restart, both hit the throw
+    const operatorEvents: string[] = []
+    const operator = await restart({
+      cwd: '/tmp/test-agent',
+      preferredHostPort: 8973,
+      operationLock: recordingLock(operatorEvents, { ok: true }),
+      prebuild: throwing,
+    })
+    const agentEvents: string[] = []
+    const agent = await restart({
+      cwd: '/tmp/test-agent',
+      preferredHostPort: 8973,
+      operationLock: recordingLock(agentEvents, { ok: true }),
+      continueOnPrebuildFailure: true,
+      prebuild: throwing,
+    })
+
+    // then: the operator restart keeps the agent up; the agent-requested one still replaces it
+    expect(operator).toEqual({
+      ok: false,
+      reason:
+        'image prebuild failed: ENOSPC: no space left on device, mkdtemp; the agent is still running on its current image',
+    })
+    expect(operatorEvents).toEqual([])
+    expect(agent.ok).toBe(true)
+    expect(agentEvents).toEqual(['stop', 'start'])
+  })
 })
+
+const skipPrebuild = async () => ({ kind: 'skipped' }) as const
+
+// Runs the restart body and records the stop and start it reaches; start
+// reports `startOutcome`.
+function recordingLock(events: string[], startOutcome: { ok: true } | { ok: false; reason: string }) {
+  const operationLock: WithAgentOperationLock = async <T>(
+    input: { agentDir: string; operation: AgentOperation; lease?: AgentOperationLease },
+    run: (lease: AgentOperationLease) => Promise<T>,
+  ) => {
+    const lease = { containerName: 'test-agent', agentDir: resolve(input.agentDir) }
+    if (input.operation === 'restart') return { ok: true, value: await run(lease) }
+    events.push(input.operation)
+    if (input.operation === 'stop')
+      return { ok: true, value: { ok: true, containerName: 'test-agent', running: true } as T }
+    return { ok: true, value: (startOutcome.ok ? successfulStart('test-agent') : startOutcome) as T }
+  }
+  return operationLock
+}
 
 function successfulStart(containerName: string) {
   return {
