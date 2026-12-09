@@ -5798,6 +5798,63 @@ process.exit(0)`,
     expect(calls.find((c) => isBuildCall(c.args))).toBeUndefined()
   })
 
+  test('promotes an image prepared from the same Dockerfile instead of building', async () => {
+    // given: a stale Dockerfile, and restart prepared an image from the current template
+    await writeFile(join(root, 'Dockerfile'), 'FROM stale\n')
+    await writePackageJson(root, { typeclaw: '^0.1.0' })
+    const dockerfile = buildDockerfile(undefined, { baseImageVersion: '0.1.0', typevault: true })
+    const { exec, calls } = fakeDockerExec({ imageExists: true, container: { exists: false } })
+
+    // when
+    const result = await start({
+      cwd: root,
+      preferredHostPort: 8973,
+      exec,
+      allocatePort: deterministicAllocator,
+      ensureDeps: noEnsureDeps,
+      autoUpgrade: noAutoUpgrade,
+      preparedImage: { tag: 'typeclaw-agent:prepared-1', dockerfile },
+      ...bypassVerify,
+    })
+
+    // then: the prepared image takes the agent's tag before run, and nothing builds
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.built).toBe(true)
+    expect(calls.find((c) => isBuildCall(c.args))).toBeUndefined()
+    const tagIdx = calls.findIndex(
+      (c) => c.args.join(' ') === `image tag typeclaw-agent:prepared-1 ${result.plan.imageTag}`,
+    )
+    expect(tagIdx).toBeGreaterThan(-1)
+    expect(tagIdx).toBeLessThan(calls.findIndex((c) => c.args[0] === 'run'))
+  })
+
+  test('builds when the prepared image came from a different Dockerfile', async () => {
+    // given: the config changed after restart prepared its image
+    await writeFile(join(root, 'Dockerfile'), 'FROM stale\n')
+    await writePackageJson(root, { typeclaw: '^0.1.0' })
+    const { exec, calls } = fakeDockerExec({ imageExists: true, container: { exists: false } })
+
+    // when
+    const result = await start({
+      cwd: root,
+      preferredHostPort: 8973,
+      exec,
+      allocatePort: deterministicAllocator,
+      ensureDeps: noEnsureDeps,
+      autoUpgrade: noAutoUpgrade,
+      preparedImage: { tag: 'typeclaw-agent:prepared-1', dockerfile: 'FROM older-render\n' },
+      ...bypassVerify,
+    })
+
+    // then
+    expect(result.ok).toBe(true)
+    expect(calls.find((c) => isBuildCall(c.args))).toBeDefined()
+    expect(calls.map((c) => c.args.join(' '))).not.toContain(
+      `image tag typeclaw-agent:prepared-1 ${result.ok ? result.plan.imageTag : ''}`,
+    )
+  })
+
   test('is idempotent when a container with the same name is already running', async () => {
     // given: an already-running container, an existing image, and a stale
     // Dockerfile on disk so we can prove the no-op path skips the refresh

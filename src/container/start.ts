@@ -276,7 +276,14 @@ export type StartOptions = {
   acquireBuildCache?: typeof acquireManagedBuildCache | null
   // Test seam for the macOS Spotlight Privacy-list exclusion of the agent folder.
   excludeFromSpotlight?: (cwd: string) => Promise<SpotlightExclusionOutcome>
+  // An image restart built while the old container still ran. Used in place of
+  // the build only when the Dockerfile this start rendered is identical to the
+  // one it was built from; any drift (config edited, a newer in-range version
+  // installed) builds here as before.
+  preparedImage?: PreparedImage
 }
+
+export type PreparedImage = { tag: string; dockerfile: string }
 
 export type HostDaemonStatus =
   | { state: 'registered' }
@@ -350,6 +357,7 @@ async function runStart({
   buildCacheStateDir,
   acquireBuildCache = acquireManagedBuildCache,
   excludeFromSpotlight = (dir) => ensureSpotlightExclusion(dir, { platform }),
+  preparedImage,
 }: StartOptions): Promise<StartResult> {
   try {
     const containerName = containerNameFromCwd(cwd)
@@ -804,8 +812,13 @@ async function runStart({
       })
     }
 
-    let built = false
-    if (plan.needsBuild) {
+    // Retag only here, after the install succeeded, so an aborted start never
+    // leaves the agent's tag on a base newer than its installed runtime.
+    let built =
+      plan.needsBuild &&
+      preparedImage?.dockerfile === dockerfileRefresh.content &&
+      (await exec(['image', 'tag', preparedImage.tag, plan.imageTag])).exitCode === 0
+    if (plan.needsBuild && !built) {
       const buildWarning = (warning: string): void => {
         if (streamOutput) process.stderr.write(`typeclaw: ${warning}\n`)
         else onWarning?.(warning)
