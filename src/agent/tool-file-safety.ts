@@ -1769,7 +1769,11 @@ function isAmbiguousUndeclaredLocalOperand(value: string, agentDir: string, key:
     lstatSync(resolved)
     return true
   } catch (error) {
-    if (!isNotFoundError(error)) return true
+    // A name too long for the filesystem cannot exist on disk, so it is as
+    // absent as ENOENT. Long ticket prose hits this when a word run before its
+    // first slash exceeds NAME_MAX; it still falls to the shape checks below.
+    const nameTooLong = error instanceof Error && 'code' in error && error.code === 'ENAMETOOLONG'
+    if (!isNotFoundError(error) && !nameTooLong) return true
   }
 
   const basename = path.posix.basename(value.replaceAll('\\', '/'))
