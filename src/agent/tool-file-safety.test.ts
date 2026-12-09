@@ -119,6 +119,50 @@ test('plugin handoff lookalikes cannot exempt remote-looking or credential opera
   }
 })
 
+test('a nonFile operand covers its nested values, and undeclared prose that names a path still fails closed', async () => {
+  const agentDir = await mkdtemp(path.join(tmpdir(), 'typeclaw-free-text-operand-'))
+  const args = {
+    properties: {
+      Description: 'Update pins.json, split desktop/web/extension ownership, and add timeouts in client.ts.',
+      Notes: 'line one\nsee apps/desktop/main.ts',
+    },
+  }
+  const call = (fileOperands?: { nonFile: string[] }) =>
+    enforceAndPinToolFiles({
+      tool: 'mcp_call',
+      args,
+      agentDir,
+      genericInputs: true,
+      toolProvenance: 'plugin',
+      ...(fileOperands === undefined ? {} : { fileOperands }),
+    })
+
+  try {
+    await expect(call()).rejects.toThrow(/ambiguous local file operand/)
+    await expect(call({ nonFile: ['properties'] })).resolves.toBeDefined()
+    await expect(call({ nonFile: ['prop'] })).rejects.toThrow(/ambiguous local file operand/)
+  } finally {
+    await rm(agentDir, { recursive: true, force: true })
+  }
+})
+
+test('an undeclared value too long to name a file is checked by shape, not rejected for its length', async () => {
+  const agentDir = await mkdtemp(path.join(tmpdir(), 'typeclaw-long-operand-'))
+  // given: one word run longer than NAME_MAX, which lstat reports as ENAMETOOLONG
+  const prose = 'The release notes cover the extension pin bump and the ownership split. '.repeat(5)
+
+  try {
+    await expect(
+      enforceAndPinToolFiles({ tool: 'mcp_call', args: { summary: prose }, agentDir, genericInputs: true }),
+    ).resolves.toBeDefined()
+    await expect(
+      enforceAndPinToolFiles({ tool: 'mcp_call', args: { summary: `${prose}see a/b` }, agentDir, genericInputs: true }),
+    ).rejects.toThrow(/ambiguous local file operand/)
+  } finally {
+    await rm(agentDir, { recursive: true, force: true })
+  }
+})
+
 // Windows has no FIFOs (mkfifo), which these tests use to hold a bash call or a
 // process at a known point, or to stand in for a non-regular config file.
 const fifosUnavailable = process.platform === 'win32'

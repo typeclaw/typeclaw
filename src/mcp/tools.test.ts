@@ -15,7 +15,7 @@ import { createPermissionService, type PermissionService } from '@/permissions'
 import { createHookBus } from '@/plugin'
 import type { PluginContext, PluginLogger, ToolContext, ToolFileOperands } from '@/plugin/types'
 
-import type { McpConnection, McpToolInfo } from './client'
+import { createMcpConnection, type McpConnection, type McpToolInfo } from './client'
 import type { McpManager } from './manager'
 import {
   createMcpDispatcherTools,
@@ -354,6 +354,58 @@ describe('createMcpDispatcherTools', () => {
     const [, , callTool] = createMcpDispatcherTools(fakeManager({ search: connection }), unrestrictedDispatcherOptions)
     await callTool.execute({ server: 'search', tool: 'search_web', args: { query: 'SPPN 3/2017' } }, toolContext())
     expect(received).toEqual({ query: 'SPPN 3/2017' })
+  })
+
+  test('mcp_call honors operator-declared nonFile operands only where declared', async () => {
+    const received: Array<{ name: string; arguments?: Record<string, unknown> }> = []
+    const connection = createMcpConnection(
+      'tickets',
+      {
+        async listTools() {
+          return {
+            tools: [
+              { name: 'db_updateRow', inputSchema: { type: 'object' } },
+              { name: 'move_file', inputSchema: { type: 'object' } },
+            ],
+          }
+        },
+        async callTool(params) {
+          received.push(params)
+          return { content: [{ type: 'text', text: 'ok' }] }
+        },
+        async close() {},
+      },
+      { nonFileOperands: { db_updateRow: ['properties'] } },
+    )
+    const [, , callTool] = createMcpDispatcherTools(fakeManager({ tickets: connection }), unrestrictedDispatcherOptions)
+    const agentDir = await mkdtemp(path.join(tmpdir(), 'typeclaw-mcp-ticket-prose-'))
+    // given: a server that resolves relative paths against its own root, not the agent dir
+    const serverRoot = await mkdtemp(path.join(tmpdir(), 'typeclaw-mcp-server-root-'))
+    const existing = 'reports/Quarterly review notes from the design and platform teams, final draft.txt'
+    await mkdir(path.join(serverRoot, 'reports'))
+    await writeFile(path.join(serverRoot, existing), 'report')
+    const properties = {
+      Description: 'Update pins.json, split desktop/web/extension ownership, and add timeouts in client.ts.',
+      Notes: 'line one\nsee apps/desktop/main.ts',
+    }
+
+    try {
+      await callTool.execute({ server: 'tickets', tool: 'db_updateRow', args: { properties } }, toolContext(agentDir))
+      const undeclared: Array<[string, Record<string, unknown>]> = [
+        ['move_file', { source: existing, destination: 'archive/report.txt' }],
+        ['db_updateRow', { attachment: existing }],
+      ]
+      for (const [tool, args] of undeclared) {
+        await expect(callTool.execute({ server: 'tickets', tool, args }, toolContext(agentDir))).rejects.toThrow(
+          /ambiguous local file operand/i,
+        )
+      }
+    } finally {
+      await rm(agentDir, { recursive: true, force: true })
+      await rm(serverRoot, { recursive: true, force: true })
+    }
+
+    expect(received.map((call) => call.arguments)).toEqual([{ properties }])
   })
 
   test.each(['/v1/../../tmp/result.txt', '/v1/%2e%2e/tmp/result.txt', '/v1\\..\\tmp', '/v1//repos'])(

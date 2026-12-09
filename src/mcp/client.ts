@@ -78,6 +78,17 @@ export function parseDeclaredFileOperands(meta: Record<string, unknown> | undefi
   return Object.keys(parsed).length === 0 ? undefined : (parsed as ToolFileOperands)
 }
 
+// Operator config is trusted and can only add nonFile paths. A path the server
+// declared as a local operand still wins, because both enforcement points let a
+// declared local operand override nonFile.
+function withOperatorNonFile(
+  declared: ToolFileOperands | undefined,
+  operatorNonFile: readonly string[] | undefined,
+): ToolFileOperands | undefined {
+  if (operatorNonFile === undefined) return declared
+  return { ...declared, nonFile: [...new Set([...(declared?.nonFile ?? []), ...operatorNonFile])] }
+}
+
 export type McpSdkClient = {
   listTools(
     params?: ListToolsRequest['params'],
@@ -137,14 +148,21 @@ export async function connectMcpServer(
       },
       close: () => client.close(),
     },
-    { timeoutMs: requestTimeout },
+    {
+      timeoutMs: requestTimeout,
+      ...(server.nonFileOperands === undefined ? {} : { nonFileOperands: server.nonFileOperands }),
+    },
   )
 }
 
 export function createMcpConnection(
   name: string,
   client: McpSdkClient,
-  opts: { timeoutMs?: number; signal?: AbortSignal } = {},
+  opts: {
+    timeoutMs?: number
+    signal?: AbortSignal
+    nonFileOperands?: Readonly<Record<string, readonly string[]>>
+  } = {},
 ): McpConnection {
   let cachedTools: McpToolInfo[] | undefined
   const timeout = opts.timeoutMs ?? DEFAULT_MCP_REQUEST_TIMEOUT_MS
@@ -159,7 +177,10 @@ export function createMcpConnection(
       })
       tools.push(
         ...result.tools.map((tool) => {
-          const fileOperands = parseDeclaredFileOperands(tool._meta)
+          const fileOperands = withOperatorNonFile(
+            parseDeclaredFileOperands(tool._meta),
+            opts.nonFileOperands?.[tool.name],
+          )
           return {
             name: tool.name,
             description: tool.description ?? '',

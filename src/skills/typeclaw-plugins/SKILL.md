@@ -237,7 +237,7 @@ defineTool({
 - `output` — a local destination the tool creates or replaces. TypeClaw authorizes and descriptor-anchors it before dispatch, atomically reserving a missing target as a single-link regular file. Write the rewritten path passed to `execute`; the tool does not need to anchor it again.
 - `create` — a local destination that must not exist. TypeClaw verifies absence and descriptor-anchors the parent; create the rewritten path with `O_CREAT | O_EXCL`. Cleanup verifies the new file is a single-link regular file under that anchored parent.
 - `destructive` — a local path the tool deletes, moves, or otherwise mutates destructively. It is not treated as an input; the destructive primitive remains responsible for authorization and anchoring.
-- `nonFile` — a remote identifier or control token that is never dereferenced locally. Use this narrowly, even when the value looks path-like or collides with an existing agent entry; never place a possible local input here.
+- `nonFile` — a remote identifier or control token that is never dereferenced locally. Use this narrowly, even when the value looks path-like or collides with an existing agent entry; never place a possible local input here. A `nonFile` path also covers every value nested under it.
 
 The categories may be combined in one tool. TypeClaw snapshots declared inputs and anchors declared output/create destinations before dispatch, restores destination and input paths in inverse order in the result, and releases those resources in reverse order. If either setup phase fails, resources acquired by the earlier phase are cleaned before the error propagates.
 

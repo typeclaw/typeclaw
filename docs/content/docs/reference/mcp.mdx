@@ -1,6 +1,6 @@
 ---
 title: MCP
-description: How MCP servers declare file operands over the wire via `_meta['x-file-operands']`
+description: How MCP servers declare file operands over the wire via `_meta['x-file-operands']`, and how operators declare non-file operands for servers that don't
 icon: Plug
 ---
 
@@ -49,6 +49,8 @@ Every path in every category is relative to **your tool's own input schema**, i.
 
 Array indexes are omitted: `attachments.path` covers the `path` field of every object in an `attachments` array (`args.attachments[0].path`, `args.attachments[1].path`, and so on), not one indexed entry.
 
+A `nonFile` path also covers every value nested under it: `"nonFile": ["properties"]` exempts `args.properties.Title`, `args.properties.Description`, and any other key under `properties`, but not a sibling such as `args.propertiesBackup`. A path declared under `input`, `output`, `create`, or `destructive` still wins over an enclosing `nonFile` path.
+
 ## Minimal example
 
 Say your server exposes a `search_web` tool with a free-text `query` field. A query like `"SPPN 3/2017"` looks like a version-ish path fragment to the generic scanner and would otherwise be rejected as an ambiguous local file operand before the call reaches your server. Declare it as `nonFile` and it's treated like any other prose argument:
@@ -73,6 +75,24 @@ Say your server exposes a `search_web` tool with a free-text `query` field. A qu
 ```
 
 With that declared, `mcp_call({ server: "example", tool: "search_web", args: { query: "SPPN 3/2017" } })` passes the file-operand scan and dispatches normally instead of failing closed.
+
+## Operator-declared non-file operands
+
+A third-party server you can't change may not publish `x-file-operands`. As the operator, you can declare its prose fields yourself in `typeclaw.json`, keyed by tool name:
+
+```json
+{
+  "mcpServers": [
+    {
+      "name": "tickets",
+      "command": "tickets-mcp",
+      "nonFileOperands": { "db_updateRow": ["properties"] }
+    }
+  ]
+}
+```
+
+Paths use the same dotted syntax as above, relative to the tool's own `args`. typeclaw adds them to the server's own `nonFile` declaration; the server's local operands keep winning. Only `nonFile` can be declared here, because operator config can relax the scan but has no reason to claim a local file for a server. The canonical credential denial below still applies. `mcpServers` is restart-required, so run `typeclaw restart` after changing it.
 
 ## Malformed declarations
 

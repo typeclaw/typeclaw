@@ -15,6 +15,7 @@ import { homedir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { isNonFileOperand } from '@/agent/non-file-operand'
 import { TOOLS_WITHOUT_LOCAL_FILE_OPERANDS } from '@/agent/tools-without-local-file-operands'
 import {
   RECOVER_MISSING_OR_UNSEARCHABLE_OR_NAME_TOO_LONG,
@@ -349,10 +350,10 @@ function trimmedFileUri(value: string): string | undefined {
 //
 // `nonFile` holds the tool author's declared control-token operand PATHS
 // (`fileOperands.nonFile`, trusted metadata). A string at exactly one of those
-// operand paths is skipped, mirroring the file-operand scanner so the two
-// enforcement points agree — an id like `{ tenant: "memory" }` on a tool that
-// declared `nonFile: ['tenant']` is not blocked here. Scoped by EXACT operand
-// path (not key name), so an undeclared key still fails closed; `input`/
+// operand paths (or nested under one) is skipped, mirroring the file-operand
+// scanner so the two enforcement points agree — an id like `{ tenant: "memory" }`
+// on a tool that declared `nonFile: ['tenant']` is not blocked here. Scoped by
+// declared operand path (not key name), so an undeclared key still fails closed; `input`/
 // `output`/`create`/`destructive` are never exemptions — they FORCE a scan (a
 // declared real-file path that resolves under a hidden dir must still block).
 // `localOperands` holds the declared `input`/`output`/`create`/`destructive`
@@ -404,7 +405,7 @@ function walk(
     if (!disableExemptions || canonicalToolSemantics) {
       const declaredLocal = localOperands?.has(operandPath) === true
       if (!declaredLocal) {
-        if (nonFile?.has(operandPath) === true) return
+        if (isNonFileOperand(nonFile, operandPath)) return
         const isFileUrl = trimmedFileUri(value) !== undefined
         if (underExempt && !isPathKey(key) && !isFileUrl) return
       }
