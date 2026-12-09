@@ -837,6 +837,7 @@ async function runStart({
           cacheScope: containerName,
           imageTag: plan.imageTag,
           buildContext: plan.buildContext,
+          writeLegacyDockerfile: () => refreshDockerfile(cwd, { buildKit: false }),
           hasBuildx,
           acquireBuildCache,
           buildCacheStateDir,
@@ -1539,12 +1540,17 @@ export async function renderAgentDockerfile(
 // broken helper hooks — anonymous pulls then succeed and the user's real config
 // is left untouched. This is checked BEFORE the buildx->legacy strip so a
 // cred-helper failure doesn't get misdiagnosed as a buildx problem.
-async function runImageBuild(args: {
+export async function runImageBuild(args: {
   exec: DockerExec
   cwd: string
   cacheScope: string
   imageTag: string
   buildContext: string
+  // Omitted: Docker reads `<buildContext>/Dockerfile`.
+  dockerfilePath?: string
+  // Rewrites the Dockerfile the build reads without BuildKit-only syntax for
+  // the legacy `docker build` fallback.
+  writeLegacyDockerfile: () => Promise<unknown>
   hasBuildx: boolean
   acquireBuildCache: typeof acquireManagedBuildCache | null
   buildCacheStateDir?: string
@@ -1557,6 +1563,8 @@ async function runImageBuild(args: {
     cacheScope,
     imageTag,
     buildContext,
+    dockerfilePath,
+    writeLegacyDockerfile,
     hasBuildx,
     acquireBuildCache,
     buildCacheStateDir,
@@ -1564,6 +1572,7 @@ async function runImageBuild(args: {
     onWarning,
   } = args
   let lease: ManagedBuildCacheLease | undefined
+  const dockerfileArgs = dockerfilePath !== undefined ? ['-f', dockerfilePath] : []
   const buildArgv = (frontend: 'buildx' | 'legacy'): string[] =>
     frontend === 'buildx'
       ? [
@@ -1573,9 +1582,10 @@ async function runImageBuild(args: {
           '--load',
           '-t',
           imageTag,
+          ...dockerfileArgs,
           buildContext,
         ]
-      : ['build', '-t', imageTag, buildContext]
+      : ['build', '-t', imageTag, ...dockerfileArgs, buildContext]
 
   let sanitizedConfig: SanitizedDockerConfig | null = null
   const attempt = async (
@@ -1637,7 +1647,7 @@ async function runImageBuild(args: {
     if (frontend === 'buildx') {
       // Both managed and current buildx failed. Strip BuildKit-only syntax only
       // now, preserving the current builder as the first compatibility fallback.
-      await refreshDockerfile(cwd, { buildKit: false })
+      await writeLegacyDockerfile()
       frontend = 'legacy'
       ;({ result, config: sanitizedConfig } = await attemptWithCredentialRecovery(frontend, sanitizedConfig))
       if (result.exitCode === 0) return { ok: true }
@@ -1716,7 +1726,7 @@ function sessionScratchVolumeName(cwd: string, containerName: string): string {
   return `typeclaw-${containerName}-${agentId}-session-tmp`
 }
 
-async function inspectImageEntrypointShim(exec: DockerExec, tag: string): Promise<string | null> {
+export async function inspectImageEntrypointShim(exec: DockerExec, tag: string): Promise<string | null> {
   const result = await exec([
     'image',
     'inspect',
@@ -1728,7 +1738,7 @@ async function inspectImageEntrypointShim(exec: DockerExec, tag: string): Promis
   return result.stdout.trim() || null
 }
 
-async function inspectImageId(exec: DockerExec, tag: string): Promise<string | null> {
+export async function inspectImageId(exec: DockerExec, tag: string): Promise<string | null> {
   const result = await exec(['image', 'inspect', '--format', '{{.Id}}', tag])
   if (result.exitCode !== 0) return null
   return result.stdout.trim() || null
@@ -1775,7 +1785,7 @@ type InspectedState =
   | { kind: 'malformed'; reason: string }
   | { kind: 'indeterminate'; reason: string }
 
-async function inspectContainer(exec: DockerExec, name: string): Promise<InspectedState> {
+export async function inspectContainer(exec: DockerExec, name: string): Promise<InspectedState> {
   let result: DockerExecResult
   try {
     result = await exec(['inspect', '--format', '{{.Id}}|{{.State.Running}}', name])
