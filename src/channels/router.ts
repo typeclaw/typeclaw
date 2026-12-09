@@ -4593,6 +4593,14 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
   const maybeContinueTodosChannel = async (live: LiveSession, actor?: ReminderActor): Promise<void> => {
     if (live.destroyed) return
     if (hasOrdinaryContinuation(live)) return
+    // A non-carrier thread holding its close-out for the PR's pending review round
+    // is woken by the round's verdict replay or release sweep. Nudging it meanwhile
+    // only drew skip_response turns, repeat hand-offs to the carrier, and items
+    // closed before the verdict.
+    if (live.githubReviewThreadCloseout !== null && deferredPendingReviewRound(live) !== null) {
+      logger.info(`[channels] ${live.keyId}: todo_continuation skip reason=review-round-pending`)
+      return
+    }
     const current = buildLiveOrigin(live)
     const origin =
       actor && current.kind === 'channel'
