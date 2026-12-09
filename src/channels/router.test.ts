@@ -24396,6 +24396,92 @@ describe('ChannelRouter GitHub review-thread closeout obligation', () => {
     await router.stop()
   })
 
+  test('holds todo continuation for a sibling waiting on the carrier until the round completes', async () => {
+    __resetReviewVerdictGuardForTest()
+    const dir = await tempDir()
+    configureReviewVerdictCoordinator({
+      resolveEffectiveApproval: async () => ({ ok: true, effective: 'APPROVED' }),
+      resolveHeadSha: async () => replyRound.headSha,
+    })
+    const logs: string[] = []
+    const { router, sessions } = makeRouter(dir, { logs, nowRef: { value: Date.now() } })
+    router.registerOutbound('github', async () => ({ ok: true }))
+    const scope = resolveTodoScope({ kind: 'channel', ...GITHUB_KEY, participants: [] })!
+    const { sibling } = await routePendingRoundSiblings(router, sessions)
+    sibling.onPrompt = async () => {
+      await writeTodos(dir, scope, [{ content: 'Thread concern verified against the verdict', status: 'pending' }])
+      await router.markTurnSkipped({ parentSessionId: 'ses_fake_2', reason: 'waiting for carrier' })
+      sibling.setAssistantText('NO_REPLY')
+      sibling.emit({ type: 'message_end', message: assistantMessage('NO_REPLY') })
+    }
+
+    // when: the sibling stops with an open item while the carrier's round is pending
+    await router.__testing!.flushDebounce(GITHUB_KEY)
+
+    // then: it is not nudged
+    expect(sibling.prompts).toHaveLength(1)
+    expect(logs.some((line) => line.endsWith('todo_continuation skip reason=review-round-pending'))).toBe(true)
+    expect(logs.some((line) => line.endsWith('todo_continuation inject'))).toBe(false)
+
+    // when: the round completes and the release sweep wakes the sibling, which settles
+    // the thread but stops with the item still open
+    sibling.onPrompt = async () => {
+      router.finishGithubReviewThreadCloseout?.({
+        sessionId: 'ses_fake_2',
+        workspace: GITHUB_KEY.workspace,
+        prNumber: 123,
+        thread: GITHUB_KEY.thread,
+        decision: 'resolved',
+      })
+      sibling.setAssistantText('NO_REPLY')
+      sibling.emit({ type: 'message_end', message: assistantMessage('NO_REPLY') })
+      sibling.onPrompt = async () => {
+        await writeTodos(dir, scope, [])
+        sibling.setAssistantText('NO_REPLY')
+      }
+    }
+    expect(
+      await router.completeGithubReviewRound?.({
+        workspace: replyRound.workspace,
+        prNumber: replyRound.prNumber,
+        verdict: 'APPROVE',
+        sessionId: 'ses_fake_1',
+      }),
+    ).toEqual({ kind: 'completed' })
+    await router.__testing!.runIdleGc()
+    await router.__testing!.flushDebounce(GITHUB_KEY)
+
+    // then: the still-open item is continued
+    expect(logs.some((line) => line.endsWith('todo_continuation inject'))).toBe(true)
+    expect(sibling.prompts.at(-1)).toContain('Incomplete todo items remain')
+    __resetReviewVerdictGuardForTest()
+    await router.stop()
+  })
+
+  test('still continues the carrier of a pending round', async () => {
+    __resetReviewVerdictGuardForTest()
+    const dir = await tempDir()
+    const logs: string[] = []
+    const { router, sessions } = makeRouter(dir, { logs, nowRef: { value: Date.now() } })
+    router.registerOutbound('github', async () => ({ ok: true }))
+    const scope = resolveTodoScope({ kind: 'channel', ...carrierKey, participants: [] })!
+    await router.route(closeoutInbound({ ...carrierKey, githubReviewRound: replyRound }))
+    const carrier = sessions[0]!
+    carrier.onPrompt = async () => {
+      await writeTodos(dir, scope, [{ content: 'Verdict posted for the current head', status: 'pending' }])
+      carrier.setAssistantText('NO_REPLY')
+      carrier.emit({ type: 'message_end', message: assistantMessage('NO_REPLY') })
+      carrier.onPrompt = () => carrier.setAssistantText('NO_REPLY')
+    }
+
+    await router.__testing!.flushDebounce(carrierKey)
+
+    expect(logs.some((line) => line.endsWith('todo_continuation skip reason=review-round-pending'))).toBe(false)
+    expect(logs.some((line) => line.endsWith('todo_continuation inject'))).toBe(true)
+    __resetReviewVerdictGuardForTest()
+    await router.stop()
+  })
+
   test('releases a completed round through the periodic sweep when verdict activity never arrives', async () => {
     __resetReviewVerdictGuardForTest()
     const dir = await tempDir()
