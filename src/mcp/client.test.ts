@@ -140,6 +140,30 @@ describe('McpConnection', () => {
     expect(await fileOperandsFromDeclaration(declared)).toEqual(declared)
   })
 
+  test('adds operator nonFile operands to the server declaration and keeps its local operands', async () => {
+    const connection = createMcpConnection(
+      'server',
+      fakeSdkClient([
+        {
+          name: 'db_updateRow',
+          inputSchema: { type: 'object' },
+          _meta: { 'x-file-operands': { input: ['attachment'], nonFile: ['query'] } },
+        },
+        { name: 'undeclared', inputSchema: { type: 'object' } },
+        { name: 'other', inputSchema: { type: 'object' } },
+      ]),
+      { nonFileOperands: { db_updateRow: ['properties', 'query'], undeclared: ['body'] } },
+    )
+
+    const tools = await connection.listTools()
+
+    expect(tools.map((tool) => tool.fileOperands)).toEqual([
+      { input: ['attachment'], nonFile: ['query', 'properties'] },
+      { nonFile: ['body'] },
+      undefined,
+    ])
+  })
+
   test('omits file operands when metadata or the declaration key is absent', async () => {
     const connection = createMcpConnection(
       'server',

@@ -128,6 +128,10 @@ export const mcpServerSchema = z
     env: z
       .record(z.string().regex(ENV_NAME_PATTERN, 'env var name must be a valid identifier'), secretFieldSchema)
       .default({}),
+    // Tool name -> operand paths the operator vouches are never local files, for
+    // servers that don't publish `x-file-operands` themselves. Added to the
+    // server's own declaration; a path covers everything nested under it.
+    nonFileOperands: z.record(z.string().min(1), z.array(z.string().trim().min(1)).min(1)).optional(),
   })
   .refine((server) => (server.command !== undefined) !== (server.url !== undefined), {
     message: 'MCP server must be either stdio (command) or http (url), not both or neither',
