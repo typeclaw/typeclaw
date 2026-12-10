@@ -18,7 +18,7 @@ import {
   isDreamingPayload,
 } from './dreaming'
 import { addDreamedIds, DREAMING_STATE_FILE, emptyState, getDreamedIds, loadDreamingState } from './dreaming-state'
-import { renderShard } from './frontmatter'
+import { renderShard, type ShardKind } from './frontmatter'
 import { parseReference, renderReference, type ReferenceFrontmatter } from './references/frontmatter'
 import { EMBEDDING_MODEL_ID } from './vector/embedder'
 import type { EmbedFn } from './vector/hybrid'
@@ -105,11 +105,12 @@ async function fileSha256(path: string): Promise<string> {
 function shardText(
   heading: string,
   body: string,
-  options: { cites?: number; days?: number; lastReinforced?: string; tags?: string[] } = {},
+  options: { cites?: number; days?: number; lastReinforced?: string; tags?: string[]; kind?: ShardKind } = {},
 ): string {
   return renderShard(
     {
       heading,
+      ...(options.kind !== undefined ? { kind: options.kind } : {}),
       cites: options.cites ?? 0,
       days: options.days ?? 0,
       lastReinforced: options.lastReinforced ?? '2026-01-01',
@@ -981,6 +982,28 @@ describe('dreaming subagent (runtime-managed shard frontmatter)', () => {
     await invokeDreaming(agentDir, { runSession })
 
     expect(await readFile(topicShard('exact'), 'utf8')).toBe(exact)
+  })
+
+  test('keeps a non-default shard kind when recomputing runtime-managed fields', async () => {
+    // given
+    await writeFile(streamFile('2026-04-27'), fragmentLine('new'))
+    const body = ['Conclusion.', '', 'fragments:', '- streams/2026-04-27#f-new'].join('\n')
+    const runSession: RunSession = async () => {
+      await writeTopicShard('procedure', shardText('Procedure', body, { kind: 'procedure' }))
+      await writeTopicShard('incident', shardText('Incident', body, { kind: 'environmental-incident' }))
+    }
+
+    // when
+    await invokeDreaming(agentDir, { runSession })
+
+    // then
+    const recomputed = { cites: 1, days: 1, lastReinforced: '2026-04-27' }
+    expect(await readFile(topicShard('procedure'), 'utf8')).toBe(
+      shardText('Procedure', body, { ...recomputed, kind: 'procedure' }),
+    )
+    expect(await readFile(topicShard('incident'), 'utf8')).toBe(
+      shardText('Incident', body, { ...recomputed, kind: 'environmental-incident' }),
+    )
   })
 
   test('keeps the prior last reinforced date for a shard with no dated citations', async () => {
