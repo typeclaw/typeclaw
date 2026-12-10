@@ -683,6 +683,7 @@ async function recomputeShardFrontmatter(agentDir: string, slug: string, logger:
   const tags = parsed.tagsMalformed ? undefined : parsed.frontmatter.tags
   const nextFrontmatter: ShardFrontmatter = {
     heading: parsed.frontmatter.heading || synthesizeHeadingFromBody(parsed.body) || slug,
+    ...(parsed.frontmatter.kind !== undefined ? { kind: parsed.frontmatter.kind } : {}),
     cites,
     days: dates.length,
     // No dated citation (e.g. only pre-cutover line-range citations, which
