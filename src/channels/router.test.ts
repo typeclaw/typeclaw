@@ -9278,6 +9278,33 @@ describe('ChannelRouter channel-turn protocol', () => {
     ).toBe(true)
   })
 
+  test('leaf recovery: does NOT post closing prose after the model skipped following its reply', async () => {
+    // Production shape (2026-12): the final report went out as a `continue_after_reply: true`
+    // reply, the model called `skip_response` (told "no further message will be sent"),
+    // then still ended on a reworded summary of the same report. Leaf recovery posted
+    // that summary as a second copy of the answer.
+    const dir = await tempDir()
+    const logs: string[] = []
+    const sent: Array<{ text: string }> = []
+    const { router, sessions } = makeRouter(dir, { logs })
+    router.registerOutbound('discord-bot', async (msg) => {
+      sent.push({ text: msg.text ?? '' })
+      return { ok: true }
+    })
+
+    await router.route(inbound({ text: 'register the order' }))
+    sessions[0]!.onPrompt = async () => {
+      await router.send({ adapter: 'discord-bot', workspace: 'g1', chat: 'c1', text: 'Registered both orders.' })
+      await router.markTurnSkipped({ parentSessionId: 'ses_fake_1', reason: 'final report already posted' })
+      sessions[0]!.setAssistantText('Both orders are registered; the report is in the thread.')
+    }
+    await router.__testing!.flushDebounce(KEY)
+
+    expect(sent.map((s) => s.text)).toEqual(['Registered both orders.'])
+    expect(logs.some((m) => m.includes('post_send_recovery_suppressed cause=skip_after_send'))).toBe(true)
+    expect(logs.some((m) => m.includes('recovering assistant_text_without_channel_tool'))).toBe(false)
+  })
+
   test('leaf recovery: does NOT re-post when the trailing leaf duplicates the reply already sent', async () => {
     // The model called channel_reply (recorded in lastSentText) and the same
     // text is the `stop` leaf. Recovery must not echo a byte-identical re-post,
@@ -18169,6 +18196,111 @@ describe('ChannelRouter post-tool follow-up suppression', () => {
       )
     })
     expect(flag).not.toBe(true)
+  })
+
+  test('records a promising reply as handed back once the model skips after it', async () => {
+    // The final report went out as `continue_after_reply: true`, then the model called
+    // skip_response and restated the report. Post-send recovery no longer posts the
+    // restatement, so the skip itself must record that the reply handed the turn back.
+    const dir = await tempDir()
+    const scope = resolveTodoScope({ kind: 'channel', ...KEY, participants: [] })!
+    let idleCalls = 0
+    const { router, sessions } = makeRouter(dir, {
+      runIdleContinuation: async () => {
+        idleCalls++
+        return false
+      },
+    })
+    router.registerOutbound('discord-bot', async () => ({ ok: true }))
+    await router.route(inbound())
+    sessions[0]!.onPrompt = async () => {
+      await sessions[0]!.agent.afterToolCall!(afterToolContext('todo_write', { ok: true }, false))
+      await sendUpdate(router)
+      await sessions[0]!.agent.afterToolCall!(
+        afterToolContext('channel_reply', { ok: true, continue_after_reply: true }, false, 'Registered both orders.'),
+      )
+      await router.markTurnSkipped({ parentSessionId: 'ses_fake_1', reason: 'final report already posted' })
+      sessions[0]!.setAssistantText('Both orders are registered; the report is in the thread.')
+      sessions[0]!.emit({ type: 'message_end', message: assistantMessage('Both orders are registered.') })
+    }
+    await router.__testing!.flushDebounce(KEY)
+    await waitFor(
+      async () => (await readContinuationState(dir, scope)).lastTurnOutcome?.deliveredAfterTodoWrite === true,
+    )
+
+    expect(idleCalls).toBe(0)
+  })
+
+  test('does not reopen a runnable todo after a skip that followed a promising reply', async () => {
+    const dir = await tempDir()
+    const scope = resolveTodoScope({ kind: 'channel', ...KEY, participants: [] })!
+    const sent: string[] = []
+    let continued = 0
+    const { router, sessions } = makeRouter(dir, {
+      // Mirrors the real idle decision: a runnable todo is continued unless the turn handed back.
+      runIdleContinuation: async ({ deliver }) => {
+        if ((await readContinuationState(dir, scope)).lastTurnOutcome?.deliveredAfterTodoWrite === true) return false
+        if (continued > 0) return false
+        continued++
+        deliver('Continue the next todo item.')
+        return true
+      },
+    })
+    router.registerOutbound('discord-bot', async (msg) => {
+      sent.push(msg.text ?? '')
+      return { ok: true }
+    })
+    await router.route(inbound({ text: 'register the order' }))
+    sessions[0]!.onPrompt = async () => {
+      await sessions[0]!.agent.afterToolCall!(afterToolContext('todo_write', { ok: true }, false))
+      await router.send({ adapter: 'discord-bot', workspace: 'g1', chat: 'c1', text: 'Registered both orders.' })
+      await sessions[0]!.agent.afterToolCall!(
+        afterToolContext('channel_reply', { ok: true, continue_after_reply: true }, false, 'Registered both orders.'),
+      )
+      await router.markTurnSkipped({ parentSessionId: 'ses_fake_1', reason: 'final report already posted' })
+      sessions[0]!.setAssistantText('Both orders are registered; the report is in the thread.')
+      sessions[0]!.emit({ type: 'message_end', message: assistantMessage('Both orders are registered.') })
+    }
+    await router.__testing!.flushDebounce(KEY)
+
+    expect(continued).toBe(0)
+    expect(sessions[0]!.prompts).toHaveLength(1)
+    expect(sent).toEqual(['Registered both orders.'])
+  })
+
+  test('does not reopen a runnable todo written after the promising reply when the model then skips', async () => {
+    // A todo_write after the reply moves the hand-back mark past the delivered output, so
+    // the hand-back check alone would let idle continuation run. The skip stamp gates it.
+    const dir = await tempDir()
+    const sent: string[] = []
+    let idleCalls = 0
+    const { router, sessions } = makeRouter(dir, {
+      runIdleContinuation: async ({ deliver }) => {
+        idleCalls++
+        deliver('Continue the next todo item.')
+        return true
+      },
+    })
+    router.registerOutbound('discord-bot', async (msg) => {
+      sent.push(msg.text ?? '')
+      return { ok: true }
+    })
+    await router.route(inbound({ text: 'register the order' }))
+    sessions[0]!.onPrompt = async () => {
+      await router.send({ adapter: 'discord-bot', workspace: 'g1', chat: 'c1', text: 'Registered both orders.' })
+      await sessions[0]!.agent.afterToolCall!(
+        afterToolContext('channel_reply', { ok: true, continue_after_reply: true }, false, 'Registered both orders.'),
+      )
+      await sessions[0]!.agent.afterToolCall!(afterToolContext('todo_write', { ok: true }, false))
+      await router.markTurnSkipped({ parentSessionId: 'ses_fake_1', reason: 'final report already posted' })
+      sessions[0]!.setAssistantText('Both orders are registered; the report is in the thread.')
+      sessions[0]!.emit({ type: 'message_end', message: assistantMessage('Both orders are registered.') })
+    }
+    await router.__testing!.flushDebounce(KEY)
+
+    expect(idleCalls).toBe(0)
+    expect(sessions[0]!.prompts).toHaveLength(1)
+    expect(sent).toEqual(['Registered both orders.'])
   })
 
   test('records a terminal reply turn output once, on the provider tool-use outcome', async () => {
