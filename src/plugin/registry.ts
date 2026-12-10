@@ -77,6 +77,10 @@ export function buildPluginCronGlobalId(pluginName: string, localId: string): st
   return `__plugin_${pluginName}_${localId}`
 }
 
+export function isPluginCronJobId(jobId: string): boolean {
+  return jobId.startsWith('__plugin_')
+}
+
 export function registerContributions(opts: RegisterContributionsOptions): void {
   const { pluginName, logger, exports: ex, registry, hooks, agentDir, pluginConfig } = opts
 

@@ -4,6 +4,7 @@ import { z } from 'zod'
 import { zodToToolParameters } from '@/agent/plugin-tools'
 import type { SessionOrigin } from '@/agent/session-origin'
 import { CORE_PERMISSIONS, type PermissionService } from '@/permissions'
+import { isPluginCronJobId } from '@/plugin/registry'
 
 import { detectCreatedGithubTargets } from './detect-created'
 import { githubParams } from './probes/github'
@@ -105,9 +106,14 @@ export function createWatchTool(
       )
         throw new Error('Denied by watch.create; ask the operator to grant this permission.')
       const target = watchTarget(origin)
+      // A plugin-owned cron job (runtime infrastructure such as the memory
+      // scout) sees only the watches it created, whatever its role, so text other
+      // users put in watch descriptions never reaches it. Owners' own sessions
+      // and cron jobs keep full access.
+      const pluginJob = origin.kind === 'cron' && isPluginCronJobId(origin.jobId)
       const scoped = service.store.records.filter(
         (w) =>
-          role === 'owner' ||
+          (role === 'owner' && !pluginJob) ||
           (target.kind === 'fresh'
             ? origin.kind === 'cron' &&
               (origin.jobId === `watch:${w.id}` ||
@@ -132,16 +138,19 @@ export function createWatchTool(
           }),
         }
       } else if (input.action === 'list') {
-        details = scoped.map(({ id, description, status, mode, nextRunAt, deadline, createdByOrigin }) => ({
-          id,
-          description,
-          status,
-          mode,
-          nextRunAt,
-          deadline,
-          // Lets an automated creator (a cron job) recognize the watches it owns.
-          ...(createdByOrigin.kind === 'cron' ? { createdByJob: createdByOrigin.jobId } : {}),
-        }))
+        details = scoped.map(
+          ({ id, description, status, mode, nextRunAt, deadline, createdByOrigin, consecutiveFailures }) => ({
+            id,
+            description,
+            status,
+            mode,
+            nextRunAt,
+            deadline,
+            failures: consecutiveFailures,
+            // Lets an automated creator (a cron job) recognize the watches it owns.
+            ...(createdByOrigin.kind === 'cron' ? { createdByJob: createdByOrigin.jobId } : {}),
+          }),
+        )
       } else {
         const row = scoped.find((w) => w.id === input.id)
         if (!row) throw new Error('No such watch in this conversation')
