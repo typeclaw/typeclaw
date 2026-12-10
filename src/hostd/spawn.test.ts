@@ -119,8 +119,11 @@ describe('ensureDaemon', () => {
     await writeFile(
       cliEntry,
       [
+        "import { renameSync } from 'node:fs'",
         "const pgid = Bun.spawnSync(['ps', '-o', 'pgid=', '-p', String(process.pid)]).stdout.toString().trim()",
-        `await Bun.write(${JSON.stringify(report)}, JSON.stringify({ pid: process.pid, pgid: Number(pgid), env: process.env }))`,
+        // Write then rename so the test never reads a half-written report.
+        `await Bun.write(${JSON.stringify(`${report}.tmp`)}, JSON.stringify({ pid: process.pid, pgid: Number(pgid), env: process.env }))`,
+        `renameSync(${JSON.stringify(`${report}.tmp`)}, ${JSON.stringify(report)})`,
       ].join('\n'),
     )
     const markers = {
