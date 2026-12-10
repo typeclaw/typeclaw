@@ -4697,6 +4697,27 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
       logger.warn(`[channels] ${live.keyId}: skipping todo continuation after failed outcome write`)
     } else if (live.userStoppedTurnSeq === live.turnSeq) {
       logger.info(`[channels] ${live.keyId}: skipping todo continuation after user stop`)
+    } else if (live.skipAfterSendTurn === live.turnSeq) {
+      // The model delivered its reply and ended the turn with `skip_response`, which
+      // promised no further message. A todo written after that reply would otherwise
+      // keep `handedBackSinceLastTodoWrite` false and let idle continuation reopen the
+      // turn. Only this turn's idle decision is skipped: child-completion reminders and
+      // later turns continue as usual.
+      logger.info(`[channels] ${live.keyId}: skipping todo continuation after skip_after_send`)
+      // Record the hand-back the reply made, as the idle decision would for a
+      // delivered final answer, unless a child this turn started owes the result.
+      if (!isAwaitingBackgroundChild(live, 'skip_after_send')) {
+        const handBack = live.todoOutcomeWrite.then(async () => {
+          try {
+            await recordTurnHandBack({ agentDir: options.agentDir, origin: buildLiveOrigin(live) })
+          } catch (err) {
+            logger.warn(`[channels] ${live.keyId}: todo hand-back after skip failed: ${describeError(err)}`)
+          }
+          return true
+        })
+        live.todoOutcomeWrite = handBack
+        await handBack
+      }
     } else if (isAwaitingBackgroundChild(live, 'todo-continuation', -Infinity)) {
       // The pending todo is often the follow-up for a child an EARLIER turn
       // spawned; that child's completion reminder resumes the work.
