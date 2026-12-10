@@ -1,9 +1,12 @@
 import { splitCitationsBySection } from './citations'
+import { isPersonKind, parseShard } from './frontmatter'
 
 export type DreamingMetrics = {
   topicsCreated: number
   topicsRemoved: number
   supersededDelta: number
+  peopleLinked: number
+  peopleUnlinked: number
   referencesDemoted: number
   referencesEvicted: number
 }
@@ -20,7 +23,41 @@ export function computeDreamingMetrics(before: Map<string, Buffer>, after: Map<s
 
   const supersededDelta = countSuperseded(after) - countSuperseded(before)
 
-  return { topicsCreated, topicsRemoved, supersededDelta, referencesDemoted: 0, referencesEvicted: 0 }
+  const linksBefore = accountLinks(before)
+  const linksAfter = accountLinks(after)
+  const peopleLinked = [...linksAfter].filter((link) => !linksBefore.has(link)).length
+  const peopleUnlinked = [...linksBefore].filter((link) => !linksAfter.has(link)).length
+
+  return {
+    topicsCreated,
+    topicsRemoved,
+    supersededDelta,
+    peopleLinked,
+    peopleUnlinked,
+    referencesDemoted: 0,
+    referencesEvicted: 0,
+  }
+}
+
+// A link is a pair of accounts held by one human/bot record. Counting pairs
+// rather than accounts keeps a record rename at zero while a merge of two
+// records counts as one new link.
+function accountLinks(snapshot: Map<string, Buffer>): Set<string> {
+  const links = new Set<string>()
+  for (const bytes of snapshot.values()) {
+    let accounts: string[]
+    try {
+      const { frontmatter } = parseShard(bytes.toString('utf8'))
+      if (!isPersonKind(frontmatter.kind)) continue
+      accounts = [...new Set(frontmatter.accounts ?? [])].sort()
+    } catch {
+      continue
+    }
+    for (let i = 0; i < accounts.length; i++) {
+      for (let j = i + 1; j < accounts.length; j++) links.add(`${accounts[i]} ${accounts[j]}`)
+    }
+  }
+  return links
 }
 
 function countSuperseded(snapshot: Map<string, Buffer>): number {

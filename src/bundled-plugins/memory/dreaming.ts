@@ -14,7 +14,7 @@ import { formatLocalDate, formatLocalDateTime } from '@/shared'
 
 import { firstBeliefSentence } from './belief-sentence'
 import { checkCitationSupersetAcrossShards, summarizeMissingCitations } from './citation-superset'
-import { parseCitations } from './citations'
+import { type AccountEvidence, parseAccountEvidence, parseCitations, stripRejectedAccountLabels } from './citations'
 import { deleteTopicShardTool } from './delete-tool'
 import { computeDreamingMetrics } from './dreaming-metrics'
 import {
@@ -25,7 +25,14 @@ import {
   loadDreamingState,
   saveDreamingState,
 } from './dreaming-state'
-import { isShardKind, parseShard, renderShard, type ShardFrontmatter, type ShardKind } from './frontmatter'
+import {
+  isPersonKind,
+  isShardKind,
+  parseShard,
+  renderShard,
+  type ShardFrontmatter,
+  type ShardKind,
+} from './frontmatter'
 import { listShardSlugs, loadAllShards, loadShard, type TopicShard } from './load-shards'
 import { formatMemorySnapshot } from './memory-snapshot'
 import { referencesDir, streamFilePath, streamsDir, topicShardPath, topicsDir } from './paths'
@@ -33,7 +40,7 @@ import { renderReference } from './references/frontmatter'
 import { loadAllReferences, type Reference } from './references/load-references'
 import { captureShardSnapshot, restoreShardSnapshot } from './shard-snapshot'
 import type { FragmentEvent, StreamEvent } from './stream-events'
-import { readEvents, writeEventsAtomic } from './stream-io'
+import { readAllStreamDays, readEvents, writeEventsAtomic } from './stream-io'
 import { VECTOR_INDEX_REL_PATH } from './vector/doctor'
 import { embed, EMBEDDING_MODEL_ID } from './vector/embedder'
 import { hybridSearch, type EmbedFn } from './vector/hybrid'
@@ -661,12 +668,49 @@ function shardSnapshotsEqual(a: ReadonlyMap<string, Buffer>, b: ReadonlyMap<stri
 
 async function recomputeFrontmatterForAllShards(agentDir: string, logger: DreamingLogger): Promise<void> {
   const slugs = await listShardSlugs(agentDir)
+  const speakers = await loadFragmentSpeakers(agentDir)
   for (const slug of slugs) {
-    await recomputeShardFrontmatter(agentDir, slug, logger)
+    await recomputeShardFrontmatter(agentDir, slug, speakers, logger)
   }
 }
 
-async function recomputeShardFrontmatter(agentDir: string, slug: string, logger: DreamingLogger): Promise<void> {
+// `<date>#<fragment-id>` -> the runtime-stamped speaker account of that fragment.
+async function loadFragmentSpeakers(agentDir: string): Promise<Map<string, string>> {
+  const speakers = new Map<string, string>()
+  for (const day of await readAllStreamDays(agentDir)) {
+    for (const event of day.events) {
+      if (event.type === 'fragment' && event.whoAccount !== undefined) {
+        speakers.set(`${day.date}#${event.id}`, event.whoAccount)
+      }
+    }
+  }
+  return speakers
+}
+
+// A human/bot record lists an account only when one of its account evidence
+// lines cites a fragment that the runtime stamped as spoken from that account,
+// so neither a model-written frontmatter list nor a claim made from another
+// account can link it. Rejected lines lose their account label (the citation
+// stays) so the body never shows an association the runtime refused.
+function verifyRecordAccounts(
+  body: string,
+  personRecord: boolean,
+  speakers: ReadonlyMap<string, string>,
+): { body: string; accounts: string[] } {
+  const verified = (evidence: AccountEvidence) =>
+    personRecord && speakers.get(`${evidence.citation.date}#${evidence.citation.fragmentId}`) === evidence.account
+  const accounts = parseAccountEvidence(body)
+    .filter(verified)
+    .map(({ account }) => account)
+  return { body: stripRejectedAccountLabels(body, verified), accounts: [...new Set(accounts)].sort() }
+}
+
+async function recomputeShardFrontmatter(
+  agentDir: string,
+  slug: string,
+  speakers: ReadonlyMap<string, string>,
+  logger: DreamingLogger,
+): Promise<void> {
   const path = topicShardPath(agentDir, slug)
   let raw: string
   try {
@@ -677,12 +721,13 @@ async function recomputeShardFrontmatter(agentDir: string, slug: string, logger:
   }
 
   const parsed = parseShardTolerantly(raw, slug, logger)
-  const citations = parseCitations(parsed.body)
+  const { body, accounts } = verifyRecordAccounts(parsed.body, isPersonKind(parsed.frontmatter.kind), speakers)
+  const citations = parseCitations(body)
   const dates = [...citations.keys()].sort()
   const cites = [...citations.values()].reduce((sum, ids) => sum + ids.size, 0)
   const tags = parsed.tagsMalformed ? undefined : parsed.frontmatter.tags
   const nextFrontmatter: ShardFrontmatter = {
-    heading: parsed.frontmatter.heading || synthesizeHeadingFromBody(parsed.body) || slug,
+    heading: parsed.frontmatter.heading || synthesizeHeadingFromBody(body) || slug,
     ...(parsed.frontmatter.kind !== undefined ? { kind: parsed.frontmatter.kind } : {}),
     cites,
     days: dates.length,
@@ -691,8 +736,9 @@ async function recomputeShardFrontmatter(agentDir: string, slug: string, logger:
     // date instead of stamping today and making a stale shard look fresh.
     lastReinforced: dates.at(-1) ?? parsed.frontmatter.lastReinforced,
     ...(tags !== undefined ? { tags } : {}),
+    ...(accounts.length > 0 ? { accounts } : {}),
   }
-  const nextRaw = renderShard(nextFrontmatter, parsed.body)
+  const nextRaw = renderShard(nextFrontmatter, body)
   if (nextRaw !== raw) await writeFile(path, nextRaw)
 }
 
@@ -1734,7 +1780,7 @@ export function createDreamingSubagent(options: CreateDreamingSubagentOptions = 
       try {
         await commit(ctx.payload.agentDir)
         logger.info(
-          `[dreaming] done topics_created=${metrics.topicsCreated} topics_removed=${metrics.topicsRemoved} superseded_new=${metrics.supersededDelta} fragments_dropped=${compaction.fragmentsDropped} over_budget=${overBudget.length} over_budget_skills=${overBudgetSkills.length} references_demoted=${referencesDemoted} references_evicted=${referencesEvicted} elapsed_ms=${Date.now() - start} ${formatMemorySnapshot()}`,
+          `[dreaming] done topics_created=${metrics.topicsCreated} topics_removed=${metrics.topicsRemoved} superseded_new=${metrics.supersededDelta} people_linked=${metrics.peopleLinked} people_unlinked=${metrics.peopleUnlinked} fragments_dropped=${compaction.fragmentsDropped} over_budget=${overBudget.length} over_budget_skills=${overBudgetSkills.length} references_demoted=${referencesDemoted} references_evicted=${referencesEvicted} elapsed_ms=${Date.now() - start} ${formatMemorySnapshot()}`,
         )
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err)

@@ -17,6 +17,10 @@ export function isShardKind(value: string): value is ShardKind {
   return (SHARD_KINDS as readonly string[]).includes(value)
 }
 
+export function isPersonKind(kind: ShardKind | undefined): boolean {
+  return kind === 'human' || kind === 'bot'
+}
+
 const LIST_FIELDS = ['tags', 'accounts'] as const
 type ListField = (typeof LIST_FIELDS)[number]
 

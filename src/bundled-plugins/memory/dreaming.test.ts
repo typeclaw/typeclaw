@@ -18,7 +18,7 @@ import {
   isDreamingPayload,
 } from './dreaming'
 import { addDreamedIds, DREAMING_STATE_FILE, emptyState, getDreamedIds, loadDreamingState } from './dreaming-state'
-import { renderShard, type ShardKind } from './frontmatter'
+import { parseShard, renderShard, type ShardKind } from './frontmatter'
 import { parseReference, renderReference, type ReferenceFrontmatter } from './references/frontmatter'
 import { EMBEDDING_MODEL_ID } from './vector/embedder'
 import type { EmbedFn } from './vector/hybrid'
@@ -35,6 +35,10 @@ async function createEmptyVectorIndex(): Promise<void> {
 
 function fragmentLine(entry: string, topic = `topic-${entry}`, body = `body ${entry}`): string {
   return `${JSON.stringify({ type: 'fragment', id: `f-${entry}`, ts: '2026-05-16T12:00:00.000Z', source: 'ses_test', entry, topic, body })}\n`
+}
+
+function spokenFragmentLine(entry: string, whoAccount: string): string {
+  return `${JSON.stringify({ type: 'fragment', id: `f-${entry}`, ts: '2026-05-16T12:00:00.000Z', source: 'ses_test', entry, topic: `topic-${entry}`, body: `body ${entry}`, whoAccount })}\n`
 }
 
 function watermarkLine(entry: string): string {
@@ -1004,6 +1008,65 @@ describe('dreaming subagent (runtime-managed shard frontmatter)', () => {
     expect(await readFile(topicShard('incident'), 'utf8')).toBe(
       shardText('Incident', body, { ...recomputed, kind: 'environmental-incident' }),
     )
+  })
+
+  test('derives human record accounts only from cited fragments spoken by that account', async () => {
+    // given
+    await writeFile(
+      streamFile('2026-04-27'),
+      [
+        spokenFragmentLine('slack', 'slack:U1'),
+        spokenFragmentLine('discord', 'discord:9'),
+        spokenFragmentLine('claim', 'slack:U1'),
+      ].join(''),
+    )
+    const body = [
+      'Jisoo owns the billing migration.',
+      '',
+      'accounts:',
+      '- slack:U1 streams/2026-04-27#f-slack',
+      '- discord:9 streams/2026-04-27#f-discord',
+      '- telegram:7 streams/2026-04-27#f-claim',
+      '',
+      'fragments:',
+      '- streams/2026-04-27#f-slack',
+    ].join('\n')
+    const runSession: RunSession = async () => {
+      await writeTopicShard(
+        'human-jisoo',
+        renderShard(
+          { heading: 'Jisoo', kind: 'human', cites: 0, days: 0, lastReinforced: '2026-01-01', accounts: ['x:1'] },
+          body,
+        ),
+      )
+    }
+
+    // when
+    await invokeDreaming(agentDir, { runSession })
+
+    // then
+    const { frontmatter, body: written } = parseShard(await readFile(topicShard('human-jisoo'), 'utf8'))
+    expect(frontmatter.accounts).toEqual(['discord:9', 'slack:U1'])
+    expect(frontmatter.cites).toBe(3)
+    expect(written).toBe(body.replace('- telegram:7 streams/2026-04-27#f-claim', '- streams/2026-04-27#f-claim'))
+  })
+
+  test('drops a model-written accounts list from a non-person shard', async () => {
+    await writeFile(streamFile('2026-04-27'), spokenFragmentLine('new', 'slack:U1'))
+    const body = ['Conclusion.', '', 'fragments:', '- streams/2026-04-27#f-new'].join('\n')
+    const runSession: RunSession = async () => {
+      await writeTopicShard(
+        'belief',
+        renderShard(
+          { heading: 'Belief', cites: 0, days: 0, lastReinforced: '2026-01-01', accounts: ['slack:U1'] },
+          body,
+        ),
+      )
+    }
+
+    await invokeDreaming(agentDir, { runSession })
+
+    expect(parseShard(await readFile(topicShard('belief'), 'utf8')).frontmatter.accounts).toBeUndefined()
   })
 
   test('keeps the prior last reinforced date for a shard with no dated citations', async () => {
