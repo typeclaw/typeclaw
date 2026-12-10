@@ -25,7 +25,7 @@ import {
   loadDreamingState,
   saveDreamingState,
 } from './dreaming-state'
-import { parseShard, renderShard, type ShardFrontmatter } from './frontmatter'
+import { isShardKind, parseShard, renderShard, type ShardFrontmatter, type ShardKind } from './frontmatter'
 import { listShardSlugs, loadAllShards, loadShard, type TopicShard } from './load-shards'
 import { formatMemorySnapshot } from './memory-snapshot'
 import { referencesDir, streamFilePath, streamsDir, topicShardPath, topicsDir } from './paths'
@@ -714,7 +714,10 @@ function parseShardTolerantly(
     }
     if (loose.tagsMalformed) logger.warn(`[dreaming] shard ${slug}: dropping malformed tags`)
     return {
-      frontmatter: defaultShardFrontmatter(loose.heading || synthesizeHeadingFromBody(loose.body) || slug, loose.tags),
+      frontmatter: {
+        ...defaultShardFrontmatter(loose.heading || synthesizeHeadingFromBody(loose.body) || slug, loose.tags),
+        ...(loose.kind !== undefined ? { kind: loose.kind } : {}),
+      },
       body: loose.body,
       tagsMalformed: loose.tagsMalformed,
     }
@@ -723,7 +726,7 @@ function parseShardTolerantly(
 
 function parseLooseShard(
   raw: string,
-): { heading?: string; tags?: string[]; tagsMalformed: boolean; body: string } | null {
+): { heading?: string; kind?: ShardKind; tags?: string[]; tagsMalformed: boolean; body: string } | null {
   const normalized = raw.replaceAll('\r\n', '\n')
   if (!normalized.startsWith('---\n')) return null
   const closeIndex = normalized.indexOf('\n---', 4)
@@ -733,6 +736,7 @@ function parseLooseShard(
   const body = normalized.slice(closeIndex + 5)
   const lines = fmText.split('\n')
   let heading: string | undefined
+  let kind: ShardKind | undefined
   let tags: string[] | undefined
   let tagsMalformed = false
 
@@ -744,6 +748,8 @@ function parseLooseShard(
     const rest = line.slice(colonIndex + 1).trim()
     if (key === 'heading') {
       heading = rest
+    } else if (key === 'kind') {
+      if (isShardKind(rest)) kind = rest
     } else if (key === 'tags') {
       const parsed = parseLooseTags(rest, lines, i)
       tags = parsed.tags
@@ -752,7 +758,7 @@ function parseLooseShard(
     }
   }
 
-  return { heading, tags, tagsMalformed, body }
+  return { heading, kind, tags, tagsMalformed, body }
 }
 
 function parseLooseTags(

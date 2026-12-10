@@ -13,6 +13,16 @@ describe('parseShard', () => {
     expect(renderShard(parsed.frontmatter, parsed.body)).toBe(procedure)
   })
 
+  test('human and bot records round-trip with their accounts', () => {
+    for (const kind of ['human', 'bot'] as const) {
+      const text = `---\nheading: Foo\nkind: ${kind}\ncites: 1\ndays: 1\nlastReinforced: 2026-05-20\naccounts: [discord:9, slack:U1]\n---\nbody\n`
+      const parsed = parseShard(text)
+      expect(parsed.frontmatter.kind).toBe(kind)
+      expect(parsed.frontmatter.accounts).toEqual(['discord:9', 'slack:U1'])
+      expect(renderShard(parsed.frontmatter, parsed.body)).toBe(text)
+    }
+  })
+
   test('rejects an unknown shard kind', () => {
     expect(() =>
       parseShard('---\nheading: Foo\nkind: workaround\ncites: 1\ndays: 1\nlastReinforced: 2026-05-20\n---\nbody\n'),
