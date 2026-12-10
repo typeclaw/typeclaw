@@ -11,7 +11,7 @@ import { createPermissionService, rolesConfigSchema, type RolesConfig } from '@/
 import type { HookBus } from '@/plugin'
 
 import { createChannelRouter, type CreateChannelRouterOptions } from './router'
-import { defaultHistoryConfig } from './schema'
+import { defaultHistoryConfig, type EngagementConfig } from './schema'
 import { channelKeyId, type ChannelKey, type InboundMessage, type OutboundMessage } from './types'
 
 export const sourceKey: ChannelKey = { adapter: 'discord', workspace: 'guild', chat: 'source', thread: null }
@@ -50,6 +50,7 @@ export async function handoffFixture(
     claimHandler?: CreateChannelRouterOptions['claimHandler']
     githubRepos?: readonly string[]
     hooks?: HookBus
+    patterns?: EngagementConfig['patterns']
   } = {},
 ) {
   const dir = await mkdtemp(join(tmpdir(), 'typeclaw-session-handoff-'))
@@ -68,7 +69,11 @@ export async function handoffFixture(
     logger: { info: (line) => logs.push(line), warn: (line) => logs.push(line), error: (line) => logs.push(line) },
     configForAdapter: (adapter) => ({
       enabled: true,
-      engagement: { trigger: ['mention', 'reply', 'dm'], stickiness: 'off' },
+      engagement: {
+        trigger: ['mention', 'reply', 'dm'],
+        stickiness: 'off',
+        ...(options.patterns !== undefined ? { patterns: options.patterns } : {}),
+      },
       history: defaultHistoryConfig(),
       ...(adapter === 'github' ? { repos: options.githubRepos ?? [] } : {}),
     }),

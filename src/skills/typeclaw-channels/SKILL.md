@@ -34,7 +34,7 @@ To stop the agent answering in a specific channel, narrow the `roles` block so t
 
 ### Engagement
 
-`engagement` controls when the agent's loop wakes up to reply on an inbound message it has permission to read. Two fields:
+`engagement` controls when the agent's loop wakes up to reply on an inbound message it has permission to read. Three fields:
 
 ```json
 "engagement": {
@@ -50,6 +50,20 @@ To stop the agent answering in a specific channel, narrow the `roles` block so t
 - **`stickiness`** — either the literal string `"off"`, or `{ perReply: { window: <ms> } }`. Default: 15-minute reply stickiness (`window: 900000`).
   - `perReply` means: after the agent replies to a user, follow-up messages from that same user in that same channel within the window also wake the loop, even without a mention. The window is bounded server-side (`1` to `86_400_000` ms — 1 ms to 24 hours).
   - `"off"` disables stickiness — the agent only wakes on explicit triggers.
+- **`patterns`** (experimental, optional) — rules that wake the agent without a mention, for reporting channels (Sentry, CI, notifications) or keywords. Each rule has any of:
+  - `chat` — chat id, or a list of ids. Slack/Discord channel id; for Discord threads, the thread id.
+  - `author` — author id, or a list of ids, as the router sees it (Slack: the `U…` user id, including an app's bot user, not the `B…` bot id). Bot and integration authors match too.
+  - `body` — a regex, case-insensitive and Unicode-aware (`iu`). Only the first 4096 characters of a message are tested. `\b` is ASCII-only, so don't use it around Korean/CJK/accented words.
+
+  Every field in one rule must match; any matching rule wakes the agent. Patterns only see admitted messages (the `channel.respond` gate and adapter filters still apply). Slack legacy incoming webhooks post without a user and are dropped before engagement, so on Slack `author` only matches apps with a bot user. A rule with only `chat` wakes on every admitted message in that chat; a rule without `chat` applies to every chat on the adapter. Empty rules, unknown fields, and invalid regexes fail the config load. When a pattern wakes the agent, the message carries a runtime note saying so, and the agent replies `NO_REPLY` when the message needs nothing.
+
+  ```json
+  "patterns": [
+    { "chat": "C0123ALERTS", "author": "U0SENTRYBOT", "body": "level: (error|fatal)" },
+    { "chat": "C0456DEPLOYS" },
+    { "body": "(배포|deploy) (실패|failed)" }
+  ]
+  ```
 
 There is also a **solo-human fallback** built into the runtime that is **not configurable** through `engagement`: in any channel where the participants cache currently holds at most one distinct human author, every admitted inbound wakes the loop, regardless of `trigger` or `stickiness`. The fallback turns off the moment a second distinct human posts in that channel. This makes "private dev channel with one human and the bot" work without forcing an `@mention` on every message; clearing `trigger` to `[]` does **not** override it.
 

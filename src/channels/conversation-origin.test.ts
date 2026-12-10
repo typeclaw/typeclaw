@@ -4,6 +4,7 @@ import { createChannelHandoffTool } from '@/agent/tools/channel-handoff'
 import { rolesConfigSchema } from '@/permissions'
 import { createHookBus } from '@/plugin'
 
+import { ENGAGEMENT_PATTERN_NOTE } from './router'
 import { handoffFixture, inbound, sourceKey, targetKey } from './session-handoff.fixture'
 import type { ChannelKey, InboundMessage } from './types'
 
@@ -77,6 +78,21 @@ test('a reply to an outreach learns it can hand back, without the source in its 
   expect(result).toMatchObject({ ok: true })
   expect(JSON.stringify(result)).not.toContain('guild')
   expect(f.session(sourceKey).prompts.at(-1)).toContain('Bob says hi back.')
+})
+
+test('a pattern-woken reply to an outreach keeps both the pattern note and the hand-back instruction', async () => {
+  // Given: an outreach into a group room whose engagement wakes on deploy failures
+  await using f = await handoffFixture({ patterns: [{ body: 'deploy failed' }] })
+  const room: ChannelKey = { adapter: 'discord-bot', workspace: 'guild', chat: 'deploys', thread: null }
+  await reachOut(f, sourceKey, null, room)
+  // When: Bob answers in the room without addressing the agent
+  await f.receive(
+    inbound(room, { authorId: 'bob', authorName: 'Bob', isBotMention: false, text: 'deploy failed again' }),
+  )
+  // Then
+  const prompt = f.session(room).prompts[0]
+  expect(prompt).toContain(ENGAGEMENT_PATTERN_NOTE)
+  expect(prompt).toContain('outreach: true')
 })
 
 test('handing back reaches a source whose session went idle', async () => {

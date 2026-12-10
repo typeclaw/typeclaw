@@ -97,6 +97,7 @@ import {
   EMPTY_STOP_AFTER_TOOL_WORK_NUDGE,
   EMPTY_TURN_FALLBACK_TEXT,
   EMPTY_TURN_RETRY_NUDGE,
+  ENGAGEMENT_PATTERN_NOTE,
   GITHUB_REVIEW_THREAD_CLOSEOUT_FALLBACK_TEXT,
   extractPlainTextChannelToolCallText,
   formatWorkedFooter,
@@ -6319,6 +6320,22 @@ describe('ChannelRouter channel-turn protocol', () => {
 
     expect(sessions[0]!.prompts).toHaveLength(1)
     expect(logs.some((m) => m.includes('no_reply'))).toBe(true)
+    expect(logs.some((m) => m.includes('cold_start_solo_bare_empty'))).toBe(false)
+  })
+
+  test('cold-start bare-empty is NOT retried when an engagement pattern woke the agent', async () => {
+    const dir = await tempDir()
+    const logs: string[] = []
+    const config = { ...baseConfig, engagement: { ...baseConfig.engagement, patterns: [{ body: 'deploy failed' }] } }
+    const { router, sessions } = makeRouter(dir, { logs, config })
+    router.registerOutbound('discord-bot', async () => ({ ok: true }))
+
+    // given: a pattern match on a freshly cold-started solo channel is not a one-on-one address
+    await router.route(inbound({ isBotMention: false, text: 'deploy failed on prod' }))
+    sessions[0]!.onPrompt = () => sessions[0]!.setAssistantText('')
+    await router.__testing!.flushDebounce(KEY)
+
+    expect(sessions[0]!.prompts).toHaveLength(1)
     expect(logs.some((m) => m.includes('cold_start_solo_bare_empty'))).toBe(false)
   })
 
@@ -13952,6 +13969,55 @@ describe('ChannelRouter peer-bot loop guard', () => {
     const lastPrompt = sessions[0]!.prompts[sessions[0]!.prompts.length - 1]!
     expectFencedRuntimeNotice(lastPrompt, 'You are in a group chat and are woken on every message')
     expect(lastPrompt).toContain('bot?')
+  })
+
+  test('a pattern wake in a multi-human group carries the pattern note instead of the group-chat nudge', async () => {
+    // given a 2-human channel whose engagement wakes on Sentry errors
+    const dir = await tempDir()
+    const nowRef = { value: 1000 }
+    const config = {
+      ...baseConfig,
+      engagement: { ...baseConfig.engagement, patterns: [{ author: 'sentry', body: 'level: (error|fatal)' }] },
+    }
+    const { router, sessions } = makeRouter(dir, { nowRef, config })
+    await router.route(inbound({ authorId: 'alice', isBotMention: true }))
+    await router.__testing!.flushDebounce(KEY)
+    await router.route(inbound({ authorId: 'bob', externalMessageId: 'bob-1', isBotMention: true }))
+    await router.__testing!.flushDebounce(KEY)
+    sessions[0]!.prompts.length = 0
+
+    // when Sentry posts a non-matching alert, then a matching one, without mentioning the bot
+    nowRef.value += 100
+    await router.route(
+      inbound({
+        authorId: 'sentry',
+        authorIsBot: true,
+        isBotMention: false,
+        externalMessageId: 'sentry-1',
+        text: 'level: info',
+      }),
+    )
+    await router.__testing!.flushDebounce(KEY)
+    const promptsAfterInfo = sessions[0]!.prompts.length
+    await router.route(
+      inbound({
+        authorId: 'sentry',
+        authorIsBot: true,
+        isBotMention: false,
+        externalMessageId: 'sentry-2',
+        text: 'level: error',
+      }),
+    )
+    // and chatter lands before the queued alert's turn runs
+    await router.route(inbound({ authorId: 'bob', isBotMention: false, externalMessageId: 'bob-2', text: 'lunch?' }))
+    await router.__testing!.flushDebounce(KEY)
+
+    // then only the matching alert wakes the agent, with the pattern note and no silence nudge
+    expect(promptsAfterInfo).toBe(0)
+    const lastPrompt = sessions[0]!.prompts[sessions[0]!.prompts.length - 1]!
+    expect(lastPrompt).toContain(ENGAGEMENT_PATTERN_NOTE)
+    expect(lastPrompt).toContain('level: error')
+    expect(lastPrompt).not.toContain('You are in a group chat and are woken on every message')
   })
 
   test('a reminder-only turn carries neither silence notice, even in a looping multi-human group', () => {
