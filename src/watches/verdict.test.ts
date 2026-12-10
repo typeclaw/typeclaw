@@ -32,3 +32,12 @@ test('diff establishes a quiet baseline and ignores JSON verdicts on later chang
     `-${before}+${after}`,
   )
 })
+
+test('memory mode emits each new stdout line once and fails on a non-zero exit', () => {
+  const first = parseProbeOutput(0, '새 메일: 카드 갱신\nNew post: release 2.0\n\n', '', 'memory', undefined)
+  expect(first).toMatchObject({ verdict: 'quiet', items: ['새 메일: 카드 갱신', 'New post: release 2.0'] })
+  const second = parseProbeOutput(0, 'New post: release 2.0\nNew post: release 2.1\n', '', 'memory', first.state)
+  expect(second.items).toEqual(['New post: release 2.1'])
+  expect(parseProbeOutput(0, 'New post: release 2.1\n', '', 'memory', second.state).items).toBeUndefined()
+  expect(() => parseProbeOutput(10, 'x', 'boom', 'memory', undefined)).toThrow('boom')
+})

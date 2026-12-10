@@ -12,6 +12,7 @@ import {
   type ChannelMessageUnreadEvent,
   definePlugin,
   type SpawnSubagentOptions,
+  type WatchItemsEvent,
 } from '@/plugin'
 import { formatLocalDate } from '@/shared'
 
@@ -513,13 +514,27 @@ export function createMemoryPlugin(deps: MemoryPluginDeps = defaultDeps) {
                 'channel.message.unread': (event: ChannelMessageUnreadEvent) => {
                   ambientQueue.add(
                     unreadSource(event),
-                    unreadProvenance(event),
+                    { where: unreadProvenance(event) },
                     event.messages.map((message) => ({
                       anchor: String(message.ts),
                       author: message.authorName,
                       authorIsBot: message.authorIsBot,
                       text: message.text,
                       observedAt: message.receivedAt,
+                    })),
+                  )
+                },
+                'watch.items': (event: WatchItemsEvent) => {
+                  const receivedAt = Date.now()
+                  ambientQueue.add(
+                    `watch:${event.watchId}`,
+                    { label: `watch "${event.description}"` },
+                    event.items.map((text, index) => ({
+                      anchor: `${receivedAt}-${index}`,
+                      author: '',
+                      authorIsBot: false,
+                      text,
+                      observedAt: receivedAt,
                     })),
                   )
                 },

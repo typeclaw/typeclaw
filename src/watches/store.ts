@@ -66,7 +66,7 @@ export const recordSchema = z.object({
   description: z.string().min(1).max(1024),
   waitsFor: z.string().min(1).optional(),
   probe: probeSchema,
-  mode: z.enum(['judge', 'diff']),
+  mode: z.enum(['judge', 'diff', 'memory']),
   createdAt: z.number(),
   deadline: z.number(),
   createdByRole: z.string(),

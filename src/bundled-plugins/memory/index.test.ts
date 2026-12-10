@@ -261,6 +261,49 @@ describe('experimental.aggressiveMemory', () => {
   })
 })
 
+describe('experimental.aggressiveMemory watch feeds', () => {
+  afterEach(() => {
+    __resetConfigForTesting()
+  })
+
+  test('a full batch of memory-watch items spawns the distiller labeled with the watch', async () => {
+    // given
+    await writeFile(join(agentDir, 'typeclaw.json'), JSON.stringify({ experimental: { aggressiveMemory: true } }))
+    reloadConfig(agentDir)
+    let spawnedIngest!: (payload: unknown) => void
+    const ingestPayload = new Promise<unknown>((resolve) => {
+      spawnedIngest = resolve
+    })
+    const { exports } = await bootMemoryPlugin(
+      agentDir,
+      {},
+      {
+        spawnSubagent: async (name, payload) => {
+          if (name === 'memory-ingest') spawnedIngest(payload)
+        },
+      },
+    )
+
+    // when
+    await exports.hooks!['watch.items']!(
+      {
+        watchId: 'w1',
+        description: 'Inbox',
+        items: Array.from({ length: 50 }, (_, i) => `새 메일 ${i}`),
+      },
+      {} as HookContext,
+    )
+
+    // then
+    expect(await ingestPayload).toMatchObject({
+      agentDir,
+      source: 'watch:w1',
+      label: 'watch "Inbox"',
+      items: expect.arrayContaining([expect.objectContaining({ author: '', text: '새 메일 0' })]),
+    })
+  })
+})
+
 describe('memory plugin shape', () => {
   test('exposes memory subagents and public memory tools', async () => {
     const { exports } = await bootMemoryPlugin(agentDir, {})

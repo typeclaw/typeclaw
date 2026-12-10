@@ -1,7 +1,7 @@
 import type { AmbientItem, MemoryIngestPayload } from './ingest'
-import type { FragmentProvenance } from './stream-events'
 
 export type AmbientBatch = Omit<MemoryIngestPayload, 'agentDir'>
+export type AmbientContext = Pick<AmbientBatch, 'where' | 'label'>
 
 type Schedule = (run: () => void, ms: number) => () => void
 
@@ -25,7 +25,7 @@ export function createAmbientQueue(options: {
   readonly schedule?: Schedule
 }) {
   const schedule = options.schedule ?? defaultSchedule
-  const pending = new Map<string, { where?: FragmentProvenance; items: AmbientItem[]; cancel: () => void }>()
+  const pending = new Map<string, { context: AmbientContext; items: AmbientItem[]; cancel: () => void }>()
   let chain: Promise<void> = Promise.resolve()
   let disposed = false
   let queued = 0
@@ -36,7 +36,7 @@ export function createAmbientQueue(options: {
     if (entry === undefined) return
     pending.delete(source)
     entry.cancel()
-    const batch: AmbientBatch = { source, items: entry.items, ...(entry.where ? { where: entry.where } : {}) }
+    const batch: AmbientBatch = { source, ...entry.context, items: entry.items }
     if (queued >= options.maxQueued) {
       options.onError(new Error(`ambient backlog full; dropped ${batch.items.length} items from ${source}`))
       return
@@ -51,14 +51,14 @@ export function createAmbientQueue(options: {
   }
 
   return {
-    add(source: string, where: FragmentProvenance | undefined, items: readonly AmbientItem[]): void {
+    add(source: string, context: AmbientContext, items: readonly AmbientItem[]): void {
       if (disposed || items.length === 0) return
       let entry = pending.get(source)
       if (entry === undefined) {
-        entry = { items: [], cancel: schedule(() => release(source), options.maxDelayMs) }
+        entry = { context, items: [], cancel: schedule(() => release(source), options.maxDelayMs) }
         pending.set(source, entry)
       }
-      if (where !== undefined) entry.where = where
+      entry.context = context
       entry.items.push(...items)
       if (entry.items.length >= options.maxItems) release(source)
     },

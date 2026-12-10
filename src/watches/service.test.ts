@@ -577,3 +577,208 @@ test('guest cannot create, member can, and a different conversation cannot cance
     unregister()
   }
 })
+
+test('a memory watch hands new items over and never wakes, even on repeated failure or expiry', async () => {
+  // given
+  const clock = new Clock(),
+    store = new WatchStore(dir),
+    delivered: string[][] = []
+  let fail = false
+  const service = new WatchService(
+    store,
+    async () => {
+      if (fail) throw new Error('feed unreachable')
+      return { verdict: 'quiet', items: ['New post: release 2.1'] }
+    },
+    async () => {},
+    () => {},
+    clock,
+    (_w, items) => delivered.push([...items]),
+  )
+  await service.start()
+  await service.create({ ...input, mode: 'memory', deadlineMs: 60 * 60_000 })
+
+  // when
+  await clock.next()
+  fail = true
+  for (let i = 0; i < 3; i++) await clock.next()
+  for (let i = 0; i < 10 && store.records[0]?.status === 'active'; i++) await clock.next()
+
+  // then
+  expect(delivered).toEqual([['New post: release 2.1']])
+  expect(store.records[0]?.status).toBe('expired')
+  expect(store.records[0]?.pending).toEqual([])
+  await service.stop()
+})
+
+test('a memory watch cannot be linked to a todo and never wakes on cancellation', async () => {
+  // given
+  const { service, store } = await fixture(async () => ({ verdict: 'quiet' }))
+  await expect(service.create({ ...input, mode: 'memory', waitsFor: 'Read the inbox' })).rejects.toThrow('waitsFor')
+  const id = await service.create({ ...input, mode: 'memory' })
+  // A record persisted before creation rejected the link.
+  await store.update((rows) => {
+    rows.find((w) => w.id === id)!.waitsFor = 'Read the inbox'
+  })
+
+  // when
+  await service.change(id, 'cancel', { kind: 'tui', sessionId: 'another-session' })
+
+  // then
+  expect(store.records.find((w) => w.id === id)?.pending).toEqual([])
+  await service.stop()
+})
+
+test('a memory watch cursor stays put on failure and advances to the successful run start', async () => {
+  // given
+  let fail = true
+  let clockRef: Clock | undefined
+  const { service, store, clock } = await fixture(async () => {
+    clockRef!.time += 30_000
+    if (fail) throw new Error('feed unreachable')
+    return { verdict: 'quiet', items: ['New post: release 2.2'] }
+  })
+  clockRef = clock
+  await service.create({ ...input, mode: 'memory' })
+
+  // when
+  await clock.next()
+
+  // then
+  expect(store.records[0]?.lastRunAt).toBeUndefined()
+
+  // when
+  fail = false
+  await clock.next()
+  const started = clock.time - 30_000
+
+  // then
+  expect(store.records[0]?.lastRunAt).toBe(started)
+  await service.stop()
+})
+
+test('items from a memory run that finishes past the deadline are not handed over', async () => {
+  // given
+  const clock = new Clock(),
+    store = new WatchStore(dir),
+    delivered: string[][] = []
+  const service = new WatchService(
+    store,
+    async () => {
+      clock.time += 2 * 60_000
+      return { verdict: 'quiet', items: ['late item'] }
+    },
+    async () => {},
+    () => {},
+    clock,
+    (_w, items) => delivered.push([...items]),
+  )
+  await service.start()
+  await service.create({ ...input, mode: 'memory', deadlineMs: 60_000 })
+
+  // when
+  await clock.next()
+
+  // then
+  expect(store.records[0]?.status).toBe('expired')
+  expect(delivered).toEqual([])
+  await service.stop()
+})
+
+test('memory watches are not polled while memory feeds are off and resume when they are on', async () => {
+  // given
+  const clock = new Clock(),
+    store = new WatchStore(dir)
+  let enabled = false,
+    runs = 0
+  const service = new WatchService(
+    store,
+    async () => {
+      runs++
+      return { verdict: 'quiet' }
+    },
+    async () => {},
+    () => {},
+    clock,
+    () => {},
+    () => enabled,
+  )
+  await service.start()
+  await service.create({ ...input, mode: 'memory' })
+  await service.create({ ...input })
+
+  // when: only the judge watch is due to run while memory feeds are off
+  await clock.next()
+
+  // then
+  expect(runs).toBe(1)
+  expect(store.records.find((w) => w.mode === 'memory')?.status).toBe('active')
+
+  // when
+  enabled = true
+  await service.extend(store.records.find((w) => w.mode === 'memory')!.id, 60_000)
+  await clock.next()
+
+  // then
+  expect(runs).toBe(2)
+  await service.stop()
+})
+
+test('extend moves a live deadline and keeps the watch id, cursor and state', async () => {
+  // given
+  const { service, store, clock } = await fixture(async () => ({
+    verdict: 'quiet',
+    state: { seen: ['a'] },
+    items: ['New post'],
+  }))
+  const id = await service.create({ ...input, mode: 'memory', deadlineMs: 60 * 60_000 })
+  await clock.next()
+  const before = store.records.find((w) => w.id === id)!
+  const { lastRunAt, state } = before
+
+  // when
+  await service.extend(id, 30 * 24 * 60 * 60_000)
+
+  // then
+  const after = store.records.find((w) => w.id === id)!
+  expect(after.deadline).toBe(clock.time + 30 * 24 * 60 * 60_000)
+  expect(after).toMatchObject({ id, lastRunAt, state, status: 'active' })
+  await expect(service.extend(id, 31 * 24 * 60 * 60_000)).rejects.toThrow('30 days')
+  await service.change(id, 'cancel', tui)
+  await expect(service.extend(id, 60_000)).rejects.toThrow('not live')
+  await service.stop()
+})
+
+test('a paused memory watch still expires and is cleaned up at its deadline without running', async () => {
+  // given
+  const clock = new Clock(),
+    store = new WatchStore(dir),
+    ended: string[] = []
+  let runs = 0
+  const service = new WatchService(
+    store,
+    async () => {
+      runs++
+      return { verdict: 'quiet' }
+    },
+    async (id) => {
+      ended.push(id)
+    },
+    () => {},
+    clock,
+    () => {},
+    () => false,
+  )
+  await service.start()
+  const id = await service.create({ ...input, mode: 'memory', deadlineMs: 60_000 })
+
+  // when
+  await clock.next()
+
+  // then
+  expect(clock.time).toBe(60_000)
+  expect(runs).toBe(0)
+  expect(store.records.find((w) => w.id === id)?.status).toBe('expired')
+  expect(ended).toEqual([id])
+  await service.stop()
+})

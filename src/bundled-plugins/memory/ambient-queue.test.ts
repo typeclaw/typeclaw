@@ -51,8 +51,8 @@ describe('ambient queue', () => {
     const { queue, flushed, timers } = setup()
 
     // when
-    queue.add('a', undefined, [item('1'), item('2')])
-    queue.add('a', undefined, [item('3')])
+    queue.add('a', {}, [item('1'), item('2')])
+    queue.add('a', {}, [item('3')])
     await queue.idle()
 
     // then
@@ -63,7 +63,7 @@ describe('ambient queue', () => {
   test('flushes a partial batch when its delay elapses', async () => {
     // given
     const { queue, flushed, fireTimers } = setup()
-    queue.add('a', { adapter: 'slack', workspace: 'T', chat: 'C' }, [item('1')])
+    queue.add('a', { where: { adapter: 'slack', workspace: 'T', chat: 'C' } }, [item('1')])
     await queue.idle()
     expect(flushed).toEqual([])
 
@@ -82,8 +82,8 @@ describe('ambient queue', () => {
     const { queue, flushed, fireTimers } = setup()
 
     // when
-    queue.add('a', undefined, [item('1')])
-    queue.add('b', undefined, [item('2')])
+    queue.add('a', {}, [item('1')])
+    queue.add('b', {}, [item('2')])
     fireTimers()
     await queue.idle()
 
@@ -99,8 +99,8 @@ describe('ambient queue', () => {
     const { queue, flushed, errors } = setup({ maxItems: 1, failFirst: true })
 
     // when
-    queue.add('a', undefined, [item('1')])
-    queue.add('a', undefined, [item('2')])
+    queue.add('a', {}, [item('1')])
+    queue.add('a', {}, [item('2')])
     await queue.idle()
 
     // then
@@ -111,12 +111,12 @@ describe('ambient queue', () => {
   test('dispose drops a partial batch and accepts no new work', async () => {
     // given
     const { queue, flushed, timers, fireTimers } = setup()
-    queue.add('a', undefined, [item('1')])
+    queue.add('a', {}, [item('1')])
 
     // when
     queue.dispose()
     fireTimers()
-    queue.add('a', undefined, [item('2'), item('3'), item('4')])
+    queue.add('a', {}, [item('2'), item('3'), item('4')])
     await queue.idle()
 
     // then
@@ -131,8 +131,8 @@ describe('ambient queue', () => {
       finishFirst = resolve
     })
     const { queue, flushed, firstFlushStarted } = setup({ maxItems: 1, firstFlush })
-    queue.add('a', undefined, [item('1')])
-    queue.add('b', undefined, [item('2')])
+    queue.add('a', {}, [item('1')])
+    queue.add('b', {}, [item('2')])
     await firstFlushStarted
 
     // when
@@ -153,9 +153,9 @@ describe('ambient queue', () => {
     const { queue, flushed, errors } = setup({ maxItems: 1, maxQueued: 2, firstFlush })
 
     // when: two batches fill the backlog, the third is over the cap
-    queue.add('a', undefined, [item('1')])
-    queue.add('b', undefined, [item('2')])
-    queue.add('c', undefined, [item('3')])
+    queue.add('a', {}, [item('1')])
+    queue.add('b', {}, [item('2')])
+    queue.add('c', {}, [item('3')])
     finishFirst()
     await queue.idle()
 
