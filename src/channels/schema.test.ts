@@ -79,6 +79,27 @@ describe('channelsSchema', () => {
     ).toThrow()
   })
 
+  test('accepts engagement.patterns with id lists and a regex body', () => {
+    const patterns = [
+      { chat: 'C0123', author: ['U0SENTRY', 'U0DATADOG'], body: 'level: (error|fatal)' },
+      { chat: 'C0456' },
+    ]
+
+    const parsed = channelsSchema.parse({ 'slack-bot': { engagement: { patterns } } })
+
+    expect(parsed['slack-bot']?.engagement.patterns).toEqual(patterns)
+  })
+
+  test('rejects an engagement pattern with an invalid regex, no fields, or an unknown field', () => {
+    for (const pattern of [{ body: '(unclosed' }, {}, { chat: 'C0123', text: 'deploy' }]) {
+      expect(() =>
+        channelsSchema.parse({ 'slack-bot': { engagement: { patterns: [pattern] } } } as unknown as Parameters<
+          typeof channelsSchema.parse
+        >[0]),
+      ).toThrow()
+    }
+  })
+
   test('allows enabled: false', () => {
     const parsed = channelsSchema.parse({ 'discord-bot': { enabled: false } })
     expect(parsed['discord-bot']?.enabled).toBe(false)

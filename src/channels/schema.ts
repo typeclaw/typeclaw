@@ -85,10 +85,40 @@ const stickinessSchema = z.union([
 
 export const STICKY_DEFAULT_WINDOW_MS = 15 * 60 * 1000
 
+// Case-insensitive and Unicode-aware so operator patterns match any script.
+export const ENGAGEMENT_PATTERN_FLAGS = 'iu'
+
+const engagementPatternIdsSchema = z.union([z.string().trim().min(1), z.array(z.string().trim().min(1)).min(1)])
+
+// Strict so a misspelled field (`text` for `body`) fails the load instead of
+// silently widening the rule to every message in the chat.
+const engagementPatternSchema = z
+  .strictObject({
+    chat: engagementPatternIdsSchema.optional(),
+    author: engagementPatternIdsSchema.optional(),
+    body: z
+      .string()
+      .min(1)
+      .superRefine((source, ctx) => {
+        try {
+          new RegExp(source, ENGAGEMENT_PATTERN_FLAGS)
+        } catch (err) {
+          ctx.addIssue({ code: 'custom', message: `invalid regex: ${(err as Error).message}` })
+        }
+      })
+      .optional(),
+  })
+  .refine((p) => p.chat !== undefined || p.author !== undefined || p.body !== undefined, {
+    message: 'an engagement pattern needs at least one of chat, author, or body',
+  })
+
+export type EngagementPattern = z.infer<typeof engagementPatternSchema>
+
 const engagementSchema = z
   .object({
     trigger: z.array(engagementTriggerSchema).default(['mention', 'reply', 'dm']),
     stickiness: stickinessSchema.default({ perReply: { window: STICKY_DEFAULT_WINDOW_MS } }),
+    patterns: z.array(engagementPatternSchema).optional(),
   })
   .default({
     trigger: ['mention', 'reply', 'dm'],
