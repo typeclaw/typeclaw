@@ -134,6 +134,7 @@ import {
   type RestartCommandContext,
 } from './router'
 import { defaultHistoryConfig, QUOTED_REPLY_EXCERPT_MAX_CHARS, type ChannelAdapterConfig } from './schema'
+import { TURN_AUTHORS_CUSTOM_TYPE } from './turn-authors'
 import type {
   ChannelHistoryMessage,
   ChannelKey,
@@ -260,6 +261,22 @@ class FakeSession {
         timestamp: '2026-08-28T10:20:18.000Z',
         message,
       }
+      this.entriesById.set(id, entry)
+      this.leafEntry = entry
+      return id
+    },
+    appendCustomEntry: (customType: string, data?: unknown): string => {
+      const parentId = this.leafEntry?.id ?? null
+      if (this.leafEntry) this.entriesById.set(this.leafEntry.id, this.leafEntry)
+      const id = `custom-${this.entriesById.size + 1}`
+      const entry = {
+        type: 'custom',
+        id,
+        parentId,
+        timestamp: '2026-08-28T10:20:18.000Z',
+        customType,
+        data,
+      } as SessionEntry
       this.entriesById.set(id, entry)
       this.leafEntry = entry
       return id
@@ -9849,6 +9866,33 @@ describe('ChannelRouter channel-turn protocol', () => {
     expect(logs.some((message) => message.includes('cause=stranded_toolUse_after_send'))).toBe(false)
   })
 
+  test('records the authors of a coalesced batch right before prompting the turn', async () => {
+    // given
+    const dir = await tempDir()
+    const { router, sessions } = makeRouter(dir)
+    await router.route(inbound({ text: '안녕', authorId: 'alice', authorName: 'Alice' }))
+    await router.route(inbound({ text: 'hi', authorId: 'bob', authorName: 'Bob' }))
+    let recorded: unknown
+    sessions[0]!.onPrompt = async () => {
+      recorded = sessions[0]!.sessionManager.getLeafEntry()
+    }
+
+    // when
+    await router.__testing!.flushDebounce(KEY)
+
+    // then
+    expect(recorded).toMatchObject({
+      type: 'custom',
+      customType: TURN_AUTHORS_CUSTOM_TYPE,
+      data: {
+        authors: [
+          { adapter: 'discord-bot', authorId: 'alice' },
+          { adapter: 'discord-bot', authorId: 'bob' },
+        ],
+      },
+    })
+  })
+
   test('repairs an already-poisoned unmatched toolUse before later user messages run', async () => {
     const dir = await tempDir()
     const logs: string[] = []
@@ -9864,8 +9908,9 @@ describe('ChannelRouter channel-turn protocol', () => {
 
     await router.route(inbound({ text: 'are you still there?' }))
     sessions[0]!.onPrompt = async () => {
-      const leaf = sessions[0]!.sessionManager.getLeafEntry()
-      if (leaf?.type !== 'message' || leaf.message.role !== 'toolResult') return
+      const messages = sessions[0]!.sessionManager.getBranch().filter((entry) => entry.type === 'message')
+      const last = messages.at(-1)
+      if (last?.message.role === 'assistant' && last.message.stopReason === 'toolUse') return
       await router.send({ adapter: 'discord-bot', workspace: 'g1', chat: 'c1', text: 'Yes — continuing normally.' })
       sessions[0]!.setAssistantText('Yes — continuing normally.')
     }
