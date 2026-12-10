@@ -10860,6 +10860,17 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
         // since `validateChannelTurn` won't see a `skippedTurn` for it.
         logger.info(`[channels] ${live.keyId} skip_after_send reason=${JSON.stringify(args.reason)}`)
         live.skipAfterSendTurn = live.turnSeq
+        // The model declared the delivered reply final. A `continue_after_reply: true`
+        // reply left a renewed promise behind; post-send recovery no longer delivers
+        // the closing prose that used to settle it, so settle it here: the reply hands
+        // the turn back, and todo-idle continuation must not reopen the work. A child
+        // this turn started still owes its result, so keep the promise for it.
+        if (!isAwaitingBackgroundChild(live, 'skip_after_send')) {
+          live.promisedWorkOutstandingThisLogicalTurn = false
+          live.statusOutputOutstandingThisLogicalTurn = false
+          live.deliveredOutputsAtRenewal = null
+          live.continueReplyTurn = null
+        }
         return { kind: 'recorded-after-send', keyId: live.keyId }
       }
       live.skippedTurn = { turnSeq: live.turnSeq, reason: args.reason }
