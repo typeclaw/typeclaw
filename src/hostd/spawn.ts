@@ -273,6 +273,24 @@ async function pollForReadiness(timeoutMs: number): Promise<number | null> {
   return null
 }
 
+// The daemon outlives the CLI call that spawns it and serves every later
+// caller, so nothing tied to that one call may travel with it. Spawned in the
+// caller's process group, it dies with whatever ends that group: a closed
+// terminal or a supervisor that kills its job's group. Spawned with the
+// caller's session markers, an agent harness that ran `typeclaw start` counts
+// it as that session's child: omp tags each shell child with
+// OMP_BASH_SESSION=<session>@<pid> and terminates tagged processes when the
+// session ends, and the PI_* values name that session's transcript and tool
+// call. In the field a daemon started from such a session stopped 15s after
+// the session ended and stayed down until the next start.
+const CALLER_SESSION_ENV = ['OMP_BASH_SESSION', 'PI_SESSION_ID', 'PI_SESSION_FILE', 'PI_TOOL_CALL_ID'] as const
+
+function daemonEnv(env: NodeJS.ProcessEnv): Record<string, string | undefined> {
+  const next = { ...env }
+  for (const name of CALLER_SESSION_ENV) delete next[name]
+  return next
+}
+
 async function spawnDaemonDetached(opts: EnsureDaemonOptions): Promise<SpawnAttemptResult> {
   // Bun.spawn() with `stdout: <number>` consumes the file descriptor by
   // dup()-ing it into the child; the parent's handle remains valid until we
@@ -292,7 +310,11 @@ async function spawnDaemonDetached(opts: EnsureDaemonOptions): Promise<SpawnAtte
       stdin: 'ignore',
       stdout: handle.fd,
       stderr: handle.fd,
-      env: { ...process.env },
+      env: daemonEnv(process.env),
+      // Its own session and process group on POSIX. Windows keeps the default:
+      // the escape is from POSIX job control, and the daemon has not been
+      // exercised under Windows detached-process semantics.
+      detached: !isWindows(),
     })
   } catch (error) {
     handle.close().catch(() => {})

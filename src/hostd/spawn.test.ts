@@ -110,6 +110,50 @@ describe('ensureDaemon', () => {
     expect(existsSync(pidfilePath())).toBe(false)
   })
 
+  test('the spawned daemon leaves the caller session: own process group, no caller session markers', async () => {
+    // given: a caller running inside an agent harness session, whose shell
+    // children carry that session's markers next to ordinary configuration
+    if (isWindows()) return
+    const report = join(home, 'daemon-report.json')
+    const cliEntry = join(home, 'fake-cli.ts')
+    await writeFile(
+      cliEntry,
+      [
+        "const pgid = Bun.spawnSync(['ps', '-o', 'pgid=', '-p', String(process.pid)]).stdout.toString().trim()",
+        `await Bun.write(${JSON.stringify(report)}, JSON.stringify({ pid: process.pid, pgid: Number(pgid), env: process.env }))`,
+      ].join('\n'),
+    )
+    const markers = {
+      OMP_BASH_SESSION: 'session-a@4242',
+      PI_SESSION_ID: 'session-a',
+      PI_SESSION_FILE: '/path/to/session.jsonl',
+      PI_TOOL_CALL_ID: 'call-1',
+    }
+    const kept = { TYPECLAW_SPAWN_TEST_KEEP: 'kept' }
+    const saved = Object.fromEntries(Object.keys({ ...markers, ...kept }).map((name) => [name, process.env[name]]))
+    Object.assign(process.env, markers, kept)
+    try {
+      // when: it spawns the host daemon
+      await ensureDaemon({ cliEntry, spawnTimeoutMs: 100 })
+    } finally {
+      for (const [name, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[name]
+        else process.env[name] = value
+      }
+    }
+
+    // then: the daemon leads its own process group and inherits configuration,
+    // but nothing that names the caller's session. A slow child may still be
+    // booting when ensureDaemon gives up on readiness, so wait for its report.
+    const deadline = Date.now() + 10_000
+    while (!existsSync(report) && Date.now() < deadline) await Bun.sleep(50)
+    const seen = JSON.parse(readFileSync(report, 'utf8')) as { pid: number; pgid: number; env: Record<string, string> }
+    expect(seen.pgid).toBe(seen.pid)
+    for (const name of Object.keys(markers)) expect(seen.env[name]).toBeUndefined()
+    expect(seen.env.TYPECLAW_SPAWN_TEST_KEEP).toBe('kept')
+    expect(seen.env.TYPECLAW_HOME).toBe(home)
+  })
+
   test('adopts a live-but-unreachable child instead of spawning a second daemon', async () => {
     // given: a previous spawn left a live child that never bound the socket —
     // simulated by a harmless long-lived process recorded in the pidfile
