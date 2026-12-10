@@ -25,6 +25,7 @@ type FragmentInput = {
 type AppendFragmentOptions = {
   readonly path: string
   readonly where?: FragmentProvenance | undefined
+  readonly whoAccount?: string | undefined
   readonly watermarkEntry?: string | undefined
   readonly onFragmentsAppended?: FragmentsAppendedHook | undefined
   readonly referenceSlugResolver?: ReferenceSlugResolver | undefined
@@ -71,6 +72,7 @@ export async function appendFragment(input: FragmentInput, ctx: ToolContext, opt
   const safeWho = sanitizeProvenanceName(who)
   if (safeWho !== undefined) fragment.who = safeWho
   if (where !== undefined) fragment.where = where
+  if (options.whoAccount !== undefined) fragment.whoAccount = options.whoAccount
   if (input.kind !== undefined) fragment.kind = input.kind
   const watermark = {
     type: 'watermark' as const,

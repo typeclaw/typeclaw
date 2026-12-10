@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import type { SessionOrigin } from '@/agent/session-origin'
+import { TURN_AUTHORS_CUSTOM_TYPE, type TurnAuthor } from '@/channels/turn-authors'
 import type { ToolContext } from '@/plugin'
 import { formatLocalDate } from '@/shared'
 
@@ -49,6 +50,18 @@ async function callExpectingThrow(root: string, input: Partial<AppendInput>): Pr
   } catch (err) {
     return err
   }
+}
+
+function writeTurnTranscript(root: string, authors: TurnAuthor[], name = 'turn.jsonl'): string {
+  const path = join(root, name)
+  const entries = [
+    { type: 'custom', id: 'authors', parentId: null, customType: TURN_AUTHORS_CUSTOM_TYPE, data: { authors } },
+    { type: 'message', id: 'turn', parentId: 'authors', message: { role: 'user', content: 'hi' } },
+    { type: 'message', id: 'reply', parentId: 'turn', message: { role: 'assistant', content: 'ok' } },
+    { type: 'message', id: 'retry', parentId: 'reply', message: { role: 'user', content: 'reminder' } },
+  ]
+  writeFileSync(path, entries.map((entry) => JSON.stringify(entry)).join('\n') + '\n')
+  return path
 }
 
 describe('appendTool', () => {
@@ -389,6 +402,59 @@ describe('appendTool provenance (who/where)', () => {
       who: '홍길동',
       where: { adapter: 'slack-bot', chat: 'C0456', chatName: 'incidents', thread: 'th-1' },
     })
+  })
+
+  test('stamps only the author who wrote the anchored turn, not another valid participant', async () => {
+    // given: Alice and Bob both participate; the anchored turn is Alice's alone
+    const root = tmpRoot()
+    const transcript = writeTurnTranscript(root, [{ adapter: 'slack-bot', authorId: 'U_ALICE' }])
+    const tool = createAppendTool({ transcriptPathProvider: () => transcript })
+
+    // when
+    await tool.execute({ ...baseInput, topic: 'a', entry: 'reply', whoId: 'U_ALICE' }, ctx(root))
+    await tool.execute({ ...baseInput, topic: 'b', entry: 'turn', whoId: 'U_BOB' }, ctx(root))
+    await tool.execute({ ...baseInput, topic: 'c', entry: 'retry', whoId: 'U_ALICE' }, ctx(root))
+
+    // then: the reminder-only retry turn has no author record of its own
+    const fragments = (await readEvents(streamPath(root))).filter((event) => event.type === 'fragment')
+    expect(fragments.map((event) => event.whoAccount)).toEqual(['slack:U_ALICE', undefined, undefined])
+  })
+
+  test('stamps a handed-off author under their own adapter and nothing for a coalesced two-author turn', async () => {
+    // given: a turn from one handed-off Slack author, and a coalesced turn from Alice and Bob
+    const root = tmpRoot()
+    const handoff = writeTurnTranscript(root, [{ adapter: 'slack-bot', authorId: 'U1' }], 'handoff.jsonl')
+    const coalesced = writeTurnTranscript(
+      root,
+      [
+        { adapter: 'slack-bot', authorId: 'U1' },
+        { adapter: 'slack-bot', authorId: 'U2' },
+      ],
+      'coalesced.jsonl',
+    )
+
+    // when
+    await createAppendTool({ transcriptPathProvider: () => handoff }).execute(
+      { ...baseInput, topic: 'a', entry: 'turn', whoId: 'U1' },
+      ctx(root),
+    )
+    await createAppendTool({ transcriptPathProvider: () => coalesced }).execute(
+      { ...baseInput, topic: 'b', entry: 'turn', whoId: 'U1' },
+      ctx(root),
+    )
+
+    // then
+    const fragments = (await readEvents(streamPath(root))).filter((event) => event.type === 'fragment')
+    expect(fragments.map((event) => event.whoAccount)).toEqual(['slack:U1', undefined])
+  })
+
+  test('never stamps a speaker account for a non-channel origin', async () => {
+    const root = tmpRoot()
+    const tool = createAppendTool({ originProvider: () => ({ kind: 'tui', sessionId: 'ses_a' }) })
+
+    await tool.execute({ ...baseInput, whoId: 'U1' }, ctx(root))
+
+    expect((await readEvents(streamPath(root)))[0]!).not.toHaveProperty('whoAccount')
   })
 
   test('omits who and where when neither is supplied (legacy-shaped fragment)', async () => {
