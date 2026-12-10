@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto'
+
 import { createTwoFilesPatch } from 'diff'
 import { z } from 'zod'
 
@@ -12,7 +14,13 @@ const jsonVerdict = z.object({
   summary: z.string().optional(),
   next: z.string().optional(),
 })
-export type ProbeResult = WatchVerdict & { state?: WatchRecord['state']; eventKey?: string }
+export type ProbeResult = WatchVerdict & { state?: WatchRecord['state']; eventKey?: string; items?: string[] }
+// A memory frame (stdout window, stderr tail and markers) stays under the
+// 10,240-byte bash result cap, so display capping never cuts items out of it.
+// The seen-set remembers enough item hashes to skip a re-emitted backlog.
+export const MEMORY_TAIL_BYTES = 8_192
+export const MEMORY_STDERR_BYTES = 1_024
+const MEMORY_SEEN_LIMIT = 2_000
 export function duration(text: string): number {
   const parsed = parseDuration(text)
   if (!parsed.ok) throw new Error(parsed.reason)
@@ -27,8 +35,9 @@ export function parseProbeOutput(
   previous: unknown,
   digest?: string,
 ): ProbeResult {
-  if (!(mode === 'diff' ? code === 0 : [0, 10, 20, 30].includes(code)))
+  if (!(mode === 'judge' ? [0, 10, 20, 30].includes(code) : code === 0))
     throw new Error(`Probe exited ${code}: ${stderr.trim() || stdout.trim()}`)
+  if (mode === 'memory') return parseMemoryItems(stdout, previous)
   if (mode === 'diff') {
     if (!digest || !/^[a-f0-9]{64}$/.test(digest)) throw new Error('Missing full stdout digest')
     const state = { digest, tail: stdout }
@@ -62,5 +71,27 @@ export function parseProbeOutput(
     verdict: code === 0 ? 'quiet' : code === 10 ? 'wake' : 'done',
     summary,
     ...(code >= 20 ? { wake: code === 30 } : {}),
+  }
+}
+
+// Each non-empty stdout line is one item. A line seen on an earlier run is
+// skipped, so a command may re-print its whole backlog without re-ingesting it.
+function parseMemoryItems(stdout: string, previous: unknown): ProbeResult {
+  const prior = z.object({ seen: z.array(z.string()) }).safeParse(previous)
+  const seen = new Set(prior.success ? prior.data.seen : [])
+  const lines = stdout.split('\n')
+  const items: string[] = []
+  for (const line of lines) {
+    const text = line.trim()
+    if (text === '') continue
+    const hash = createHash('sha256').update(text).digest('hex').slice(0, 32)
+    if (seen.has(hash)) continue
+    seen.add(hash)
+    items.push(text)
+  }
+  return {
+    verdict: 'quiet',
+    state: { seen: [...seen].slice(-MEMORY_SEEN_LIMIT) },
+    ...(items.length > 0 ? { items } : {}),
   }
 }

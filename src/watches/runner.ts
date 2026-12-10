@@ -9,6 +9,7 @@ import {
   resetSharedLoopGuardSession,
   type BashSandboxBoundary,
 } from '@/agent/plugin-tools'
+import { SPILLED_TEXT_DETAILS_KEY } from '@/bundled-plugins/tool-result-cap/spill'
 import type { GithubTokenBridge } from '@/channels/github-token-bridge'
 import { CORE_PERMISSIONS, type PermissionService } from '@/permissions'
 import type { HookBus } from '@/plugin'
@@ -18,7 +19,7 @@ import { createWatchGithubCredentialResolver } from './github-credential'
 import { bundledProbes } from './probes'
 import { watchOrigin, withWatchDirectory, type WatchRecord } from './store'
 import type { BundledProbe, BundledProbeContext } from './types'
-import { parseProbeOutput, type ProbeResult } from './verdict'
+import { MEMORY_STDERR_BYTES, MEMORY_TAIL_BYTES, parseProbeOutput, type ProbeResult } from './verdict'
 
 // One pipe consumer hashes every byte while retaining a bounded tail. A
 // second consumer via mkfifo would not work with Git Bash on Windows.
@@ -30,6 +31,24 @@ for await (const chunk of Bun.stdin.stream()) {
   tail = Buffer.concat([tail, chunk.subarray(-8192)]).subarray(-8192)
 }
 process.stdout.write(hash.digest('hex') + '\\n')
+process.stdout.write(tail)
+`)}`
+
+// Memory-mode stdout is cut to its newest MEMORY_TAIL_BYTES on raw bytes,
+// before redaction or display capping can change lengths, and a line the cut
+// split is dropped here rather than guessed at later.
+const memoryCapture = `${shellQuote(process.execPath)} -e ${shellQuote(`
+const max = ${MEMORY_TAIL_BYTES}
+let tail = Buffer.alloc(0)
+for await (const chunk of Bun.stdin.stream()) {
+  tail = Buffer.concat([tail, chunk]).subarray(-(max + 1))
+}
+// Only longer output keeps the extra byte; its first line then began before
+// the window: a cut item, or empty when the extra byte is a newline.
+if (tail.length > max) {
+  const newline = tail.indexOf(10)
+  tail = newline < 0 ? Buffer.alloc(0) : tail.subarray(newline + 1)
+}
 process.stdout.write(tail)
 `)}`
 
@@ -140,11 +159,12 @@ export function createProbeRunner(
             'err=$(mktemp) || exit 1',
             `trap 'rm -f -- "$err"' EXIT`,
             `printf '%s\\n' '${marker}'`,
-            `bash -c ${shellQuote(command)} 2> "$err" | ${w.mode === 'diff' ? diffCapture : 'tail -c 8192'}`,
+            `bash -c ${shellQuote(command)} 2> "$err" | ${w.mode === 'diff' ? diffCapture : w.mode === 'memory' ? memoryCapture : 'tail -c 8192'}`,
             'status=("${PIPESTATUS[@]}")',
             'test "${status[1]}" = 0 || exit 1',
             `printf '\\n%s\\n' '${marker}'`,
-            'tail -c 8192 -- "$err"',
+            // A memory frame must stay under the bash result cap, so its stderr is short.
+            `tail -c ${w.mode === 'memory' ? MEMORY_STDERR_BYTES : 8192} -- "$err"`,
             `printf '\\n%s\\n%s\\n' '${marker}' "\${status[0]}"`,
           ].join('\n'),
       }).find((t) => t.name === 'bash')
@@ -161,11 +181,19 @@ export function createProbeRunner(
         {} as Parameters<typeof bash.execute>[4],
       )
       signal.throwIfAborted()
-      const text = result.content.flatMap((c) => (c.type === 'text' ? [c.text] : [])).join('\n')
-      const [, stdout, stderr, exit] = text.split(marker)
-      const code = Number(exit?.trim().split('\n')[0])
-      if (stdout === undefined || stderr === undefined || !Number.isInteger(code))
-        throw new Error(`Incomplete probe result: ${text.slice(-8192)}`)
+      // Display capping may spill the middle of a long frame; the cap keeps the
+      // complete redacted text in details, so parse that whenever it exists. A
+      // frame cut even there loses its end markers and fails the run instead
+      // of silently dropping records.
+      const retained = isRecord(result.details) ? result.details[SPILLED_TEXT_DETAILS_KEY] : undefined
+      const text = result.content
+        .flatMap((c, i) => {
+          if (c.type !== 'text') return []
+          const full = isRecord(retained) ? retained[i] : undefined
+          return [typeof full === 'string' ? full : c.text]
+        })
+        .join('\n')
+      const { stdout, stderr, code } = parseProbeFrame(text, marker)
       const output = stdout.slice(1, -1)
       const separator = w.mode === 'diff' ? output.indexOf('\n') : -1
       return parseProbeOutput(
@@ -178,4 +206,19 @@ export function createProbeRunner(
       )
     },
   }
+}
+
+// The frame ends with the third marker, a newline, the exit status and a final
+// newline. A frame cut anywhere before that final newline (an empty or partial
+// status included) is incomplete, never a success.
+export function parseProbeFrame(text: string, marker: string): { stdout: string; stderr: string; code: number } {
+  const [, stdout, stderr, exit] = text.split(marker)
+  const status = exit === undefined ? null : /^\n(\d+)\n/.exec(exit)
+  if (stdout === undefined || stderr === undefined || status === null)
+    throw new Error(`Incomplete probe result: ${text.slice(-8192)}`)
+  return { stdout, stderr, code: Number(status[1]) }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null
 }

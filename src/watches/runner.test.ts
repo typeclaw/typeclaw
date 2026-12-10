@@ -4,13 +4,16 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import githubCliAuth from '@/bundled-plugins/github-cli-auth'
+import secretRedaction from '@/bundled-plugins/secret-redaction'
+import toolResultCap, { toolResultCapConfigSchema } from '@/bundled-plugins/tool-result-cap'
 import { createGithubTokenBridge } from '@/channels/github-token-bridge'
 import { createPermissionService } from '@/permissions'
 import { createHookBus } from '@/plugin'
 import { buildSandboxedCommand, shellQuote } from '@/sandbox'
 
-import { createProbeRunner, ProbeRegistry } from './runner'
+import { createProbeRunner, parseProbeFrame, ProbeRegistry } from './runner'
 import type { WatchRecord } from './store'
+import { MEMORY_TAIL_BYTES } from './verdict'
 
 const id = crypto.randomUUID()
 const w: WatchRecord = {
@@ -258,4 +261,115 @@ test('polls deny a process PAT to a member, allow an entitled owner, and retain 
     else process.env.GH_TOKEN = saved
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test.skipIf(!Bun.which('bash'))('memory probes keep whole items under the default bash result cap', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'watch-memory-'))
+  try {
+    // given: the real wrapper with the default result cap; only the sandbox
+    // process boundary is replaced so this runs on dev machines too
+    const hooks = createHookBus(),
+      permissions = createPermissionService()
+    const cap = await toolResultCap.plugin({
+      name: 'tool-result-cap',
+      version: undefined,
+      config: toolResultCapConfigSchema.parse(undefined),
+      agentDir: dir,
+      logger: console,
+      permissions,
+      github: createGithubTokenBridge(),
+      spawnSubagent: async () => {},
+    } as never)
+    hooks.registerAll('tool-result-cap', dir, console, cap.hooks!)
+    const runner = createProbeRunner(dir, permissions, () => hooks, createGithubTokenBridge(), new ProbeRegistry(), {
+      ensureAvailable: async () => {},
+      resolveProcStrategy: async () => ({ strategy: 'proc-bind' }),
+      resolveRuntime: async () => ({ env: {}, mounts: [] }),
+      buildCommand: (command, options) => ({ ...buildSandboxedCommand(command, options), commandString: command }),
+    })
+    // Prints `count` lines of exactly `width` bytes, newline included.
+    const items = async (count: number, width: number) => {
+      const command = `for ((i=0;i<${count};i++)); do printf '%0${width - 1}d\\n' "$i"; done`
+      const result = await runner.run({ ...w, mode: 'memory', probe: { command } }, new AbortController().signal)
+      return result.items ?? []
+    }
+
+    // when / then: well over 10 KiB, cut mid-line
+    const midLine = await items(200, 100)
+    expect(midLine).toHaveLength(Math.floor(MEMORY_TAIL_BYTES / 100))
+    expect(midLine.every((item) => /^\d{99}$/.test(item))).toBe(true)
+    expect(midLine.at(-1)).toBe('199'.padStart(99, '0'))
+
+    // when / then: cut exactly on a line boundary keeps every line in the window
+    const aligned = await items(200, 64)
+    expect(aligned).toHaveLength(MEMORY_TAIL_BYTES / 64)
+    expect(aligned[0]).toBe(String(200 - MEMORY_TAIL_BYTES / 64).padStart(63, '0'))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test.skipIf(!Bun.which('bash'))(
+  'memory probes parse the complete redacted frame even when redaction pushes it past the display cap',
+  async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'watch-memory-redact-'))
+    try {
+      const runnerWith = async (capConfig: unknown) => {
+        const hooks = createHookBus(),
+          permissions = createPermissionService()
+        const pluginCtx = (name: string, config: unknown) =>
+          ({
+            name,
+            version: undefined,
+            config,
+            agentDir: dir,
+            logger: console,
+            permissions,
+            github: createGithubTokenBridge(),
+            spawnSubagent: async () => {},
+          }) as never
+        // Production order: redaction rewrites the result before the cap sees it.
+        const redaction = await secretRedaction.plugin(pluginCtx('secret-redaction', undefined))
+        hooks.registerAll('secret-redaction', dir, console, redaction.hooks!)
+        const cap = await toolResultCap.plugin(pluginCtx('tool-result-cap', toolResultCapConfigSchema.parse(capConfig)))
+        hooks.registerAll('tool-result-cap', dir, console, cap.hooks!)
+        return createProbeRunner(dir, permissions, () => hooks, createGithubTokenBridge(), new ProbeRegistry(), {
+          ensureAvailable: async () => {},
+          resolveProcStrategy: async () => ({ strategy: 'proc-bind' }),
+          resolveRuntime: async () => ({ env: {}, mounts: [] }),
+          buildCommand: (command, options) => ({ ...buildSandboxedCommand(command, options), commandString: command }),
+        })
+      }
+      // Every 64-byte line carries an access key ID, which redaction replaces
+      // with a longer placeholder; stderr is filled too.
+      const command = `for ((i=0;i<300;i++)); do printf 'item %04d AKIAIOSFODNN7EXAMPLE %032d\\n' "$i" 0; done; for ((i=0;i<40;i++)); do echo AKIAIOSFODNN7EXAMPLE >&2; done`
+      const memory = { ...w, mode: 'memory' as const, probe: { command } }
+
+      // when / then: the default cap spills the display copy, yet every whole item is parsed
+      const items = (await (await runnerWith(undefined)).run(memory, new AbortController().signal)).items ?? []
+      expect(items).toHaveLength(MEMORY_TAIL_BYTES / 64)
+      expect(items.at(-1)).toStartWith('item 0299 ')
+      expect(items.every((item) => /^item \d{4} /.test(item))).toBe(true)
+
+      // when / then: a cap lower than the frame fails the run rather than dropping records
+      await expect(
+        (await runnerWith({ textMaxBytes: 8192 })).run(memory, new AbortController().signal),
+      ).rejects.toThrow()
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  },
+)
+
+test('a frame cut before its exit status and final newline is incomplete, never a success', () => {
+  const m = 'MARK'
+  const full = `${m}\nitem\n${m}\nwarn\n${m}\n7\n`
+  expect(parseProbeFrame(full, m)).toEqual({ stdout: '\nitem\n', stderr: '\nwarn\n', code: 7 })
+  // Clipped right after the third marker, inside the status, or before the final newline.
+  for (const cut of [
+    `${m}\nitem\n${m}\nwarn\n${m}`,
+    `${m}\nitem\n${m}\nwarn\n${m}\n`,
+    `${m}\nitem\n${m}\nwarn\n${m}\n7`,
+  ])
+    expect(() => parseProbeFrame(cut, m)).toThrow('Incomplete probe result')
 })
