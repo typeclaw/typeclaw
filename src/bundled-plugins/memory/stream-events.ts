@@ -69,6 +69,11 @@ export const fragmentEventSchema = z
     // line clearly owns the evidence — a single logger run spans many speakers,
     // so this is per-fragment, never stamped from the spawn-time origin.
     who: z.string().min(1).optional(),
+    // The speaker's platform account as `<adapter namespace>:<authorId>`.
+    // Runtime-stamped only after the model's `whoId` matched an author the
+    // channel origin has seen, so a model cannot invent an account. Human/bot
+    // records derive their linked accounts from it.
+    whoAccount: z.string().min(1).optional(),
     // WHERE the evidence happened. Runtime-stamped from the session origin.
     where: fragmentProvenanceSchema.optional(),
   })

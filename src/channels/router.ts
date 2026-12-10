@@ -140,6 +140,7 @@ import {
   type SessionSearchArgs,
   type SessionSearchTarget,
 } from './session-search'
+import { TURN_AUTHORS_CUSTOM_TYPE, turnAuthorsData } from './turn-authors'
 import type {
   ChannelHistoryMessage,
   ChannelKey,
@@ -6517,6 +6518,12 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
               }
             })
           : undefined
+        if (batch.length > 0) {
+          live.session.sessionManager.appendCustomEntry(
+            TURN_AUTHORS_CUSTOM_TYPE,
+            turnAuthorsData(batch, live.key.adapter),
+          )
+        }
         try {
           const result = await promptPersistentTurnWithFallback({
             beforeResume: watch ? assertDispatch : undefined,

@@ -4,6 +4,8 @@ import { dirname } from 'node:path'
 import { z } from 'zod'
 
 import type { SessionOrigin } from '@/agent/session-origin'
+import { adapterNamespace } from '@/channels/adapter-namespace'
+import { turnAuthorsForEntry } from '@/channels/turn-authors'
 import { defineTool } from '@/plugin'
 import { formatLocalDate } from '@/shared'
 
@@ -67,11 +69,26 @@ export function provenanceFromOrigin(origin: SessionOrigin | undefined): Fragmen
   return where
 }
 
+// Stamps an account only when the turn the anchor entry belongs to had exactly
+// one inbound author, as recorded by the router, and `whoId` is that author.
+// A coalesced multi-author turn shares one anchor, so its evidence cannot be
+// attributed to one account and gets no stamp.
+export async function anchoredSpeakerAccount(
+  transcriptPath: string | undefined,
+  entryId: string,
+  whoId: string | undefined,
+): Promise<string | undefined> {
+  if (whoId === undefined || transcriptPath === undefined) return undefined
+  const authors = turnAuthorsForEntry(await readTranscriptEntries(transcriptPath), transcriptEntryId(entryId))
+  const only = authors.length === 1 ? authors[0] : undefined
+  return only?.authorId === whoId ? `${adapterNamespace(only.adapter)}:${only.authorId}` : undefined
+}
+
 export function createAppendTool(options: CreateAppendToolOptions = {}) {
   const { onFragmentsAppended, originProvider, referenceSlugResolver, transcriptPathProvider } = options
   return defineTool({
     description:
-      "Append a memory fragment to today's JSONL daily stream and advance the watermark. The runtime serializes your call into a JSON line and chooses the filename — do not emit raw JSON and do not pass a path. `topic`/`body` are the fragment's substance; `source` is the parent session id; `entry` is the transcript-entry-id this fragment anchors to; `latestEntryId` is the latest transcript-entry-id you evaluated in this run (advances the watermark, may equal `entry` or be later). `references` may ONLY contain slugs returned by `store_reference` (it returns the slug it wrote) — never topic ids, PR names, stream paths, or invented labels; unknown slugs are dropped. `who` is the display name/handle of the person the fragment's evidence is attributable to — set it ONLY when one transcript speaker clearly owns the evidence; omit it when the fact is the user's own, spans multiple speakers, or is not attributable. The channel/room/platform (`where`) is stamped automatically from the session origin — do not pass it and do not restate it in the body. Refuses content with recognized credential patterns and refuses byte-equivalent topic+body within the same daily stream.",
+      "Append a memory fragment to today's JSONL daily stream and advance the watermark. The runtime serializes your call into a JSON line and chooses the filename — do not emit raw JSON and do not pass a path. `topic`/`body` are the fragment's substance; `source` is the parent session id; `entry` is the transcript-entry-id this fragment anchors to; `latestEntryId` is the latest transcript-entry-id you evaluated in this run (advances the watermark, may equal `entry` or be later). `references` may ONLY contain slugs returned by `store_reference` (it returns the slug it wrote) — never topic ids, PR names, stream paths, or invented labels; unknown slugs are dropped. `who` is the display name/handle of the person the fragment's evidence is attributable to — set it ONLY when one transcript speaker clearly owns the evidence; omit it when the fact is the user's own, spans multiple speakers, or is not attributable. `whoId` is that speaker's author id from the Conversation context participant list; the runtime keeps it only when that author wrote the anchored turn. The channel/room/platform (`where`) is stamped automatically from the session origin — do not pass it and do not restate it in the body. Refuses content with recognized credential patterns and refuses byte-equivalent topic+body within the same daily stream.",
     parameters: z.object({
       topic: z.string().min(1),
       body: z.string().min(1),
@@ -80,15 +97,16 @@ export function createAppendTool(options: CreateAppendToolOptions = {}) {
       latestEntryId: z.string().min(1),
       references: z.array(z.string()).optional(),
       who: z.string().min(1).optional(),
+      whoId: z.string().min(1).optional(),
     }),
     // None of these is a local path — topic/body are prose, the rest are session/
     // entry/reference ids. The runtime chooses the stream filename; the tool never
     // opens a caller path. Declared so a body carrying "/" or a slug/id that
     // collides with an agent-root dir name is not misread as a file operand.
     fileOperands: {
-      nonFile: ['topic', 'body', 'source', 'entry', 'latestEntryId', 'references', 'who'],
+      nonFile: ['topic', 'body', 'source', 'entry', 'latestEntryId', 'references', 'who', 'whoId'],
     },
-    async execute({ topic, body, source, entry, latestEntryId, references, who }, ctx) {
+    async execute({ topic, body, source, entry, latestEntryId, references, who, whoId }, ctx) {
       options.validateCheckpoint?.(source, latestEntryId, entry)
       const finishWrite = options.beginWrite?.()
       try {
@@ -108,6 +126,7 @@ export function createAppendTool(options: CreateAppendToolOptions = {}) {
         const { fragment, watermark } = await appendFragment({ topic, body, source, entry, references, who }, ctx, {
           path: streamPath,
           where,
+          whoAccount: await anchoredSpeakerAccount(transcriptPath, entry, whoId),
           watermarkEntry: deferred ? undefined : latestEntryId,
           onFragmentsAppended,
           referenceSlugResolver,
@@ -131,18 +150,14 @@ export function createAppendTool(options: CreateAppendToolOptions = {}) {
 
 const OPERATIONAL_INCIDENT_MARKER = 'TYPECLAW_OPERATIONAL_INCIDENT '
 
-export async function anchorBelongsToOperationalIncident(
-  transcriptPath: string,
-  entryId: string,
-  latestEntryId = entryId,
-): Promise<boolean> {
+async function readTranscriptEntries(transcriptPath: string): Promise<unknown[]> {
   let raw: string
   try {
     raw = await readFile(transcriptPath, 'utf8')
   } catch {
-    return false
+    return []
   }
-  const entries = raw
+  return raw
     .split('\n')
     .filter((line) => line.length > 0)
     .flatMap((line): unknown[] => {
@@ -152,6 +167,14 @@ export async function anchorBelongsToOperationalIncident(
         return []
       }
     })
+}
+
+export async function anchorBelongsToOperationalIncident(
+  transcriptPath: string,
+  entryId: string,
+  latestEntryId = entryId,
+): Promise<boolean> {
+  const entries = await readTranscriptEntries(transcriptPath)
   const anchorIndex = entries.findIndex((entry) => entryIdOf(entry) === entryId)
   const latestIndex = entries.findIndex((entry) => entryIdOf(entry) === transcriptEntryId(latestEntryId))
   if (anchorIndex < 0 || latestIndex < anchorIndex) return false

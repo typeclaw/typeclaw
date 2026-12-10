@@ -1463,7 +1463,7 @@ describe('channel manager — reload detects missing tokens and stops adapter', 
       },
       abort: async () => {},
       agent: { streamFunction: () => undefined, abort: () => {} },
-      sessionManager: { getLeafEntry: () => undefined },
+      sessionManager: { getLeafEntry: () => undefined, appendCustomEntry: () => 'custom' },
       subscribe: () => () => {},
     } as unknown as AgentSession
     const mgr = createChannelManager({
@@ -1541,7 +1541,7 @@ describe('channel manager — reload detects missing tokens and stops adapter', 
       prompt: () => turn.promise,
       abort: async () => turn.resolve(),
       agent: { streamFunction: () => undefined, abort: () => {} },
-      sessionManager: { getLeafEntry: () => undefined },
+      sessionManager: { getLeafEntry: () => undefined, appendCustomEntry: () => 'custom' },
       subscribe: () => () => {},
     } as unknown as AgentSession
     const mgr = createChannelManager({

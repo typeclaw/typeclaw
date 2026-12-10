@@ -5,9 +5,24 @@ export type ShardFrontmatter = {
   days: number
   lastReinforced: string
   tags?: string[]
+  // Runtime-derived for human/bot records: `<namespace>:<authorId>` accounts
+  // backed by cited fragments spoken from that account. Never model-authored.
+  accounts?: string[]
 }
 
-export type ShardKind = 'belief' | 'procedure' | 'environmental-incident'
+export const SHARD_KINDS = ['belief', 'procedure', 'environmental-incident', 'human', 'bot'] as const
+export type ShardKind = (typeof SHARD_KINDS)[number]
+
+export function isShardKind(value: string): value is ShardKind {
+  return (SHARD_KINDS as readonly string[]).includes(value)
+}
+
+export function isPersonKind(kind: ShardKind | undefined): boolean {
+  return kind === 'human' || kind === 'bot'
+}
+
+const LIST_FIELDS = ['tags', 'accounts'] as const
+type ListField = (typeof LIST_FIELDS)[number]
 
 const DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/
 
@@ -51,7 +66,7 @@ function parseFrontmatterBlock(text: string): ShardFrontmatter {
     const key = line.slice(0, colonIndex).trim()
     const rest = line.slice(colonIndex + 1).trim()
 
-    if (key === 'tags') {
+    if ((LIST_FIELDS as readonly string[]).includes(key)) {
       if (rest === '') {
         const listItems: string[] = []
         i++
@@ -61,22 +76,18 @@ function parseFrontmatterBlock(text: string): ShardFrontmatter {
           listItems.push(listLine.slice(4).trim())
           i++
         }
-        values.tags = listItems
+        values[key] = listItems
         continue
       } else if (rest.startsWith('[') && rest.endsWith(']')) {
-        values.tags = rest
+        values[key] = rest
           .slice(1, -1)
           .split(',')
           .map((s) => s.trim())
           .filter(Boolean)
         i++
         continue
-      } else if (rest === '[]') {
-        values.tags = []
-        i++
-        continue
       } else {
-        throw new Error(`frontmatter field 'tags': expected array, got '${rest}'`)
+        throw new Error(`frontmatter field '${key}': expected array, got '${rest}'`)
       }
     }
 
@@ -116,21 +127,19 @@ function parseFrontmatterBlock(text: string): ShardFrontmatter {
 
   const kind = values.kind ?? 'belief'
   const result: ShardFrontmatter = { heading, kind: kind as ShardKind, cites, days, lastReinforced }
-  if ('tags' in values) {
-    result.tags = values.tags as string[]
+  for (const field of LIST_FIELDS) {
+    if (field in values) result[field] = values[field] as string[]
   }
 
   return result
 }
 
 const FRONTMATTER_PARSERS: {
-  [K in keyof Required<Omit<ShardFrontmatter, 'tags'>>]: (value: string) => unknown
+  [K in keyof Required<Omit<ShardFrontmatter, ListField>>]: (value: string) => unknown
 } = {
   heading: (v) => v,
   kind: (v) => {
-    if (v !== 'belief' && v !== 'procedure' && v !== 'environmental-incident') {
-      throw new Error(`expected belief, procedure, or environmental-incident, got '${v}'`)
-    }
+    if (!isShardKind(v)) throw new Error(`expected one of ${SHARD_KINDS.join(', ')}, got '${v}'`)
     return v
   },
   cites: parseNonNegativeInt,
@@ -154,12 +163,9 @@ export function renderShard(frontmatter: ShardFrontmatter, body: string): string
   lines.push(`cites: ${frontmatter.cites}`)
   lines.push(`days: ${frontmatter.days}`)
   lines.push(`lastReinforced: ${frontmatter.lastReinforced}`)
-  if (frontmatter.tags !== undefined) {
-    if (frontmatter.tags.length === 0) {
-      lines.push('tags: []')
-    } else {
-      lines.push(`tags: [${frontmatter.tags.join(', ')}]`)
-    }
+  for (const field of LIST_FIELDS) {
+    const values = frontmatter[field]
+    if (values !== undefined) lines.push(`${field}: [${values.join(', ')}]`)
   }
   lines.push('---')
   lines.push(body)

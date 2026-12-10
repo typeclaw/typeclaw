@@ -466,6 +466,7 @@ class ParentSession {
     getEntry: () => this.leaf,
     getBranch: () => (this.leaf ? [this.leaf] : []),
     appendMessage: () => 'appended',
+    appendCustomEntry: () => 'custom',
   }
   // A model that already delivered its result ends a completion check silent.
   completionChecks: string[] = []
