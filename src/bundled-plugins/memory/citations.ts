@@ -15,7 +15,11 @@ export const acceptedPrefixes = ['streams', 'memory'] as const
 
 // Single alternation keeps line and global parsing on the same transitional
 // prefix set while dropping the prefix from the public Citation shape.
-const CITATION_LINE = /^[\s-]*(streams|memory)\/(\d{4}-\d{2}-\d{2})#([\w-]+)\s*$/im
+// An optional `<namespace>:<authorId>` prefix marks a human/bot record's account
+// evidence line; the citation after it counts like any other.
+const CITATION_LINE = /^[\s-]*(?:[\w.-]+:\S+\s+)?(streams|memory)\/(\d{4}-\d{2}-\d{2})#([\w-]+)\s*$/im
+
+const ACCOUNT_EVIDENCE_LINE = /^[\s-]*([\w.-]+:\S+)\s+(?:streams|memory)\/(\d{4}-\d{2}-\d{2})#([\w-]+)\s*$/
 
 const CITATION_LINE_GLOBAL = /(streams|memory)\/(\d{4}-\d{2}-\d{2})#([\w-]+)/g
 
@@ -83,23 +87,28 @@ function collapseBlankRuns(lines: string[]): string[] {
 // fragment can't surface as a hook for the current "uses pnpm" belief.
 // `parseCitations` stays section-blind for GC; this is the status-aware view.
 // Citations before any heading count as active (legacy shards had no section).
-const SECTION_HEADING = /^[\s-]*(fragments|superseded)\s*:\s*$/i
+const SECTION_HEADING = /^[\s-]*(fragments|superseded|accounts)\s*:\s*$/i
 
 export type SectionedCitations = { active: Set<string>; superseded: Set<string> }
 
 export type SectionedCitationRefs = { active: Citation[]; superseded: Citation[] }
 
+// `accounts:` citations are identity evidence only: GC and the citation-superset
+// check still see them (parseCitations is section-blind), but they never make a
+// fragment active for retrieval, so they cannot revive superseded facts.
 export function splitCitationRefsBySection(body: string): SectionedCitationRefs {
   const active = new Map<string, Citation>()
   const superseded = new Map<string, Citation>()
-  let current: 'active' | 'superseded' = 'active'
+  let current: 'active' | 'superseded' | 'accounts' = 'active'
 
   for (const line of body.split('\n')) {
     const heading = SECTION_HEADING.exec(line)
     if (heading !== null) {
-      current = heading[1]!.toLowerCase() === 'superseded' ? 'superseded' : 'active'
+      const section = heading[1]!.toLowerCase()
+      current = section === 'superseded' ? 'superseded' : section === 'accounts' ? 'accounts' : 'active'
       continue
     }
+    if (current === 'accounts') continue
     const match = CITATION_LINE.exec(line)
     if (match === null) continue
     const citation = { date: match[2]!, fragmentId: match[3]! }
@@ -112,6 +121,29 @@ export function splitCitationRefsBySection(body: string): SectionedCitationRefs 
     if (activeIds.has(citation.fragmentId)) superseded.delete(canonical)
   }
   return { active: [...active.values()], superseded: [...superseded.values()] }
+}
+
+export type AccountEvidence = { account: string; citation: Citation }
+
+export function parseAccountEvidence(body: string): AccountEvidence[] {
+  return body.split('\n').flatMap((line) => {
+    const match = ACCOUNT_EVIDENCE_LINE.exec(line)
+    return match === null ? [] : [{ account: match[1]!, citation: { date: match[2]!, fragmentId: match[3]! } }]
+  })
+}
+
+// Turns account evidence lines that `keep` rejects into plain citations, so a
+// rejected account association leaves the body while its fragment stays cited.
+export function stripRejectedAccountLabels(body: string, keep: (evidence: AccountEvidence) => boolean): string {
+  return body
+    .split('\n')
+    .map((line) => {
+      const match = ACCOUNT_EVIDENCE_LINE.exec(line)
+      if (match === null) return line
+      const evidence = { account: match[1]!, citation: { date: match[2]!, fragmentId: match[3]! } }
+      return keep(evidence) ? line : `- ${formatCitation(evidence.citation.date, evidence.citation.fragmentId)}`
+    })
+    .join('\n')
 }
 
 export function splitCitationsBySection(body: string): SectionedCitations {

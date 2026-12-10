@@ -4,6 +4,7 @@ import {
   formatCitation,
   isCitationLine,
   normalizeCitation,
+  parseAccountEvidence,
   parseCitations,
   splitCitationsBySection,
   splitCitationRefsBySection,
@@ -195,6 +196,47 @@ describe('splitCitationsBySection', () => {
 
     expect(all.get('2026-05-21')).toEqual(new Set([ID_B]))
     expect(all.get('2026-05-20')).toEqual(new Set([ID_A]))
+  })
+})
+
+describe('parseAccountEvidence', () => {
+  test('reads account evidence lines as identity-only citations that embeddings skip', () => {
+    // given
+    const body = [
+      '지수가 결제 마이그레이션을 맡고 있다.',
+      '',
+      'accounts:',
+      '- slack:U1 streams/2026-06-10#f-a',
+      '- kakaotalk:42 streams/2026-06-11#f-b',
+      '',
+      'superseded:',
+      '- streams/2026-06-09#f-old',
+    ].join('\n')
+
+    // when / then
+    expect(parseAccountEvidence(body)).toEqual([
+      { account: 'slack:U1', citation: { date: '2026-06-10', fragmentId: 'f-a' } },
+      { account: 'kakaotalk:42', citation: { date: '2026-06-11', fragmentId: 'f-b' } },
+    ])
+    expect(parseCitations(body).get('2026-06-10')).toEqual(new Set(['f-a']))
+    expect(splitCitationsBySection(body).active).toEqual(new Set())
+    expect(stripCitationLines(body)).toBe('지수가 결제 마이그레이션을 맡고 있다.')
+  })
+})
+
+describe('splitCitationsBySection with accounts', () => {
+  test('an account citation never revives a superseded fragment', () => {
+    const body = [
+      'New role.',
+      '',
+      'superseded:',
+      '- streams/2026-06-09#f-old',
+      '',
+      'accounts:',
+      '- slack:U1 streams/2026-06-09#f-old',
+    ].join('\n')
+
+    expect(splitCitationsBySection(body)).toEqual({ active: new Set(), superseded: new Set(['f-old']) })
   })
 })
 
