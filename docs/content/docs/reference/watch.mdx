@@ -14,7 +14,7 @@ Use `watch` when the question is â€œhas anything happened that needs attention?â
 }
 ```
 
-`create` returns an `id`. `list` shows watches in the caller's conversation (all watches for the owner). Use `cancel` with an `id` to stop a live watch or `rearm` to resume a paused one. `create` and `rearm` require `watch.create`, granted by default to owner, trusted and member. Deadlines are relative durations, default 14 days, maximum 30 days.
+`create` returns an `id`. `list` shows watches in the caller's conversation (all watches for the owner), with each watch's `mode` and, for watches a cron job created, `createdByJob`. Use `extend` with an `id` and a `deadline` to give a live watch a new deadline without resetting its cursor or state. Use `cancel` with an `id` to stop a live watch or `rearm` to resume a paused one. `create` and `rearm` require `watch.create`, granted by default to owner, trusted and member. Deadlines are relative durations, default 14 days, maximum 30 days.
 
 **Judge mode** (default): exit `0` for quiet, `10` to wake, `20` to finish silently or `30` to finish and wake. Stdout supplies the summary; alternatively end stdout with JSON such as `{"verdict":"wake","summary":"Export needs credentials","next":"15m"}`. A JSON `done` verdict ends silently unless it includes `"wake":true`. Deadline expiry always sends a final reminder. Other exits are failures. A command can specify `cwd`. Make side effects idempotent: execution is at least once, not exactly once.
 
@@ -23,6 +23,20 @@ Use `watch` when the question is â€œhas anything happened that needs attention?â
 A still-linked watch wakes on completion even for exit `20` or a JSON `done` without `"wake":true`. Cancelling it from another conversation sends a final reminder to its original target. Cancelling in the target conversation is quiet.
 
 **Diff mode**: set `"mode":"diff"` for a command whose stable stdout is the state of interest. The first successful output establishes a baseline; subsequent changes wake with a unified diff. Do not use diff for multi-step statuses where most transitions require no action.
+
+**Memory mode**: set `"mode":"memory"` to feed a source into long-term memory instead of waking anyone. The command exits `0` and prints one item per stdout line, such as new emails, posts, or notifications since `TYPECLAW_WATCH_LAST_RUN_AT`. Lines already printed on an earlier run are skipped, so a command may re-print its backlog; each run reads the newest 8 KiB of stdout (about 50 short items) as whole lines, so print only new or recent items. With `experimental.aggressiveMemory` on, new items are batched and distilled into `ambient` memory fragments; with it off they are dropped. A memory watch never wakes the agent, including on repeated failures or expiry, so it cannot be linked to a todo with `waitsFor`, and bundled probes cannot use this mode. For memory watches `TYPECLAW_WATCH_LAST_RUN_AT` is the start of the last successful run, so a failed run is retried from the same point. Memory watches are not polled while `experimental.aggressiveMemory` is off; they stay listed and resume when it is turned back on. If `tool-result-cap.textMaxBytes` is set below about 10 KiB, a full memory frame no longer fits and the run fails instead of dropping items. Distilled facts enter the agent's shared memory and can be recalled in other conversations, whatever permission the probe needed to read its source; filter out private items in the command, or feed a source everyone who talks to the agent may know about.
+
+```json
+{
+  "action": "create",
+  "description": "Release notes",
+  "mode": "memory",
+  "probe": {
+    "command": "set -o pipefail; curl -fsS https://example.com/feed.json | jq -r '.items[] | \"\\(.date) \\(.title)\"'"
+  },
+  "deadline": "30d"
+}
+```
 
 ## GitHub follow-up
 
