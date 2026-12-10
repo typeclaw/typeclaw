@@ -306,6 +306,32 @@ export type ChannelMessageObservedEvent = {
   readonly event: SlackObservedMessage
 }
 
+// Messages the router admitted and observed but that will never reach a turn:
+// evicted from the bounded context buffer, or still buffered at session
+// teardown. Every adapter, best-effort and fire-and-forget like
+// `channel.message.observed`; never awaited by routing.
+export type ChannelUnreadMessage = {
+  readonly authorId: string
+  readonly authorName: string
+  readonly authorIsBot: boolean
+  readonly text: string
+  readonly ts: number
+  readonly receivedAt: number
+}
+
+export type ChannelMessageUnreadEvent = {
+  readonly adapter: string
+  readonly workspace: string
+  readonly workspaceName?: string
+  readonly chat: string
+  readonly chatName?: string
+  readonly thread: string | null
+  // Set for threads that are their own chat (Discord): the room they belong to.
+  readonly parentChat?: string
+  readonly parentChatName?: string
+  readonly messages: readonly ChannelUnreadMessage[]
+}
+
 // Last-mile text transform for trusted, in-process plugins; not a delivery gate.
 // Only text can be replaced. Invalid/empty results, errors and timeouts retain
 // the previous text. An attachment-only send cannot acquire a caption.
@@ -339,6 +365,7 @@ export type Hooks = {
   'tool.before'?: (event: ToolBeforeEvent, ctx: HookContext) => Promise<ToolBeforeResult> | ToolBeforeResult
   'tool.after'?: (event: ToolAfterEvent, ctx: HookContext) => Promise<void> | void
   'channel.message.observed'?: (event: ChannelMessageObservedEvent, ctx: HookContext) => Promise<void> | void
+  'channel.message.unread'?: (event: ChannelMessageUnreadEvent, ctx: HookContext) => Promise<void> | void
   'channel.outbound.before'?: (
     event: ChannelOutboundBeforeEvent,
     ctx: HookContext,

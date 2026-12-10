@@ -1,5 +1,6 @@
 import type {
   ChannelMessageObservedEvent,
+  ChannelMessageUnreadEvent,
   ChannelOutboundBeforeEvent,
   HookContext,
   Hooks,
@@ -68,6 +69,7 @@ export type HookBus = {
   runSessionTurnStart: (event: SessionTurnStartEvent) => Promise<void>
   runSessionTurnEnd: (event: SessionTurnEndEvent) => Promise<void>
   runChannelMessageObserved: (event: ChannelMessageObservedEvent) => void
+  runChannelMessageUnread: (event: ChannelMessageUnreadEvent) => void
   runChannelOutboundBefore: (event: ChannelOutboundBeforeEvent) => Promise<{ text: string }>
   runToolBefore: (
     event: ToolBeforeEvent,
@@ -112,6 +114,7 @@ type Registries = {
   'tool.before': Array<RegisteredHook<'tool.before'> | { pluginName: string; guardOwner: true; logger: PluginLogger }>
   'tool.after': RegisteredHook<'tool.after'>[]
   'channel.message.observed': RegisteredHook<'channel.message.observed'>[]
+  'channel.message.unread': RegisteredHook<'channel.message.unread'>[]
   'channel.outbound.before': RegisteredHook<'channel.outbound.before'>[]
 }
 
@@ -131,6 +134,7 @@ export function createHookBus(options: CreateHookBusOptions = {}): HookBus {
     'tool.before': [],
     'tool.after': [],
     'channel.message.observed': [],
+    'channel.message.unread': [],
     'channel.outbound.before': [],
   }
 
@@ -156,6 +160,9 @@ export function createHookBus(options: CreateHookBusOptions = {}): HookBus {
       if (hooks['channel.message.observed']) {
         r['channel.message.observed'].push({ ...base, handler: hooks['channel.message.observed'] })
       }
+      if (hooks['channel.message.unread']) {
+        r['channel.message.unread'].push({ ...base, handler: hooks['channel.message.unread'] })
+      }
       if (hooks['channel.outbound.before']) {
         r['channel.outbound.before'].push({ ...base, handler: hooks['channel.outbound.before'] })
       }
@@ -171,6 +178,7 @@ export function createHookBus(options: CreateHookBusOptions = {}): HookBus {
       r['tool.before'] = r['tool.before'].filter((h) => h.pluginName !== pluginName)
       r['tool.after'] = r['tool.after'].filter((h) => h.pluginName !== pluginName)
       r['channel.message.observed'] = r['channel.message.observed'].filter((h) => h.pluginName !== pluginName)
+      r['channel.message.unread'] = r['channel.message.unread'].filter((h) => h.pluginName !== pluginName)
       r['channel.outbound.before'] = r['channel.outbound.before'].filter((h) => h.pluginName !== pluginName)
     },
 
@@ -318,6 +326,28 @@ export function createHookBus(options: CreateHookBusOptions = {}): HookBus {
       }
     },
 
+    runChannelMessageUnread(event) {
+      const regs = r['channel.message.unread']
+      if (regs.length === 0) return
+      let snapshot: ChannelMessageUnreadEvent
+      try {
+        snapshot = deepFreeze(structuredClone(event))
+      } catch {
+        for (const reg of regs) reportChannelHookFailure(reg, 'channel.message.unread', 'snapshot failed')
+        return
+      }
+      for (const reg of regs) {
+        queueMicrotask(() => {
+          void runChannelHandler(
+            reg,
+            'channel.message.unread',
+            () => reg.handler(snapshot, ctx(reg)),
+            observedHandlerTimeoutMs,
+          )
+        })
+      }
+    },
+
     async runChannelOutboundBefore(event) {
       const regs = r['channel.outbound.before']
       if (regs.length === 0) return { text: event.text }
@@ -369,9 +399,11 @@ function reportHookError(reg: { logger: PluginLogger }, hook: keyof Hooks, err: 
   reg.logger.error(`hook ${hook} threw: ${message}`)
 }
 
+type ChannelHookName = 'channel.message.observed' | 'channel.message.unread' | 'channel.outbound.before'
+
 function reportChannelHookFailure(
   reg: { pluginName: string; logger: PluginLogger },
-  hook: 'channel.message.observed' | 'channel.outbound.before',
+  hook: ChannelHookName,
   kind: string,
 ): void {
   try {
@@ -384,7 +416,7 @@ function reportChannelHookFailure(
 
 function runChannelHandler<T>(
   reg: { pluginName: string; logger: PluginLogger },
-  hook: 'channel.message.observed' | 'channel.outbound.before',
+  hook: ChannelHookName,
   invoke: () => T | Promise<T>,
   timeoutMs: number,
 ): Promise<T | undefined> {
