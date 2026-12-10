@@ -67,6 +67,19 @@ describe('effectiveModels', () => {
     expect(refOf(cfg, subagent, 'fast')).toBe(SLACK)
     expect(refOf(cfg, { kind: 'tui' } as SessionOrigin)).toBe(GLOBAL)
   })
+
+  test('system work triggered by a chat uses that chat override; untriggered system work stays global', () => {
+    const worker = (triggeredBy?: SessionOrigin) =>
+      ({
+        kind: 'subagent',
+        subagent: 'memory-logger',
+        parentSessionId: 'p',
+        spawnedByOrigin: { kind: 'system', component: 'memory-logger', ...(triggeredBy ? { triggeredBy } : {}) },
+      }) as SessionOrigin
+    expect(refOf(cfg, worker(channel('slack', 'T0123', 'C1')), 'fast')).toBe(SLACK)
+    expect(refOf(cfg, worker(channel('discord-bot', 'G1', 'C2')), 'fast')).toBe(GLOBAL_FAST)
+    expect(refOf(cfg, worker(), 'fast')).toBe(GLOBAL_FAST)
+  })
 })
 
 describe('modelOverrides schema', () => {

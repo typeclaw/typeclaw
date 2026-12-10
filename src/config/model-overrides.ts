@@ -35,7 +35,10 @@ export function effectiveModels(
 
 function channelOf(origin: SessionOrigin | undefined): ChannelOrigin | undefined {
   let current = origin
-  while (current?.kind === 'subagent') current = current.spawnedByOrigin
+  // System work over a chat's content (memory extraction) keeps system
+  // authority but must stay on the provider that chat is pinned to.
+  while (current?.kind === 'subagent' || current?.kind === 'system')
+    current = current.kind === 'subagent' ? current.spawnedByOrigin : current.triggeredBy
   return current?.kind === 'channel' ? current : undefined
 }
 
