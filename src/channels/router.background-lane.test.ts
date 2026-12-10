@@ -65,6 +65,7 @@ class ParentSession {
     getEntry: () => this.leaf,
     getBranch: () => (this.leaf ? [this.leaf] : []),
     appendMessage: () => 'appended',
+    appendCustomEntry: () => 'custom',
   }
   prompt = async (text: string) => {
     this.prompts.push(text)
