@@ -19,7 +19,8 @@ type FragmentInput = {
   readonly entry: string
   readonly references?: string[] | undefined
   readonly who?: string | undefined
-  readonly kind?: 'explicit'
+  readonly kind?: 'explicit' | 'ambient'
+  readonly observed?: string
 }
 
 type AppendFragmentOptions = {
@@ -72,6 +73,7 @@ export async function appendFragment(input: FragmentInput, ctx: ToolContext, opt
   if (safeWho !== undefined) fragment.who = safeWho
   if (where !== undefined) fragment.where = where
   if (input.kind !== undefined) fragment.kind = input.kind
+  if (input.observed !== undefined) fragment.observed = input.observed
   const watermark = {
     type: 'watermark' as const,
     id: watermarkId,
