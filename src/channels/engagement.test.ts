@@ -4,6 +4,7 @@ import type { ChannelParticipant } from '@/agent/session-origin'
 
 import {
   decideEngagement as decideEngagementRaw,
+  ENGAGEMENT_PATTERN_BODY_MAX_CHARS,
   grantStickyForReplyTargets,
   resolveEffectiveHumans,
   StickyLedger,
@@ -123,6 +124,65 @@ describe('decideEngagement (explicit triggers)', () => {
       participants: crowded,
     })
     expect(decision).toBe('observe')
+  })
+})
+
+describe('decideEngagement (patterns)', () => {
+  function decide(message: InboundMessage, patterns: EngagementConfig['patterns']) {
+    return decideEngagement({
+      message,
+      config: { ...baseConfig, patterns },
+      key: KEY,
+      ledger: new StickyLedger(),
+      now: 0,
+      participants: crowded,
+    })
+  }
+
+  test('a body regex wakes the agent on a Korean message in a multi-human channel', () => {
+    const patterns = [{ body: '(배포|deploy) (실패|failed)' }]
+
+    expect(decide(inbound({ text: '어제 배포 실패했어요' }), patterns)).toBe('pattern')
+    expect(decide(inbound({ text: 'DEPLOY FAILED on prod' }), patterns)).toBe('pattern')
+    expect(decide(inbound({ text: '배포 완료' }), patterns)).toBe('observe')
+  })
+
+  test('a chat-only rule wakes on every message in that chat and nowhere else', () => {
+    const patterns = [{ chat: 'c1' }]
+
+    expect(decide(inbound({ text: 'anything' }), patterns)).toBe('pattern')
+    expect(decide(inbound({ chat: 'c2', text: 'anything' }), patterns)).toBe('observe')
+  })
+
+  test('every field of one rule must match', () => {
+    const patterns = [{ author: 'sentry', body: 'level: (error|fatal)' }]
+
+    expect(decide(inbound({ authorId: 'sentry', authorIsBot: true, text: 'level: error' }), patterns)).toBe('pattern')
+    expect(decide(inbound({ authorId: 'sentry', authorIsBot: true, text: 'level: info' }), patterns)).toBe('observe')
+    expect(decide(inbound({ authorId: 'alice', text: 'level: error' }), patterns)).toBe('observe')
+  })
+
+  test('an author list matches a bot alert that tags someone else in a busy channel', () => {
+    const patterns = [{ author: ['datadog', 'sentry'] }]
+
+    const alert = inbound({
+      authorId: 'sentry',
+      authorIsBot: true,
+      mentionsOthers: true,
+      text: '@oncall checkout is down',
+    })
+
+    expect(decide(alert, patterns)).toBe('pattern')
+  })
+
+  test('explicit triggers keep their own decision when a pattern also matches', () => {
+    expect(decide(inbound({ isBotMention: true, text: 'deploy failed' }), [{ body: 'deploy' }])).toBe('engage')
+  })
+
+  test('only the leading part of a long message is matched', () => {
+    const text = `${'x'.repeat(ENGAGEMENT_PATTERN_BODY_MAX_CHARS)}deploy failed`
+
+    expect(decide(inbound({ text }), [{ body: 'deploy failed' }])).toBe('observe')
   })
 })
 

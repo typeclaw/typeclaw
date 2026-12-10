@@ -1,10 +1,17 @@
 import type { ChannelParticipant } from '@/agent/session-origin'
 
 import { MEMBERSHIP_FRESHNESS_MS, type MembershipCount } from './membership'
-import type { EngagementConfig } from './schema'
+import { ENGAGEMENT_PATTERN_FLAGS, type EngagementConfig, type EngagementPattern } from './schema'
 import type { InboundMessage } from './types'
 
-export type EngagementDecision = 'engage' | 'observe'
+// 'pattern' engages like 'engage'; the router uses the distinction to tell the
+// model it was woken by an operator rule rather than by being addressed.
+export type EngagementDecision = 'engage' | 'pattern' | 'observe'
+
+// Bounds the regex input: the pattern is operator-authored, but the text is
+// anyone's, and a backtracking-heavy pattern must not stall the router on a
+// crafted multi-megabyte message. Alert text leads with what matters.
+export const ENGAGEMENT_PATTERN_BODY_MAX_CHARS = 4096
 
 export type StickyCredit = { authorId: string; expiresAt: number }
 
@@ -101,6 +108,11 @@ export function decideEngagement(input: EngagementInput): EngagementDecision {
   if (config.trigger.includes('dm') && message.isDm) return 'engage'
   if (config.trigger.includes('mention') && message.isBotMention) return 'engage'
   if (config.trigger.includes('reply') && message.replyToBotMessageId !== null) return 'engage'
+
+  // Operator-configured rules rank with the explicit triggers: they must win
+  // over the multi-human pre-check below, which would otherwise observe an
+  // alert that @-tags the on-call person.
+  if (config.patterns?.some((pattern) => matchesEngagementPattern(message, pattern)) === true) return 'pattern'
 
   const explicitOnly = message.suppressSticky === true
 
@@ -370,6 +382,30 @@ export function grantStickyForReplyTargets(
   for (const id of authorIds) {
     ledger.grant(key, id, now + window)
   }
+}
+
+export function matchesEngagementPattern(message: InboundMessage, pattern: EngagementPattern): boolean {
+  if (pattern.chat !== undefined && !matchesId(pattern.chat, message.chat)) return false
+  if (pattern.author !== undefined && !matchesId(pattern.author, message.authorId)) return false
+  if (pattern.body === undefined) return true
+  return compileEngagementBody(pattern.body).test(message.text.slice(0, ENGAGEMENT_PATTERN_BODY_MAX_CHARS))
+}
+
+function matchesId(expected: string | readonly string[], actual: string): boolean {
+  return typeof expected === 'string' ? expected === actual : expected.includes(actual)
+}
+
+// Keyed by source so a config reload reuses compiled patterns; the schema has
+// already rejected invalid sources.
+const compiledEngagementBodies = new Map<string, RegExp>()
+
+function compileEngagementBody(source: string): RegExp {
+  let compiled = compiledEngagementBodies.get(source)
+  if (compiled === undefined) {
+    compiled = new RegExp(source, ENGAGEMENT_PATTERN_FLAGS)
+    compiledEngagementBodies.set(source, compiled)
+  }
+  return compiled
 }
 
 export function matchesAnyAlias(text: string, lowercasedAliases: readonly string[]): boolean {
