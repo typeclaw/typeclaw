@@ -577,3 +577,110 @@ test('guest cannot create, member can, and a different conversation cannot cance
     unregister()
   }
 })
+
+test('a memory watch hands new items over and never wakes, even on repeated failure or expiry', async () => {
+  // given
+  const clock = new Clock(),
+    store = new WatchStore(dir),
+    delivered: string[][] = []
+  let fail = false
+  const service = new WatchService(
+    store,
+    async () => {
+      if (fail) throw new Error('feed unreachable')
+      return { verdict: 'quiet', items: ['New post: release 2.1'] }
+    },
+    async () => {},
+    () => {},
+    clock,
+    (_w, items) => delivered.push([...items]),
+  )
+  await service.start()
+  await service.create({ ...input, mode: 'memory', deadlineMs: 60 * 60_000 })
+
+  // when
+  await clock.next()
+  fail = true
+  for (let i = 0; i < 3; i++) await clock.next()
+  for (let i = 0; i < 10 && store.records[0]?.status === 'active'; i++) await clock.next()
+
+  // then
+  expect(delivered).toEqual([['New post: release 2.1']])
+  expect(store.records[0]?.status).toBe('expired')
+  expect(store.records[0]?.pending).toEqual([])
+  await service.stop()
+})
+
+test('a memory watch cannot be linked to a todo and never wakes on cancellation', async () => {
+  // given
+  const { service, store } = await fixture(async () => ({ verdict: 'quiet' }))
+  await expect(service.create({ ...input, mode: 'memory', waitsFor: 'Read the inbox' })).rejects.toThrow('waitsFor')
+  const id = await service.create({ ...input, mode: 'memory' })
+  // A record persisted before creation rejected the link.
+  await store.update((rows) => {
+    rows.find((w) => w.id === id)!.waitsFor = 'Read the inbox'
+  })
+
+  // when
+  await service.change(id, 'cancel', { kind: 'tui', sessionId: 'another-session' })
+
+  // then
+  expect(store.records.find((w) => w.id === id)?.pending).toEqual([])
+  await service.stop()
+})
+
+test('a memory watch cursor stays put on failure and advances to the successful run start', async () => {
+  // given
+  let fail = true
+  let clockRef: Clock | undefined
+  const { service, store, clock } = await fixture(async () => {
+    clockRef!.time += 30_000
+    if (fail) throw new Error('feed unreachable')
+    return { verdict: 'quiet', items: ['New post: release 2.2'] }
+  })
+  clockRef = clock
+  await service.create({ ...input, mode: 'memory' })
+
+  // when
+  await clock.next()
+
+  // then
+  expect(store.records[0]?.lastRunAt).toBeUndefined()
+
+  // when
+  fail = false
+  await clock.next()
+  const started = clock.time - 30_000
+
+  // then
+  expect(store.records[0]?.lastRunAt).toBe(started)
+  await service.stop()
+})
+
+test('items from a memory run that finishes past the deadline are not handed over', async () => {
+  // given
+  const clock = new Clock(),
+    store = new WatchStore(dir),
+    delivered: string[][] = []
+  const service = new WatchService(
+    store,
+    async () => {
+      clock.time += 2 * 60_000
+      return { verdict: 'quiet', items: ['late item'] }
+    },
+    async () => {},
+    () => {},
+    clock,
+    (_w, items) => delivered.push([...items]),
+  )
+  await service.start()
+  await service.create({ ...input, mode: 'memory', deadlineMs: 60_000 })
+
+  // when
+  await clock.next()
+
+  // then
+  expect(store.records[0]?.status).toBe('expired')
+  expect(delivered).toEqual([])
+  await service.stop()
+})

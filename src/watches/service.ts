@@ -35,6 +35,8 @@ export class WatchService {
     private readonly cleanup: (id: string) => Promise<void>,
     private readonly pending: () => void,
     private readonly clock = systemClock,
+    // Memory-mode output goes to memory, never to a conversation.
+    private readonly onItems: (w: WatchRecord, items: readonly string[]) => void = () => {},
   ) {}
   async start(afterRestore?: () => Promise<void>) {
     await this.store.restore()
@@ -56,6 +58,8 @@ export class WatchService {
     const now = this.clock.now(),
       ttl = input.deadlineMs ?? 14 * day
     if (!(ttl > 0 && ttl <= 30 * day)) throw new Error('Watch deadline must be positive and at most 30 days')
+    if (input.mode === 'memory' && input.waitsFor !== undefined)
+      throw new Error('A memory watch never wakes, so it cannot be linked to a todo with waitsFor.')
     const record = recordSchema.parse({
       ...input,
       id: crypto.randomUUID(),
@@ -84,7 +88,8 @@ export class WatchService {
       const w = rows.find((row) => row.id === id)
       if (!w || isEnded(w)) throw new Error('Watch is not live')
       if (action === 'cancel') {
-        const notifyTarget = w.waitsFor !== undefined && conversationKey(w.wakeTarget) !== conversationKey(caller)
+        const notifyTarget =
+          w.mode !== 'memory' && w.waitsFor !== undefined && conversationKey(w.wakeTarget) !== conversationKey(caller)
         const summary = `Watch cancelled; no further results will arrive for: ${w.waitsFor}`
         w.status = 'cancelled'
         w.pending = []
@@ -149,7 +154,8 @@ export class WatchService {
   }
   private async tick(snapshot: WatchRecord, signal: AbortSignal) {
     let result: ProbeResult | undefined, failure: string | undefined
-    if (snapshot.deadline > this.clock.now()) {
+    const startedAt = this.clock.now()
+    if (snapshot.deadline > startedAt) {
       // The service owns the slot; a hook or bundled probe need not cooperate
       // with abort. Timeout fails this attempt, not the watch's lifecycle.
       const timeout = new AbortController()
@@ -167,16 +173,22 @@ export class WatchService {
     }
     if (signal.aborted) return
     const now = this.clock.now()
+    let accepted: readonly string[] | undefined
     await this.store.update((rows) => {
       const w = rows.find((row) => row.id === snapshot.id)
       if (!w || isEnded(w) || signal.aborted) return
-      const wake = (summary: string, final = false) => enqueueWake(rows, w, summary, final)
+      const wake = (summary: string, final = false) => {
+        if (w.mode !== 'memory') enqueueWake(rows, w, summary, final)
+      }
       if (now >= w.deadline) {
         w.status = 'expired'
         wake('Watch expired.', true)
         return
       }
-      w.lastRunAt = now
+      // A memory probe reads items since its cursor: a failed run must not move
+      // it, and a successful one advances only to when its query began.
+      if (w.mode !== 'memory') w.lastRunAt = now
+      else if (result) w.lastRunAt = startedAt
       const age = now - w.createdAt
       let interval = age < hour ? minute : age < day ? 5 * minute : age < 7 * day ? 15 * minute : 30 * minute
       if (!result) {
@@ -189,6 +201,7 @@ export class WatchService {
       } else {
         w.consecutiveFailures = 0
         w.state = result.state
+        accepted = result.items
         interval = result.nextMs ?? interval
         const summary = result.summary || result.verdict
         const fingerprint = createHash('sha256')
@@ -209,6 +222,7 @@ export class WatchService {
     }, signal)
     if (signal.aborted) return
     this.pending()
+    if (accepted !== undefined) this.onItems(snapshot, accepted)
     if (this.store.records.some((w) => w.id === snapshot.id && isEnded(w))) await this.cleanup(snapshot.id)
   }
 }
