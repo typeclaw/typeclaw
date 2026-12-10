@@ -4,6 +4,7 @@ import { z } from 'zod'
 import { zodToToolParameters } from '@/agent/plugin-tools'
 import type { SessionOrigin } from '@/agent/session-origin'
 import { CORE_PERMISSIONS, type PermissionService } from '@/permissions'
+import { isPluginCronJobId } from '@/plugin/registry'
 
 import { detectCreatedGithubTargets } from './detect-created'
 import { githubParams } from './probes/github'
@@ -105,9 +106,14 @@ export function createWatchTool(
       )
         throw new Error('Denied by watch.create; ask the operator to grant this permission.')
       const target = watchTarget(origin)
+      // A plugin-owned cron job (runtime infrastructure such as the memory
+      // scout) sees only the watches it created, whatever its role, so text other
+      // users put in watch descriptions never reaches it. Owners' own sessions
+      // and cron jobs keep full access.
+      const pluginJob = origin.kind === 'cron' && isPluginCronJobId(origin.jobId)
       const scoped = service.store.records.filter(
         (w) =>
-          role === 'owner' ||
+          (role === 'owner' && !pluginJob) ||
           (target.kind === 'fresh'
             ? origin.kind === 'cron' &&
               (origin.jobId === `watch:${w.id}` ||
