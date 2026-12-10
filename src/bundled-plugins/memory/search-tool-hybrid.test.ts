@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 import { renderShard } from './frontmatter'
 import { referenceFilePath, referencesDir, streamFilePath, streamsDir, topicShardPath, topicsDir } from './paths'
@@ -19,7 +21,7 @@ aligned[0] = 1
 const embed: EmbedFn = async () => [aligned]
 
 beforeEach(async () => {
-  agentDir = await mkdtemp('/tmp/memory-tool-')
+  agentDir = await mkdtemp(join(tmpdir(), 'memory-tool-'))
   warnings.length = 0
 })
 
