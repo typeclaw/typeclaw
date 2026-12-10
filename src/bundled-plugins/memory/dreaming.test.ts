@@ -1051,6 +1051,54 @@ describe('dreaming subagent (runtime-managed shard frontmatter)', () => {
     expect(written).toBe(body.replace('- telegram:7 streams/2026-04-27#f-claim', '- streams/2026-04-27#f-claim'))
   })
 
+  test('merging two human records links their accounts and reports the link', async () => {
+    // given
+    await writeFile(
+      streamFile('2026-04-27'),
+      [spokenFragmentLine('slack', 'slack:U1'), spokenFragmentLine('kakao', 'kakaotalk:42'), fragmentLine('new')].join(
+        '',
+      ),
+    )
+    const record = (account: string, entry: string) =>
+      renderShard(
+        { heading: 'Jisoo', kind: 'human', cites: 1, days: 1, lastReinforced: '2026-04-27', accounts: [account] },
+        ['Jisoo owns billing.', '', 'accounts:', `- ${account} streams/2026-04-27#f-${entry}`].join('\n'),
+      )
+    await writeTopicShard('human-jisoo', record('slack:U1', 'slack'))
+    await writeTopicShard('human-jisoo-kakao', record('kakaotalk:42', 'kakao'))
+    const merged = [
+      'Jisoo owns billing.',
+      '',
+      'accounts:',
+      '- slack:U1 streams/2026-04-27#f-slack',
+      '- kakaotalk:42 streams/2026-04-27#f-kakao',
+      '',
+      'fragments:',
+      '- streams/2026-04-27#f-new',
+    ].join('\n')
+    const runSession: RunSession = async () => {
+      await writeTopicShard(
+        'human-jisoo',
+        renderShard({ heading: 'Jisoo', kind: 'human', cites: 0, days: 0, lastReinforced: '2026-01-01' }, merged),
+      )
+      await rm(topicShard('human-jisoo-kakao'))
+    }
+    const infos: string[] = []
+    const logger: DreamingLogger = { info: (m) => infos.push(m), warn: () => {}, error: () => {} }
+
+    // when
+    await invokeDreaming(agentDir, { runSession, logger })
+
+    // then
+    expect(parseShard(await readFile(topicShard('human-jisoo'), 'utf8')).frontmatter.accounts).toEqual([
+      'kakaotalk:42',
+      'slack:U1',
+    ])
+    const done = infos.find((m) => m.startsWith('[dreaming] done'))
+    expect(done).toContain('people_linked=1')
+    expect(done).toContain('people_unlinked=0')
+  })
+
   test('drops a model-written accounts list from a non-person shard', async () => {
     await writeFile(streamFile('2026-04-27'), spokenFragmentLine('new', 'slack:U1'))
     const body = ['Conclusion.', '', 'fragments:', '- streams/2026-04-27#f-new'].join('\n')
