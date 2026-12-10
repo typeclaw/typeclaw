@@ -14,6 +14,7 @@ import type {
   ToolAfterEvent,
   ToolBeforeEvent,
   ToolBeforeResult,
+  WatchItemsEvent,
 } from './types'
 
 // Per-handler ceiling for session.idle. The channels-side router wraps the
@@ -70,6 +71,7 @@ export type HookBus = {
   runSessionTurnEnd: (event: SessionTurnEndEvent) => Promise<void>
   runChannelMessageObserved: (event: ChannelMessageObservedEvent) => void
   runChannelMessageUnread: (event: ChannelMessageUnreadEvent) => void
+  runWatchItems: (event: WatchItemsEvent) => void
   runChannelOutboundBefore: (event: ChannelOutboundBeforeEvent) => Promise<{ text: string }>
   runToolBefore: (
     event: ToolBeforeEvent,
@@ -115,6 +117,7 @@ type Registries = {
   'tool.after': RegisteredHook<'tool.after'>[]
   'channel.message.observed': RegisteredHook<'channel.message.observed'>[]
   'channel.message.unread': RegisteredHook<'channel.message.unread'>[]
+  'watch.items': RegisteredHook<'watch.items'>[]
   'channel.outbound.before': RegisteredHook<'channel.outbound.before'>[]
 }
 
@@ -135,6 +138,7 @@ export function createHookBus(options: CreateHookBusOptions = {}): HookBus {
     'tool.after': [],
     'channel.message.observed': [],
     'channel.message.unread': [],
+    'watch.items': [],
     'channel.outbound.before': [],
   }
 
@@ -163,6 +167,7 @@ export function createHookBus(options: CreateHookBusOptions = {}): HookBus {
       if (hooks['channel.message.unread']) {
         r['channel.message.unread'].push({ ...base, handler: hooks['channel.message.unread'] })
       }
+      if (hooks['watch.items']) r['watch.items'].push({ ...base, handler: hooks['watch.items'] })
       if (hooks['channel.outbound.before']) {
         r['channel.outbound.before'].push({ ...base, handler: hooks['channel.outbound.before'] })
       }
@@ -179,6 +184,7 @@ export function createHookBus(options: CreateHookBusOptions = {}): HookBus {
       r['tool.after'] = r['tool.after'].filter((h) => h.pluginName !== pluginName)
       r['channel.message.observed'] = r['channel.message.observed'].filter((h) => h.pluginName !== pluginName)
       r['channel.message.unread'] = r['channel.message.unread'].filter((h) => h.pluginName !== pluginName)
+      r['watch.items'] = r['watch.items'].filter((h) => h.pluginName !== pluginName)
       r['channel.outbound.before'] = r['channel.outbound.before'].filter((h) => h.pluginName !== pluginName)
     },
 
@@ -348,6 +354,17 @@ export function createHookBus(options: CreateHookBusOptions = {}): HookBus {
       }
     },
 
+    runWatchItems(event) {
+      const regs = r['watch.items']
+      if (regs.length === 0) return
+      const snapshot = deepFreeze(structuredClone(event))
+      for (const reg of regs) {
+        queueMicrotask(() => {
+          void runChannelHandler(reg, 'watch.items', () => reg.handler(snapshot, ctx(reg)), observedHandlerTimeoutMs)
+        })
+      }
+    },
+
     async runChannelOutboundBefore(event) {
       const regs = r['channel.outbound.before']
       if (regs.length === 0) return { text: event.text }
@@ -399,7 +416,7 @@ function reportHookError(reg: { logger: PluginLogger }, hook: keyof Hooks, err: 
   reg.logger.error(`hook ${hook} threw: ${message}`)
 }
 
-type ChannelHookName = 'channel.message.observed' | 'channel.message.unread' | 'channel.outbound.before'
+type ChannelHookName = 'channel.message.observed' | 'channel.message.unread' | 'watch.items' | 'channel.outbound.before'
 
 function reportChannelHookFailure(
   reg: { pluginName: string; logger: PluginLogger },

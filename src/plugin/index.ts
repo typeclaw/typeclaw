@@ -20,6 +20,7 @@ export type {
   BuiltinToolRef,
   ChannelMessageObservedEvent,
   ChannelMessageUnreadEvent,
+  WatchItemsEvent,
   ChannelOutboundBeforeEvent,
   ChannelOutboundBeforeResult,
   ChannelOutboundOrigin,

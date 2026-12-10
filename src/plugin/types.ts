@@ -332,6 +332,14 @@ export type ChannelMessageUnreadEvent = {
   readonly messages: readonly ChannelUnreadMessage[]
 }
 
+// New items a memory-mode watch printed, deduplicated against earlier runs.
+// Fire-and-forget like the channel observers; delivery is best-effort.
+export type WatchItemsEvent = {
+  readonly watchId: string
+  readonly description: string
+  readonly items: readonly string[]
+}
+
 // Last-mile text transform for trusted, in-process plugins; not a delivery gate.
 // Only text can be replaced. Invalid/empty results, errors and timeouts retain
 // the previous text. An attachment-only send cannot acquire a caption.
@@ -366,6 +374,7 @@ export type Hooks = {
   'tool.after'?: (event: ToolAfterEvent, ctx: HookContext) => Promise<void> | void
   'channel.message.observed'?: (event: ChannelMessageObservedEvent, ctx: HookContext) => Promise<void> | void
   'channel.message.unread'?: (event: ChannelMessageUnreadEvent, ctx: HookContext) => Promise<void> | void
+  'watch.items'?: (event: WatchItemsEvent, ctx: HookContext) => Promise<void> | void
   'channel.outbound.before'?: (
     event: ChannelOutboundBeforeEvent,
     ctx: HookContext,

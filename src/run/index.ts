@@ -104,7 +104,7 @@ import { deliverChannelWakes } from '@/watches/channel'
 import { WakeDispatcher, renderWatchReminder } from '@/watches/delivery'
 import { createBundledProbeRegistry, createProbeRunner } from '@/watches/runner'
 import { registerWatchRuntime } from '@/watches/runtime'
-import { WatchService } from '@/watches/service'
+import { systemClock, WatchService } from '@/watches/service'
 import { stopWatchWorkers } from '@/watches/shutdown'
 import { WatchStore } from '@/watches/store'
 import { watchTarget } from '@/watches/target'
@@ -551,7 +551,14 @@ async function startAgentRuntime(
     githubTokenBridge,
     registry,
   )
-  const watches: WatchService = new WatchService(store, runner.run, runner.cleanup, () => dispatcher.notify())
+  const watches: WatchService = new WatchService(
+    store,
+    runner.run,
+    runner.cleanup,
+    () => dispatcher.notify(),
+    systemClock,
+    (w, items) => pluginRuntime.get().hooks.runWatchItems({ watchId: w.id, description: w.description, items }),
+  )
   const channelManager = createChannelManagerFor({
     agentDir: cwd,
     backgroundObligations,

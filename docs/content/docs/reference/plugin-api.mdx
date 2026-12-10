@@ -209,6 +209,7 @@ type Hooks = {
   'tool.after'?: (event: ToolAfterEvent, ctx: HookContext) => void | Promise<void>
   'channel.message.observed'?: (event: ChannelMessageObservedEvent, ctx: HookContext) => void | Promise<void>
   'channel.message.unread'?: (event: ChannelMessageUnreadEvent, ctx: HookContext) => void | Promise<void>
+  'watch.items'?: (event: WatchItemsEvent, ctx: HookContext) => void | Promise<void>
   'channel.outbound.before'?: (
     event: ChannelOutboundBeforeEvent,
     ctx: HookContext,
@@ -287,6 +288,18 @@ type ChannelMessageUnreadEvent = {
 - Every adapter. The router fires it for messages it admitted and decided to observe (the sender passed `channel.respond`) that leave the bounded context buffer without draining into a turn: evicted when the buffer overflows, or still buffered when the session is torn down. Messages that reach a turn are in the session transcript instead. Cold-start history prefetch is never included.
 - Same delivery contract as `channel.message.observed`: a deep-frozen snapshot, handlers scheduled without awaiting, a 10-second asynchronous ceiling, and no snapshot work without subscribers. A crash or restart loses the buffer without firing.
 - The bundled memory plugin subscribes only when `experimental.aggressiveMemory` is on.
+
+**`watch.items` — new output of a memory-mode watch.**
+
+```ts
+type WatchItemsEvent = {
+  readonly watchId: string
+  readonly description: string
+  readonly items: readonly string[]
+}
+```
+
+- Fired after a [memory-mode watch](/docs/reference/watch) run commits, with the stdout lines that run printed for the first time. Same fire-and-forget delivery contract as the channel observers. A restart between commit and delivery drops that run's items.
 
 **`channel.outbound.before` — transform text, do not authorize or gate delivery.**
 
