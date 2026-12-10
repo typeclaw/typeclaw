@@ -28,7 +28,7 @@ The loop is **observe → dream → apply**: `memory-logger` observes, `dreaming
 
 The memory plugin also exposes `memory_remember({ topic, body, who?, verbatim? })` wherever `memory_search` is available, across roles and standard session origins. The main agent can capture an explicit request to remember, a correction, or a durable decision/preference immediately without waiting for the memory-logger idle debounce. Routine chatter does not warrant a call.
 
-`remember-tool.ts` and the logger's `append` share `append-fragment.ts`: credential rejection, duplicate-content detection, `who` sanitization, fragment construction, reference validation, stream append, and the vector-index hook. The runtime stamps `source` from the current session id, `entry` from the transcript leaf at tool invocation, and `where` through `provenanceFromOrigin` from the live origin. `ToolContext` exposes the origin and entry id from the wrapper in `src/agent/plugin-tools.ts`; direct calls without a transcript use an empty entry anchor rather than an invented id. No model argument supplies provenance or a local path.
+`remember-tool.ts` and the logger's `append` share `append-fragment.ts`: credential rejection, duplicate-content detection, `who` sanitization, fragment construction, reference validation, stream append, and the vector-index hook. The runtime stamps `source` from the current session id, `entry` from the transcript leaf at tool invocation, and `where` through `provenanceFromOrigin` from the live origin. The logger's `append` takes an optional `whoId`, which becomes `whoAccount` (`<adapter namespace>:<authorId>`) only when that author is runtime-known to have written the evidence: the router records each channel turn's inbound authors in a `typeclaw.turn-authors` custom entry right before the turn's user message (`src/channels/turn-authors.ts`), and the stamp requires the turn the anchor entry belongs to to have exactly one inbound author, equal to `whoId`. `memory_remember` never stamps an account, because a main-agent call has no runtime evidence of which message its fact came from. A retry or reminder-only turn has no author record, and a coalesced turn with several authors shares one anchor; in every such case the id is dropped and the fragment is still written. `ToolContext` exposes the origin and entry id from the wrapper in `src/agent/plugin-tools.ts`; direct calls without a transcript use an empty entry anchor rather than an invented id. No model argument supplies provenance or a local path.
 
 Each call writes one fragment with optional, backwards-compatible `kind: "explicit"`. It writes no watermark and is excluded from legacy fragment-derived logger progress, so it cannot skip pending extraction. With `verbatim: true`, the existing `store_reference` writer also preserves the exact body and links its slug. Both fragment and reference vector hooks run immediately. Memory-logger skips facts already saved by successful tool calls in its transcript.
 
@@ -54,7 +54,20 @@ Memory is not a repair system. A deterministic environment defect that TypeClaw 
 2. `memory-logger` skips the marked failure turn and its immediately following user correction or workaround.
 3. `append` reads the parent transcript and mechanically validates the full model-claimed interval from `entry` through `latestEntryId`. It rejects a fragment when that interval contains the incident result or a response/correction owned by it, even if the model selects an earlier pre-incident request as `entry`. Prompt compliance and a model-selected anchor are therefore not the only fences.
 
-Topic frontmatter has an optional `kind` field: `belief | procedure | environmental-incident`. Legacy shards without it parse as `belief`. `environmental-incident` shards remain available for explicit inspection but are excluded from automatic heading injection, hybrid retrieval, and vector passage construction. Existing workaround shards are not deleted or bulk-migrated; citation history stays intact.
+Topic frontmatter has an optional `kind` field: `belief | procedure | environmental-incident | human | bot`. Legacy shards without it parse as `belief`, and dreaming's frontmatter recompute carries the kind through every run. `environmental-incident` shards remain available for explicit inspection but are excluded from automatic heading injection, hybrid retrieval, and vector passage construction. Existing workaround shards are not deleted or bulk-migrated; citation history stays intact.
+
+## Human and bot records
+
+Durable facts about a specific person or bot, present in the conversation or only talked about, consolidate into one record per subject: `memory/topics/human-<slug>.md` (`kind: human`) or `memory/topics/bot-<slug>.md` (`kind: bot`). They are ordinary topic shards: embedded, retrieved, injected, and searched exactly like beliefs, with the same strength model and citation rules. Unlike a belief, a record's body lists several durable facts about its subject under a one-sentence identity heading. Personal identifiers and sensitive financial or health details stay in their own topics, never in a person record. Facts one speaker states about someone else stay attributed on their line unless the owner or the subject said them; memory-logger records claims to be the same person as another account only as that speaker's claim.
+
+A TypeClaw agent often lives on several messengers, where one person has a different user id on each. A record lists the subject's accounts in an `accounts:` body section, one line per account citing a fragment as evidence:
+
+```
+accounts:
+- slack:U0123456789 streams/yyyy-MM-dd#<fragment-id>
+```
+
+The runtime owns the `accounts` frontmatter. On every recompute it keeps an account only when the cited fragment's runtime-stamped `whoAccount` equals that account, so a model-written list, a typed id, or a claim made from a different account never links. Dreaming merges two records only when both accounts claim the link or the owner states it, never on a matching display name. Account lines keep their fragments cited for GC and the citation-superset check but never count as active retrieval evidence, so they cannot revive a superseded fact; they are stripped from embedding text like other citation lines. A rejected line loses its account label on recompute and stays as a plain citation. `[dreaming] done` reports `people_linked`/`people_unlinked` as account pairs gained and lost across records, so a rename counts zero and a merge counts one.
 
 ## Dreaming: the consolidation run
 
@@ -175,7 +188,7 @@ Why a bad LLM run can't corrupt memory:
 - **Snapshot/restore** — byte-exact rollback anchor; a bad run leaves zero trace.
 - **Fragment-GC gating** — fragments are deleted only on a fresh citation judgment, never on stale citations.
 - **Dreamed-ids advance even on revert** — conscious anti-loop tradeoff; a repeatedly-failing LLM can't wedge the system.
-- **Runtime owns frontmatter** — the LLM can't corrupt the strength signals; they're re-derived from citations every run. Legacy `kind` defaults to `belief`.
+- **Runtime owns frontmatter** — the LLM can't corrupt the strength signals or a record's linked accounts; they're re-derived from citations every run. Legacy `kind` defaults to `belief`.
 - **Atomic writes** — tmp+rename for streams, byte-comparison for shards; crash-safe mid-loop.
 - **Origin enrichment is runtime-only** — no provenance file is written; historical stream JSONL is never rewritten, and timeout/failure leaves raw IDs usable.
 - **`inFlightKey: agentDir`** — per-agent coalescing collapses concurrent cron fires into one run.

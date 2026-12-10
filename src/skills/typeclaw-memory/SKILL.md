@@ -5,7 +5,7 @@ description: Use this skill whenever the user asks what you remember, what you f
 
 # typeclaw-memory
 
-The agent's long-term memory is sharded across files in `memory/topics/<slug>.md`. Each shard is one topic with YAML frontmatter (`heading`, `cites`, `days`, `lastReinforced`, optional `tags`) + body markdown. The dreaming subagent writes shard bodies and the runtime computes the frontmatter; neither is yours to author.
+The agent's long-term memory is sharded across files in `memory/topics/<slug>.md`. Each shard is one topic with YAML frontmatter (`heading`, optional `kind`, `cites`, `days`, `lastReinforced`, optional `tags`, optional `accounts`) + body markdown. Shards named `human-<slug>.md` or `bot-<slug>.md` (`kind: human` / `kind: bot`) are records about one person or bot, linked across messengers through their `accounts`. The dreaming subagent writes shard bodies and the runtime computes the frontmatter; neither is yours to author.
 
 ## Reading
 
