@@ -65,6 +65,7 @@ Old-epoch temporary owners are released on boot. Protected review/deferred-work 
 | Field                      | Adapters  | Notes                                                                                                           |
 | -------------------------- | --------- | --------------------------------------------------------------------------------------------------------------- |
 | `enabled`                  | all       | live-reloadable                                                                                                 |
+| `engagement.patterns`      | all       | experimental: rules that wake the agent without a mention; see [Engagement patterns](#engagement-patterns)      |
 | `quotedReply`              | all       | auto-anchor delayed replies with a `> @author: …` blockquote prefix; defaults to on, 10s                        |
 | `quotedReply.enabled`      | all       | set `false` to never prepend the anchor                                                                         |
 | `quotedReply.queueDelayMs` | all       | reply delay threshold in ms; `0` anchors every reply, large values anchor only very late replies                |
@@ -73,6 +74,30 @@ Old-epoch temporary owners are released on boot. Protected review/deferred-work 
 | `webhookUrl`               | `github`  | optional override; when omitted, the URL comes from a channel-owned tunnel                                      |
 
 Credentials live in `secrets.json#channels.<adapter>` ([/reference/secrets-json](/docs/reference/secrets-json)).
+
+### Engagement patterns
+
+_Experimental._ `engagement.patterns` wakes the agent on messages nobody addressed to it, such as a Sentry or CI reporting channel, or a keyword in a busy room. Each rule takes any of these fields, and every field in a rule must match:
+
+| Field    | Matches                                                                                                                |
+| -------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `chat`   | a chat id or a list of ids (Discord threads use the thread id)                                                         |
+| `author` | an author id or a list of ids, bots and integrations included (Slack: the app's `U…` bot user id, not its `B…` bot id) |
+| `body`   | a regex, case-insensitive and Unicode-aware, tested against the first 4096 characters of the message                   |
+
+```json
+"slack-bot": {
+  "engagement": {
+    "patterns": [
+      { "chat": "C0123ALERTS", "author": "U0SENTRYBOT", "body": "level: (error|fatal)" },
+      { "chat": "C0456DEPLOYS" },
+      { "body": "(배포|deploy) (실패|failed)" }
+    ]
+  }
+}
+```
+
+Patterns only see admitted messages: a message must still pass the `channel.respond` permission gate and the adapter's own filters. Slack legacy incoming webhooks post without a user and are dropped before engagement, so on Slack `author` only matches apps that have a bot user. A rule with only `chat` wakes the agent on every admitted message in that chat. A rule without `chat` applies to every chat on the adapter. Patterns are checked right after `mention`/`reply`/`dm`, so they also work in busy multi-human channels. The agent is told it was woken by a pattern and stays silent when the message needs nothing. `\b` only marks ASCII word boundaries, so leave it out around Korean, Japanese, Chinese, or accented words. Avoid nested quantifiers such as `(a+)+`: the regex engine gives up on runaway backtracking and treats the message as not matching, but each such attempt still costs the router a fraction of a second. Empty rules, unknown fields, and invalid regexes fail the config load. Edits apply on `typeclaw reload`.
 
 ## CLI verbs
 
