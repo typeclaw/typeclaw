@@ -551,6 +551,7 @@ async function startAgentRuntime(
     githubTokenBridge,
     registry,
   )
+  const aggressiveMemoryAtBoot = getConfig().experimental.aggressiveMemory
   const watches: WatchService = new WatchService(
     store,
     runner.run,
@@ -558,6 +559,9 @@ async function startAgentRuntime(
     () => dispatcher.notify(),
     systemClock,
     (w, items) => pluginRuntime.get().hooks.runWatchItems({ watchId: w.id, description: w.description, items }),
+    // Boot value: the memory plugin wires its consumer at boot (restart-required),
+    // so polling must not start on a live reload before anything consumes items.
+    () => aggressiveMemoryAtBoot,
   )
   const channelManager = createChannelManagerFor({
     agentDir: cwd,

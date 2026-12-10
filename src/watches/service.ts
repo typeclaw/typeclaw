@@ -37,6 +37,9 @@ export class WatchService {
     private readonly clock = systemClock,
     // Memory-mode output goes to memory, never to a conversation.
     private readonly onItems: (w: WatchRecord, items: readonly string[]) => void = () => {},
+    // Memory watches feed memory only; while memory feeds are off they are
+    // left in place but not polled.
+    private readonly memoryEnabled: () => boolean = () => true,
   ) {}
   async start(afterRestore?: () => Promise<void>) {
     await this.store.restore()
@@ -120,18 +123,33 @@ export class WatchService {
         for (const w of rows.filter(matches)) w.consecutiveWakes = 0
       })
   }
+  // Moves a live watch's deadline without touching its id, cursor or state.
+  async extend(id: string, ttl: number) {
+    if (!(ttl > 0 && ttl <= 30 * day)) throw new Error('Watch deadline must be positive and at most 30 days')
+    await this.store.update((rows) => {
+      const w = rows.find((row) => row.id === id)
+      if (!w || isEnded(w)) throw new Error('Watch is not live')
+      w.deadline = this.clock.now() + ttl
+    })
+    this.arm()
+  }
+  // A paused memory watch is still due at its deadline, so it expires and is
+  // cleaned up on time; tick never runs a probe once the deadline has passed.
+  private due(w: WatchRecord) {
+    return w.mode === 'memory' && !this.memoryEnabled() ? w.deadline : dueAt(w)
+  }
   private arm(retryMs = 0) {
     this.cancelTimer?.()
     if (!this.running || this.inflight.size >= 2) return
-    const due = this.store.records.filter((w) => !isEnded(w) && !this.inflight.has(w.id)).map(dueAt)
+    const due = this.store.records.filter((w) => !isEnded(w) && !this.inflight.has(w.id)).map((w) => this.due(w))
     if (!due.length) return
     this.cancelTimer = this.clock.after(
       Math.min(2_147_483_647, Math.max(retryMs, Math.min(...due) - this.clock.now())),
       async () => {
         const tasks = []
         for (const w of this.store.records
-          .filter((w) => !isEnded(w) && !this.inflight.has(w.id) && dueAt(w) <= this.clock.now())
-          .sort((a, b) => dueAt(a) - dueAt(b))) {
+          .filter((w) => !isEnded(w) && !this.inflight.has(w.id) && this.due(w) <= this.clock.now())
+          .sort((a, b) => this.due(a) - this.due(b))) {
           if (this.inflight.size >= 2) break
           const controller = new AbortController()
           let retry = 0

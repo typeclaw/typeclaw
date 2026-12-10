@@ -25,12 +25,13 @@ const request = z.discriminatedUnion('action', [
   createRequest,
   z.strictObject({ action: z.literal('list') }),
   z.strictObject({ action: z.enum(['rearm', 'cancel']), id }),
+  z.strictObject({ action: z.literal('extend'), id, deadline: z.string() }),
 ])
 // Providers validate tool declarations before choosing a tool. Advertise an
 // object at the root; the action-specific requirements still apply at execution.
 const parameters = createRequest
   .partial()
-  .extend({ action: z.enum(['create', 'list', 'rearm', 'cancel']), id: id.optional() })
+  .extend({ action: z.enum(['create', 'list', 'rearm', 'cancel', 'extend']), id: id.optional() })
 
 export async function registerWatchesFromBash(
   dir: string,
@@ -89,7 +90,7 @@ export function createWatchTool(
     name: 'watch',
     label: 'Watch',
     description:
-      'Create a follow-up probe; list, cancel or rearm a paused watch. On create, set waitsFor to the exact text of a pending todo in this conversation only if it cannot progress until the watch reports. A linked watch always wakes on completion. Probes are at-least-once: side effects must be idempotent. Use judge mode for multi-step statuses, not diff (wakes on changed stdout). Exit 0 quiet, 10 wake, 20 finish silently unless linked, 30 finish and wake. Or end stdout with JSON {verdict:"quiet"|"wake"|"done",wake?,summary?,next?}; done is silent unless wake is true or the watch is linked. next and deadline are durations like 5m or 2d. Other exits fail. A channel wake returns to the original conversation as a system reminder. Memory mode never wakes: exit 0 and print one item per stdout line (for example new emails or posts since TYPECLAW_WATCH_LAST_RUN_AT); lines already seen are skipped, and new ones are distilled into long-term memory when memory feeds are enabled.',
+      'Create a follow-up probe; list, cancel or rearm a paused watch, or extend a live watch\'s deadline (keeps its state). On create, set waitsFor to the exact text of a pending todo in this conversation only if it cannot progress until the watch reports. A linked watch always wakes on completion. Probes are at-least-once: side effects must be idempotent. Use judge mode for multi-step statuses, not diff (wakes on changed stdout). Exit 0 quiet, 10 wake, 20 finish silently unless linked, 30 finish and wake. Or end stdout with JSON {verdict:"quiet"|"wake"|"done",wake?,summary?,next?}; done is silent unless wake is true or the watch is linked. next and deadline are durations like 5m or 2d. Other exits fail. A channel wake returns to the original conversation as a system reminder. Memory mode never wakes: exit 0 and print one item per stdout line (for example new emails or posts since TYPECLAW_WATCH_LAST_RUN_AT); lines already seen are skipped, and new ones are distilled into long-term memory when memory feeds are enabled.',
     parameters: zodToToolParameters(parameters),
     async execute(_id, args) {
       const input = request.parse(args)
@@ -99,7 +100,7 @@ export function createWatchTool(
       const { service, registry } = runtime
       const role = permissions.resolveRole(origin)
       if (
-        (input.action === 'create' || input.action === 'rearm') &&
+        (input.action === 'create' || input.action === 'rearm' || input.action === 'extend') &&
         !permissions.has(origin, CORE_PERMISSIONS.watchCreate)
       )
         throw new Error('Denied by watch.create; ask the operator to grant this permission.')
@@ -131,20 +132,28 @@ export function createWatchTool(
           }),
         }
       } else if (input.action === 'list') {
-        details = scoped.map(({ id, description, status, nextRunAt, deadline }) => ({
+        details = scoped.map(({ id, description, status, mode, nextRunAt, deadline, createdByOrigin }) => ({
           id,
           description,
           status,
+          mode,
           nextRunAt,
           deadline,
+          // Lets an automated creator (a cron job) recognize the watches it owns.
+          ...(createdByOrigin.kind === 'cron' ? { createdByJob: createdByOrigin.jobId } : {}),
         }))
       } else {
         const row = scoped.find((w) => w.id === input.id)
         if (!row) throw new Error('No such watch in this conversation')
-        if (input.action === 'rearm' && role !== 'owner' && row.createdByRole !== role)
-          throw new Error('Cannot rearm as another role')
-        await service.change(input.id, input.action, target)
-        details = { id: input.id, status: input.action === 'cancel' ? 'cancelled' : 'active' }
+        if (input.action !== 'cancel' && role !== 'owner' && row.createdByRole !== role)
+          throw new Error(`Cannot ${input.action} as another role`)
+        if (input.action === 'extend') {
+          await service.extend(input.id, duration(input.deadline))
+          details = { id: input.id, deadline: service.store.records.find((w) => w.id === input.id)?.deadline }
+        } else {
+          await service.change(input.id, input.action, target)
+          details = { id: input.id, status: input.action === 'cancel' ? 'cancelled' : 'active' }
+        }
       }
       return { content: [{ type: 'text', text: JSON.stringify(details) }], details }
     },

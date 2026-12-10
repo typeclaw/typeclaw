@@ -684,3 +684,101 @@ test('items from a memory run that finishes past the deadline are not handed ove
   expect(delivered).toEqual([])
   await service.stop()
 })
+
+test('memory watches are not polled while memory feeds are off and resume when they are on', async () => {
+  // given
+  const clock = new Clock(),
+    store = new WatchStore(dir)
+  let enabled = false,
+    runs = 0
+  const service = new WatchService(
+    store,
+    async () => {
+      runs++
+      return { verdict: 'quiet' }
+    },
+    async () => {},
+    () => {},
+    clock,
+    () => {},
+    () => enabled,
+  )
+  await service.start()
+  await service.create({ ...input, mode: 'memory' })
+  await service.create({ ...input })
+
+  // when: only the judge watch is due to run while memory feeds are off
+  await clock.next()
+
+  // then
+  expect(runs).toBe(1)
+  expect(store.records.find((w) => w.mode === 'memory')?.status).toBe('active')
+
+  // when
+  enabled = true
+  await service.extend(store.records.find((w) => w.mode === 'memory')!.id, 60_000)
+  await clock.next()
+
+  // then
+  expect(runs).toBe(2)
+  await service.stop()
+})
+
+test('extend moves a live deadline and keeps the watch id, cursor and state', async () => {
+  // given
+  const { service, store, clock } = await fixture(async () => ({
+    verdict: 'quiet',
+    state: { seen: ['a'] },
+    items: ['New post'],
+  }))
+  const id = await service.create({ ...input, mode: 'memory', deadlineMs: 60 * 60_000 })
+  await clock.next()
+  const before = store.records.find((w) => w.id === id)!
+  const { lastRunAt, state } = before
+
+  // when
+  await service.extend(id, 30 * 24 * 60 * 60_000)
+
+  // then
+  const after = store.records.find((w) => w.id === id)!
+  expect(after.deadline).toBe(clock.time + 30 * 24 * 60 * 60_000)
+  expect(after).toMatchObject({ id, lastRunAt, state, status: 'active' })
+  await expect(service.extend(id, 31 * 24 * 60 * 60_000)).rejects.toThrow('30 days')
+  await service.change(id, 'cancel', tui)
+  await expect(service.extend(id, 60_000)).rejects.toThrow('not live')
+  await service.stop()
+})
+
+test('a paused memory watch still expires and is cleaned up at its deadline without running', async () => {
+  // given
+  const clock = new Clock(),
+    store = new WatchStore(dir),
+    ended: string[] = []
+  let runs = 0
+  const service = new WatchService(
+    store,
+    async () => {
+      runs++
+      return { verdict: 'quiet' }
+    },
+    async (id) => {
+      ended.push(id)
+    },
+    () => {},
+    clock,
+    () => {},
+    () => false,
+  )
+  await service.start()
+  const id = await service.create({ ...input, mode: 'memory', deadlineMs: 60_000 })
+
+  // when
+  await clock.next()
+
+  // then
+  expect(clock.time).toBe(60_000)
+  expect(runs).toBe(0)
+  expect(store.records.find((w) => w.id === id)?.status).toBe('expired')
+  expect(ended).toEqual([id])
+  await service.stop()
+})
