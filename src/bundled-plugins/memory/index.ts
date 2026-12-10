@@ -6,10 +6,18 @@ import { CronExpressionParser } from 'cron-parser'
 import { z } from 'zod'
 
 import type { SessionOrigin } from '@/agent/session-origin'
-import { buildPluginCronGlobalId, definePlugin, type SpawnSubagentOptions } from '@/plugin'
+import { getConfig } from '@/config'
+import {
+  buildPluginCronGlobalId,
+  type ChannelMessageUnreadEvent,
+  definePlugin,
+  type SpawnSubagentOptions,
+} from '@/plugin'
 import { formatLocalDate } from '@/shared'
 
+import { createAmbientQueue } from './ambient-queue'
 import { createDreamingSubagent, type DreamingPayload } from './dreaming'
+import { createMemoryIngestSubagent, type MemoryIngestPayload } from './ingest'
 import { DEFAULT_INJECTION_BUDGET_BYTES, MIN_INJECTION_BUDGET_BYTES } from './injection-plan'
 import {
   loadMemoryInjectionPlan,
@@ -19,10 +27,12 @@ import {
 } from './load-memory'
 import { createMemoryLoggerSubagent, type MemoryLoggerPayload } from './memory-logger'
 import { preShardBackupPath, streamFilePath, streamsDir, topicsDir } from './paths'
+import { sanitizeProvenanceName } from './provenance-sanitize'
 import { bumpReferenceAccess } from './references/load-references'
 import { createMemoryRememberTool } from './remember-tool'
 import { memoryCommands } from './search-command'
 import { createMemorySearchTool } from './search-tool'
+import type { FragmentProvenance } from './stream-events'
 import { type InjectedMemoryState, partitionRetrievedMemoryItems } from './turn-dedup'
 import { runVectorIndexDoctor } from './vector/doctor'
 import { embed } from './vector/embedder'
@@ -83,6 +93,13 @@ const DREAMING_CRON_JOB_ID = buildPluginCronGlobalId('memory', DREAMING_CRON_KEY
 // queue. Once created, the logger owns the queue through model work and
 // checkpointing; releasing it early could overlap two writers.
 const SPAWN_TIMEOUT_MS = 50_000
+
+// experimental.aggressiveMemory: unread channel messages are distilled per
+// conversation once 50 accumulate or the oldest has waited 10 minutes, so a
+// busy channel costs one fast-model call per 50 messages, not one per message.
+const AMBIENT_BATCH_ITEMS = 50
+const AMBIENT_BATCH_DELAY_MS = 10 * 60_000
+const AMBIENT_MAX_QUEUED_BATCHES = 20
 
 function isValidCronExpression(schedule: string): boolean {
   try {
@@ -429,8 +446,41 @@ export function createMemoryPlugin(deps: MemoryPluginDeps = defaultDeps) {
       // #25964). Boot-only paths that never append never open the DB at all.
       const openAppendVectorStore = deps.openAppendVectorStore(ctx.agentDir)
 
+      const ambientQueue = getConfig().experimental.aggressiveMemory
+        ? createAmbientQueue({
+            maxItems: AMBIENT_BATCH_ITEMS,
+            maxDelayMs: AMBIENT_BATCH_DELAY_MS,
+            maxQueued: AMBIENT_MAX_QUEUED_BATCHES,
+            flush: async (batch) => {
+              ctx.logger.info(`memory-ingest spawn source=${batch.source} items=${batch.items.length}`)
+              await ctx.spawnSubagent(
+                'memory-ingest',
+                { agentDir: ctx.agentDir, ...batch } satisfies MemoryIngestPayload,
+                {
+                  spawnedByOrigin: {
+                    kind: 'system',
+                    component: 'memory-ingest',
+                    ...(batch.where !== undefined ? { triggeredBy: channelOriginOf(batch.where) } : {}),
+                  },
+                },
+              )
+            },
+            onError: (err) => {
+              ctx.logger.error(`memory-ingest spawn failed: ${err instanceof Error ? err.message : String(err)}`)
+            },
+          })
+        : undefined
+
       return {
         subagents: {
+          ...(ambientQueue
+            ? {
+                'memory-ingest': createMemoryIngestSubagent({
+                  onFragmentsAppended: makeAppendHook(openAppendVectorStore),
+                  startupTimeoutMs: spawnTimeoutMs,
+                }),
+              }
+            : {}),
           'memory-logger': createMemoryLoggerSubagent({
             logger: subagentLogger,
             startupTimeoutMs: spawnTimeoutMs,
@@ -458,6 +508,23 @@ export function createMemoryPlugin(deps: MemoryPluginDeps = defaultDeps) {
           },
         },
         hooks: {
+          ...(ambientQueue
+            ? {
+                'channel.message.unread': (event: ChannelMessageUnreadEvent) => {
+                  ambientQueue.add(
+                    unreadSource(event),
+                    unreadProvenance(event),
+                    event.messages.map((message) => ({
+                      anchor: String(message.ts),
+                      author: message.authorName,
+                      authorIsBot: message.authorIsBot,
+                      text: message.text,
+                      observedAt: message.receivedAt,
+                    })),
+                  )
+                },
+              }
+            : {}),
           // Core fires `session.idle` immediately after every prompt completion;
           // the plugin owns the debounce timer so memory-logger only spawns
           // after the user has been quiet for `idleMs`. Re-arming a still-armed
@@ -602,6 +669,7 @@ export function createMemoryPlugin(deps: MemoryPluginDeps = defaultDeps) {
             })()
           },
         },
+        ...(ambientQueue ? { onDispose: () => ambientQueue.dispose() } : {}),
         doctorChecks: {
           'dir-writable': {
             description: 'memory/topics/ exists and is writable',
@@ -694,6 +762,40 @@ export default createMemoryPlugin()
 
 export function createMemoryPluginForTests(overrides: Partial<MemoryPluginDeps> = {}) {
   return createMemoryPlugin({ ...defaultDeps, ...overrides })
+}
+
+// Provenance only: it routes the distiller to the chat's model override, while
+// the `system` origin keeps execution authority.
+function channelOriginOf(where: FragmentProvenance): SessionOrigin {
+  return {
+    kind: 'channel',
+    adapter: where.adapter as Extract<SessionOrigin, { kind: 'channel' }>['adapter'],
+    workspace: where.workspace,
+    chat: where.chat,
+    thread: where.thread ?? null,
+    ...(where.parentChat !== undefined ? { parentChat: where.parentChat } : {}),
+  }
+}
+
+function unreadSource(event: ChannelMessageUnreadEvent): string {
+  return ['channel', event.adapter, event.workspace, event.chat, ...(event.thread ? [event.thread] : [])].join(':')
+}
+
+function unreadProvenance(event: ChannelMessageUnreadEvent): FragmentProvenance {
+  const where: FragmentProvenance = {
+    adapter: event.adapter,
+    workspace: event.workspace,
+    chat: event.chat,
+    thread: event.thread,
+  }
+  const workspaceName = sanitizeProvenanceName(event.workspaceName)
+  const chatName = sanitizeProvenanceName(event.chatName)
+  const parentChatName = sanitizeProvenanceName(event.parentChatName)
+  if (workspaceName !== undefined) where.workspaceName = workspaceName
+  if (chatName !== undefined) where.chatName = chatName
+  if (event.parentChat !== undefined) where.parentChat = event.parentChat
+  if (parentChatName !== undefined) where.parentChatName = parentChatName
+  return where
 }
 
 async function readSize(path: string): Promise<number> {
