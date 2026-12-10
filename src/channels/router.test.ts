@@ -52,7 +52,7 @@ import { effectiveModels } from '@/config/model-overrides'
 import type { PermissionService } from '@/permissions'
 import { createPermissionService } from '@/permissions/permissions'
 import { rolesConfigSchema } from '@/permissions/schema'
-import { createHookBus, type HookBus, type SessionIdleEvent } from '@/plugin'
+import { type ChannelMessageUnreadEvent, createHookBus, type HookBus, type SessionIdleEvent } from '@/plugin'
 import { createStream } from '@/stream'
 import { waitFor } from '@/test-helpers/wait-for'
 import { deliverChannelWakes } from '@/watches/channel'
@@ -89,6 +89,7 @@ import {
   CHANNEL_COMPLETION_CHECK_PROMPT,
   CHANNEL_MAX_OUTPUT_TOKENS,
   composeTurnPrompt,
+  CONTEXT_BUFFER_SIZE,
   CONTINUATION_REACTION_EMOJI,
   createChannelRouter,
   QUEUED_REACTION_EMOJI,
@@ -12753,6 +12754,103 @@ describe('ChannelRouter plugin lifecycle hooks', () => {
     // then
     expect(sessions[0]!.prompts).toHaveLength(1)
     expect(events).toEqual(['idle:ses_fake_1:/tmp/t.jsonl'])
+  })
+
+  test('hands observed messages that never reach a turn to channel.message.unread', async () => {
+    // given
+    const dir = await tempDir()
+    const unread: ChannelMessageUnreadEvent[] = []
+    const hooks: HookBus = {
+      ...createHookBus(),
+      runChannelMessageUnread: (e) => {
+        unread.push(e)
+      },
+      count: (name) => (name === 'channel.message.unread' ? 1 : 0),
+    }
+    const sessions: FakeSession[] = []
+    const router = createChannelRouter({
+      agentDir: dir,
+      configForAdapter: () => baseConfig,
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+      createSessionForChannel: async () => {
+        const fake = new FakeSession()
+        sessions.push(fake)
+        return {
+          session: fake as unknown as AgentSession,
+          sessionId: `ses_fake_${sessions.length}`,
+          dispose: async () => fake.dispose(),
+          hooks,
+          getTranscriptPath: () => undefined,
+        }
+      },
+    })
+    // A second human keeps bob's plain messages on the observe path.
+    await router.route(inbound({ isBotMention: true, authorId: 'carol', authorName: 'carol', text: 'hi bot' }))
+    await router.__testing!.flushDebounce(KEY)
+
+    // when: one more observed message than the context buffer holds
+    for (let i = 0; i <= CONTEXT_BUFFER_SIZE; i++) {
+      await router.route(
+        inbound({
+          externalMessageId: `o${i}`,
+          isBotMention: false,
+          authorId: 'bob',
+          authorName: 'bob',
+          text: `회의 ${i}`,
+        }),
+      )
+    }
+
+    // then: the evicted oldest message is handed over
+    expect(unread.flatMap((e) => e.messages.map((m) => m.text))).toEqual(['회의 0'])
+    expect(unread[0]).toMatchObject({ adapter: KEY.adapter, workspace: KEY.workspace, chat: KEY.chat })
+
+    // when: the session is torn down with the rest still buffered
+    await router.stop()
+
+    // then: every remaining observed message is handed over exactly once
+    const texts = unread.flatMap((e) => e.messages.map((m) => m.text))
+    expect(texts).toEqual(Array.from({ length: CONTEXT_BUFFER_SIZE + 1 }, (_, i) => `회의 ${i}`))
+    expect(texts).not.toContain('hi bot')
+  })
+
+  test('does not hand over observed messages that drained into a turn', async () => {
+    // given
+    const dir = await tempDir()
+    const unread: ChannelMessageUnreadEvent[] = []
+    const hooks: HookBus = {
+      ...createHookBus(),
+      runChannelMessageUnread: (e) => {
+        unread.push(e)
+      },
+      count: (name) => (name === 'channel.message.unread' ? 1 : 0),
+    }
+    const router = createChannelRouter({
+      agentDir: dir,
+      configForAdapter: () => baseConfig,
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+      createSessionForChannel: async () => {
+        const fake = new FakeSession()
+        return {
+          session: fake as unknown as AgentSession,
+          sessionId: 'ses_fake_1',
+          dispose: async () => fake.dispose(),
+          hooks,
+          getTranscriptPath: () => undefined,
+        }
+      },
+    })
+    await router.route(inbound({ isBotMention: true, authorId: 'carol', authorName: 'carol', text: 'hi bot' }))
+    await router.__testing!.flushDebounce(KEY)
+
+    // when: an observed message is followed by an engaged one, then teardown
+    await router.route(inbound({ isBotMention: false, authorId: 'bob', authorName: 'bob', text: 'unrelated' }))
+    await router.route(inbound({ text: 'hey bot' }))
+    await router.__testing!.flushDebounce(KEY)
+    await router.stop()
+
+    // then
+    expect(unread).toEqual([])
   })
 
   test('passes current channel origin and participants to session.idle', async () => {
