@@ -31,6 +31,7 @@ import { preShardBackupPath, streamFilePath, streamsDir, topicsDir } from './pat
 import { sanitizeProvenanceName } from './provenance-sanitize'
 import { bumpReferenceAccess } from './references/load-references'
 import { createMemoryRememberTool } from './remember-tool'
+import { MEMORY_SCOUT_SCHEDULE, memoryScoutPrompt } from './scout'
 import { memoryCommands } from './search-command'
 import { createMemorySearchTool } from './search-tool'
 import type { FragmentProvenance } from './stream-events'
@@ -89,6 +90,7 @@ const DEFAULT_DREAMING_SCHEDULE = '*/30 * * * *'
 // infra-turn discriminator below cannot drift to different ids.
 const DREAMING_CRON_KEY = 'dreaming'
 const DREAMING_CRON_JOB_ID = buildPluginCronGlobalId('memory', DREAMING_CRON_KEY)
+const MEMORY_SCOUT_CRON_KEY = 'memory-scout'
 
 // Bound each fresh session's creation so a stuck factory cannot wedge the
 // queue. Once created, the logger owns the queue through model work and
@@ -507,6 +509,15 @@ export function createMemoryPlugin(deps: MemoryPluginDeps = defaultDeps) {
             subagent: 'dreaming',
             payload: { agentDir: ctx.agentDir } satisfies DreamingPayload,
           },
+          ...(ambientQueue
+            ? {
+                [MEMORY_SCOUT_CRON_KEY]: {
+                  schedule: MEMORY_SCOUT_SCHEDULE,
+                  kind: 'prompt' as const,
+                  prompt: memoryScoutPrompt(buildPluginCronGlobalId('memory', MEMORY_SCOUT_CRON_KEY)),
+                },
+              }
+            : {}),
         },
         hooks: {
           ...(ambientQueue

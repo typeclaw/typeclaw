@@ -28,6 +28,7 @@ import { rmTempDir } from '@/test-helpers/rm-temp-dir'
 import { advanceWatermarkTool } from './append-tool'
 import memoryPlugin, { createMemoryPluginForTests, type MemoryPluginDeps } from './index'
 import { streamFilePath } from './paths'
+import { MEMORY_SCOUT_SCHEDULE } from './scout'
 import { VectorStore } from './vector/store'
 
 // Fake timers replace ~10s of real setTimeout waits used to exercise the idle
@@ -203,6 +204,19 @@ describe('experimental.aggressiveMemory', () => {
     const { exports } = await bootMemoryPlugin(agentDir, {})
     expect(exports.hooks?.['channel.message.unread']).toBeUndefined()
     expect(exports.subagents?.['memory-ingest']).toBeUndefined()
+    expect(exports.cronJobs?.['memory-scout']).toBeUndefined()
+  })
+
+  test('on: schedules the daily memory scout as a plain prompt job', async () => {
+    await writeFile(join(agentDir, 'typeclaw.json'), JSON.stringify({ experimental: { aggressiveMemory: true } }))
+    reloadConfig(agentDir)
+    const { exports } = await bootMemoryPlugin(agentDir, {})
+    const scout = exports.cronJobs?.['memory-scout']
+    expect(scout).toMatchObject({ kind: 'prompt', schedule: MEMORY_SCOUT_SCHEDULE })
+    // No subagent: the scout runs as a fresh session with the agent's own tools.
+    expect(scout).not.toHaveProperty('subagent')
+    // The scout recognizes its own feeds by the job id the watch store records.
+    expect(scout?.kind === 'prompt' ? scout.prompt : '').toContain('"createdByJob":"__plugin_memory_memory-scout"')
   })
 
   test('on: a full batch of unread messages spawns the distiller with the conversation', async () => {
