@@ -161,6 +161,10 @@ After a terminal `channel_reply` promises more work without `continue_after_repl
 
 This exception uses the existing stuck-child backstop. Once it expires, willingness recovery resumes. Ordinary empty-turn recovery remains scoped to the logical turn that started the child; unrelated later turns still recover, and real prose is still delivered while a child runs.
 
+## Skip after a reply
+
+`skip_response` after a reply already landed this turn is accepted as a terminal no-op: the reply stands, and its result tells the model that no further message will be sent. The router keeps that promise. `markTurnSkipped` stamps `skipAfterSendTurn` with the turn, and the post-send recovery in `validateChannelTurn` returns early for that turn. It does not post fresh post-reply prose, queue a willingness reminder, or retry stranded tool use. Without the stamp, a model that sent its final report as a `continue_after_reply: true` reply, skipped, then restated the report would get the restatement delivered as a second copy. The stamp is matched by `turnSeq` and reset at turn start, so later turns recover dropped conclusions as before.
+
 ## Waiting reaction ownership
 
 The router, not a returned reaction-instance ID, owns temporary engagement eyes and continuation hourglasses. `src/channels/waiting-reactions.ts` synchronizes one JSON record per authenticated account, canonical target, and emoji under `channels/waiting-reactions/` before calling the adapter to add it. Preparation captures the authenticated adapter's add capability, so an adapter replacement cannot add as a different account under the old tuple. Owners carry a boot epoch and generation; tuple lanes serialize adds and removals and recheck current ownership before transport. A stale callback can release only its captured owner.

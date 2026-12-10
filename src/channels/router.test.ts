@@ -9278,6 +9278,33 @@ describe('ChannelRouter channel-turn protocol', () => {
     ).toBe(true)
   })
 
+  test('leaf recovery: does NOT post closing prose after the model skipped following its reply', async () => {
+    // Production shape (2026-12): the final report went out as a `continue_after_reply: true`
+    // reply, the model called `skip_response` (told "no further message will be sent"),
+    // then still ended on a reworded summary of the same report. Leaf recovery posted
+    // that summary as a second copy of the answer.
+    const dir = await tempDir()
+    const logs: string[] = []
+    const sent: Array<{ text: string }> = []
+    const { router, sessions } = makeRouter(dir, { logs })
+    router.registerOutbound('discord-bot', async (msg) => {
+      sent.push({ text: msg.text ?? '' })
+      return { ok: true }
+    })
+
+    await router.route(inbound({ text: 'register the order' }))
+    sessions[0]!.onPrompt = async () => {
+      await router.send({ adapter: 'discord-bot', workspace: 'g1', chat: 'c1', text: 'Registered both orders.' })
+      await router.markTurnSkipped({ parentSessionId: 'ses_fake_1', reason: 'final report already posted' })
+      sessions[0]!.setAssistantText('Both orders are registered; the report is in the thread.')
+    }
+    await router.__testing!.flushDebounce(KEY)
+
+    expect(sent.map((s) => s.text)).toEqual(['Registered both orders.'])
+    expect(logs.some((m) => m.includes('post_send_recovery_suppressed cause=skip_after_send'))).toBe(true)
+    expect(logs.some((m) => m.includes('recovering assistant_text_without_channel_tool'))).toBe(false)
+  })
+
   test('leaf recovery: does NOT re-post when the trailing leaf duplicates the reply already sent', async () => {
     // The model called channel_reply (recorded in lastSentText) and the same
     // text is the `stop` leaf. Recovery must not echo a byte-identical re-post,
