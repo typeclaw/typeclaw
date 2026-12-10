@@ -56,8 +56,13 @@ export const fragmentEventSchema = z
     entry: z.string(),
     topic: z.string(),
     body: z.string(),
-    // Deliberate main-agent capture; absent on legacy/logger fragments.
-    kind: z.literal('explicit').optional(),
+    // `explicit`: deliberate main-agent capture. `ambient`: distilled from
+    // third-party content the agent read but never discussed. Absent on
+    // legacy/logger fragments.
+    kind: z.enum(['explicit', 'ambient']).optional(),
+    // Ambient only: local date the cited evidence was observed. A batch can be
+    // written on a later day than its messages arrived.
+    observed: z.string().optional(),
     references: z.array(z.string()).optional(),
     // WHO the evidence is attributable to (display name/handle of the speaker).
     // LLM-supplied by the memory-logger, set ONLY when one transcript speaker

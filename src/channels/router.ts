@@ -7525,8 +7525,37 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
       source: 'observed',
     })
     if (live.contextBuffer.length > CONTEXT_BUFFER_SIZE) {
-      live.contextBuffer.splice(0, live.contextBuffer.length - CONTEXT_BUFFER_SIZE)
+      releaseUnread(live, live.contextBuffer.splice(0, live.contextBuffer.length - CONTEXT_BUFFER_SIZE))
     }
+  }
+
+  // Live observed messages that leave the buffer without draining into a turn
+  // never reach a transcript, so memory-logger cannot see them. Prefetched
+  // scrollback is excluded: every cold start re-reads it.
+  const releaseUnread = (live: LiveSession, items: readonly ObservedInbound[]): void => {
+    if (!live.hooks || live.hooks.count('channel.message.unread') === 0) return
+    const messages = items
+      .filter((item) => item.source === 'observed' && item.text.trim() !== '')
+      .map(({ authorId, authorName, authorIsBot, text, ts, receivedAt }) => ({
+        authorId,
+        authorName,
+        authorIsBot,
+        text,
+        ts,
+        receivedAt,
+      }))
+    if (messages.length === 0) return
+    const origin = live.originRef.current
+    const parentChat = live.room?.parentChat
+    const parentChatName = origin?.kind === 'channel' ? origin.parentChatName : undefined
+    live.hooks.runChannelMessageUnread({
+      ...live.key,
+      ...(live.resolvedNames.workspaceName !== undefined ? { workspaceName: live.resolvedNames.workspaceName } : {}),
+      ...(live.resolvedNames.chatName !== undefined ? { chatName: live.resolvedNames.chatName } : {}),
+      ...(parentChat !== undefined ? { parentChat } : {}),
+      ...(parentChatName !== undefined ? { parentChatName } : {}),
+      messages,
+    })
   }
 
   const enqueue = (
@@ -9576,6 +9605,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     } catch (err) {
       logger.warn(`[channels] abort failed for ${live.keyId}: ${describeError(err)}`)
     }
+    releaseUnread(live, live.contextBuffer)
     await fireSessionEnd(live)
     try {
       await live.dispose()

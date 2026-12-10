@@ -10,8 +10,17 @@ type Clock = FakeTimers.Clock
 
 import type { AgentSession } from '@/agent'
 import { invokeSubagent, type CreateSessionForSubagent, type CreateSessionForSubagentResult } from '@/agent/subagents'
+import { __resetConfigForTesting, reloadConfig } from '@/config/config'
 import { noopPermissionService } from '@/permissions'
-import type { PluginContext, PluginExports, PluginLogger, SessionEndEvent, SessionIdleEvent } from '@/plugin'
+import type {
+  ChannelMessageUnreadEvent,
+  HookContext,
+  PluginContext,
+  PluginExports,
+  PluginLogger,
+  SessionEndEvent,
+  SessionIdleEvent,
+} from '@/plugin'
 import { createPluginContext, createPluginLogger, type SpawnSubagentFn } from '@/plugin/context'
 import { formatLocalDate } from '@/shared'
 import { rmTempDir } from '@/test-helpers/rm-temp-dir'
@@ -164,6 +173,92 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await rmTempDir(agentDir)
+})
+
+describe('experimental.aggressiveMemory', () => {
+  afterEach(() => {
+    __resetConfigForTesting()
+  })
+
+  const unread = (count: number): ChannelMessageUnreadEvent => ({
+    adapter: 'slack',
+    workspace: 'T0123456789',
+    workspaceName: 'acme-corp',
+    chat: 'C0123456789',
+    chatName: 'design',
+    thread: null,
+    parentChat: 'C0000000001',
+    parentChatName: 'general',
+    messages: Array.from({ length: count }, (_, i) => ({
+      authorId: 'U1',
+      authorName: 'Alice',
+      authorIsBot: false,
+      text: `메시지 ${i}`,
+      ts: 1_700_000_000_000 + i,
+      receivedAt: 1_700_000_000_000 + i,
+    })),
+  })
+
+  test('off by default: no unread hook and no distiller', async () => {
+    const { exports } = await bootMemoryPlugin(agentDir, {})
+    expect(exports.hooks?.['channel.message.unread']).toBeUndefined()
+    expect(exports.subagents?.['memory-ingest']).toBeUndefined()
+  })
+
+  test('on: a full batch of unread messages spawns the distiller with the conversation', async () => {
+    // given
+    await writeFile(join(agentDir, 'typeclaw.json'), JSON.stringify({ experimental: { aggressiveMemory: true } }))
+    reloadConfig(agentDir)
+    let spawnedIngest!: (payload: unknown) => void
+    const ingestPayload = new Promise<unknown>((resolve) => {
+      spawnedIngest = resolve
+    })
+    const { exports } = await bootMemoryPlugin(
+      agentDir,
+      {},
+      {
+        spawnSubagent: async (name, payload, options) => {
+          if (name === 'memory-ingest') spawnedIngest({ payload, options })
+        },
+      },
+    )
+    expect(exports.subagents?.['memory-ingest']).toBeDefined()
+
+    // when
+    await exports.hooks!['channel.message.unread']!(unread(50), {} as HookContext)
+
+    // then
+    const { payload, options } = (await ingestPayload) as { payload: unknown; options: unknown }
+    // The chat routes the distiller's model; the system origin keeps its authority.
+    expect(options).toMatchObject({
+      spawnedByOrigin: {
+        kind: 'system',
+        component: 'memory-ingest',
+        triggeredBy: { kind: 'channel', adapter: 'slack', workspace: 'T0123456789', chat: 'C0123456789' },
+      },
+    })
+    expect(payload).toMatchObject({
+      agentDir,
+      source: 'channel:slack:T0123456789:C0123456789',
+      where: {
+        adapter: 'slack',
+        chat: 'C0123456789',
+        chatName: 'design',
+        workspaceName: 'acme-corp',
+        parentChat: 'C0000000001',
+        parentChatName: 'general',
+      },
+      items: expect.arrayContaining([
+        {
+          anchor: '1700000000000',
+          author: 'Alice',
+          authorIsBot: false,
+          text: '메시지 0',
+          observedAt: 1_700_000_000_000,
+        },
+      ]),
+    })
+  })
 })
 
 describe('memory plugin shape', () => {

@@ -1018,8 +1018,15 @@ export const configSchema = z
     // `obsessiveTodo` asks the agent to record every actionable request as a
     // todo, single-step ones included, so todo continuation resumes requests
     // that stop before their result is delivered. Read per session, so a
-    // reload applies to sessions created afterwards.
-    experimental: z.strictObject({ obsessiveTodo: z.boolean().default(false) }).prefault({}),
+    // reload applies to sessions created afterwards. `aggressiveMemory` lets
+    // the memory plugin build memory from channel messages the agent observed
+    // but never answered; the plugin wires its hooks at boot.
+    experimental: z
+      .strictObject({
+        obsessiveTodo: z.boolean().default(false),
+        aggressiveMemory: z.boolean().default(false),
+      })
+      .prefault({}),
   })
   .catchall(z.unknown())
 
@@ -1313,6 +1320,7 @@ export const FIELD_EFFECTS: Record<string, FieldEffect> = {
   branding: 'applied',
   compaction: 'applied',
   'experimental.obsessiveTodo': 'applied',
+  'experimental.aggressiveMemory': 'restart-required',
 }
 
 // Stable JSON for value comparison. Fields are small JSON-shaped objects, so

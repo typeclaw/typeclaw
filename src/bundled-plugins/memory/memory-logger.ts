@@ -4,6 +4,7 @@ import { resolveFallbackChain } from '@/agent/model-fallback'
 import { DEFAULT_MAX_OUTPUT_TOKENS, defaultOutputAllowance } from '@/agent/output-allowance'
 import type { SessionOrigin } from '@/agent/session-origin'
 import { getConfig, resolveModel } from '@/config'
+import { effectiveModels } from '@/config/model-overrides'
 import { type Subagent, readTool } from '@/plugin'
 import { formatLocalDate } from '@/shared'
 
@@ -354,13 +355,15 @@ export type CreateMemoryLoggerSubagentOptions = {
   onReferenceStored?: ReferenceStoredHook
   // Context window and request output allowance of every model the `fast`
   // profile can fall back to.
-  fastModelLimits?: () => PreloadModelLimits[]
+  fastModelLimits?: (origin: SessionOrigin | undefined) => PreloadModelLimits[]
 }
 
 // memory-logger is spawned under a `system` parent origin, so channel model
 // overrides never apply and the global `fast` chain is the one it runs on.
-function defaultFastModelLimits(): PreloadModelLimits[] {
-  return resolveFallbackChain(getConfig().models, 'fast').map((ref) => {
+// Pages are sized for the chain the logger actually runs on: the triggering
+// chat's override when there is one, else the global models.
+export function fastModelLimitsFor(origin: SessionOrigin | undefined): PreloadModelLimits[] {
+  return resolveFallbackChain(effectiveModels(getConfig(), origin), 'fast').map((ref) => {
     const model = resolveModel(ref)
     return {
       contextWindow: model.contextWindow,
@@ -373,7 +376,7 @@ export function createMemoryLoggerSubagent(
   options: CreateMemoryLoggerSubagentOptions = {},
 ): Subagent<MemoryLoggerPayload> {
   const logger = options.logger ?? consoleLogger
-  const fastModelLimits = options.fastModelLimits ?? defaultFastModelLimits
+  const fastModelLimits = options.fastModelLimits ?? fastModelLimitsFor
   // The handler runs one logger spawn at a time per agentDir (inFlightKey), so a
   // single mutable cell safely carries this spawn's origin to the append tool.
   let currentOrigin: SessionOrigin | undefined
@@ -495,7 +498,7 @@ export function createMemoryLoggerSubagent(
       ): Promise<TranscriptPreload | null> => {
         let models: PreloadModelLimits[]
         try {
-          models = fastModelLimits()
+          models = fastModelLimits(ctx.payload.origin)
         } catch (err) {
           logger.warn(
             `[memory-logger] preload skipped: cannot resolve fast model limits: ${err instanceof Error ? err.message : String(err)}`,
