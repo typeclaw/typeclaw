@@ -60,6 +60,10 @@ All fields are **restart-required** — the plugin reads them once at boot. The 
 
 With `verbatim: true`, the existing reference writer also stores the exact body and links its returned slug from `references`. Credential checks run before either write. Fragment and reference writes use memory-logger's vector hooks for immediate retrieval. Dreaming gives deliberate capture weight while retaining its normal consolidation, deduplication, citation-superset, and runtime-owned frontmatter rules. Memory-logger skips facts already saved by successful `memory_remember` calls in the transcript.
 
+## Ambient capture (experimental)
+
+When `experimental.aggressiveMemory` is on, the plugin also registers the `memory-ingest` subagent and a `channel.message.unread` hook. Observed channel messages that never reach a turn are batched per conversation (50 messages or 10 minutes) and distilled into `kind: "ambient"` fragments by a tool-less fast-model session whose only tool appends an ambient fragment. `source` is the conversation id, `entry` the cited message timestamp, and `where` the runtime-stamped coordinates. Dreaming treats ambient fragments as attributed, tentative reports until a second day or a non-ambient fragment confirms them. See [Ambient capture](https://typeclaw.dev/docs/internals/memory#ambient-capture-experimental).
+
 ## Provenance-aware recall
 
 Fragments can carry runtime-stamped `where` coordinates (`adapter`, workspace/chat/thread IDs, captured names, and Discord parent-room metadata) plus an attributed `who`. A topic derives searchable provenance only from its **active** `fragments:` children. `superseded:` evidence is excluded, and unresolved citations remain explicit rather than receiving invented metadata. The same eligible children determine scope eligibility, lexical matching, and returned `provenance`, so a multi-workspace topic cannot return another workspace's child details through a scoped result.
