@@ -132,16 +132,19 @@ export function createWatchTool(
           }),
         }
       } else if (input.action === 'list') {
-        details = scoped.map(({ id, description, status, mode, nextRunAt, deadline, createdByOrigin }) => ({
-          id,
-          description,
-          status,
-          mode,
-          nextRunAt,
-          deadline,
-          // Lets an automated creator (a cron job) recognize the watches it owns.
-          ...(createdByOrigin.kind === 'cron' ? { createdByJob: createdByOrigin.jobId } : {}),
-        }))
+        details = scoped.map(
+          ({ id, description, status, mode, nextRunAt, deadline, createdByOrigin, consecutiveFailures }) => ({
+            id,
+            description,
+            status,
+            mode,
+            nextRunAt,
+            deadline,
+            failures: consecutiveFailures,
+            // Lets an automated creator (a cron job) recognize the watches it owns.
+            ...(createdByOrigin.kind === 'cron' ? { createdByJob: createdByOrigin.jobId } : {}),
+          }),
+        )
       } else {
         const row = scoped.find((w) => w.id === input.id)
         if (!row) throw new Error('No such watch in this conversation')

@@ -782,3 +782,32 @@ test('a paused memory watch still expires and is cleaned up at its deadline with
   expect(ended).toEqual([id])
   await service.stop()
 })
+
+test('list reports mode, failures and the creating cron job, and extend renews through the tool', async () => {
+  // given: a cron-created memory watch whose probe has failed once
+  const { service, clock } = await fixture(async () => {
+    throw new Error('feed unreachable')
+  })
+  const unregister = registerWatchRuntime(dir, { service, registry: new ProbeRegistry() })
+  const tool = createWatchTool(dir, () => tui, createPermissionService())
+  const call = async (args: Record<string, unknown>) =>
+    (await tool.execute('call', args, undefined, undefined, {} as never)).details
+  try {
+    const scout = { kind: 'cron', jobId: '__plugin_memory_memory-scout', jobKind: 'prompt' } as const
+    const id = await service.create({ ...input, mode: 'memory', createdByOrigin: scout, wakeTarget: { kind: 'fresh' } })
+    await clock.next()
+
+    // when
+    const listed = (await call({ action: 'list' })) as Array<Record<string, unknown>>
+    const extended = (await call({ action: 'extend', id, deadline: '30d' })) as { deadline: number }
+
+    // then
+    expect(listed).toEqual([
+      expect.objectContaining({ id, mode: 'memory', failures: 1, createdByJob: '__plugin_memory_memory-scout' }),
+    ])
+    expect(extended.deadline).toBe(clock.time + 30 * 24 * 60 * 60_000)
+  } finally {
+    unregister()
+    await service.stop()
+  }
+})
