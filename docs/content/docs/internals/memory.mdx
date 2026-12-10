@@ -127,6 +127,8 @@ While reading streams, dreaming watches for **repeated multi-step procedures** a
 
 Forms B and C are **passive recommendations** recorded as topic shards (exempt from the one-sentence belief rule — they keep a rationale paragraph plus the `proposal:` line). A shard alone never authorizes action; the main agent acts only when a current user request makes the suggestion relevant. The codifying bar is the same for all three: multi-step, recurred across ≥2 fragments (ideally across days), clearly statable trigger, and generalizable. No speculative skills — one the agent never reaches for is dead weight in the prompt budget.
 
+A skill holds the current procedure, not a log of past runs. Refinement rewrites the whole skill; dated observations, message ids, and current-state snapshots belong in cited topic shards. Each run, `findOverBudgetSkills` measures every `memory/skills/*/SKILL.md` and lists the ones with a description over 1024 characters (the Agent Skills limit) or a body over 12,000 characters in an "Over the skill budget" table. Dreaming rewrites those as the current procedure, keeping every trigger, step, and thing not to do. The flag never blocks a write or stops a skill from loading, and a skill it cannot read is skipped with a warning instead of failing the run. An over-budget skill also counts as work for a run that would otherwise write nothing.
+
 ## Injection: memory always lands in the user turn
 
 Memory is injected per turn into the user prompt; the system prompt never contains long-term memory; vector memory is always on.

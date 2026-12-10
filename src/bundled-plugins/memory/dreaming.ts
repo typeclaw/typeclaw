@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs'
 import { mkdir, readdir, readFile, unlink, writeFile } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 
+import { parseFrontmatter } from '@earendil-works/pi-coding-agent'
 import { z } from 'zod'
 
 import { withGitLock } from '@/git/mutex'
@@ -78,6 +79,19 @@ type OverBudgetShard = {
   heading: string
   estimatedTokens: number
 }
+
+type OverBudgetSkill = {
+  name: string
+  descriptionChars: number
+  bodyChars: number
+}
+
+// The Agent Skills spec limit pi checks on load. Every description is paid in
+// each session's skill catalog, so an over-long one costs every turn.
+const SKILL_DESCRIPTION_MAX_CHARS = 1024
+// Roughly 3,000 tokens. A procedure longer than this has usually absorbed dated
+// history from repeated refinements rather than grown real steps.
+const SKILL_BODY_MAX_CHARS = 12_000
 
 const consoleLogger: DreamingLogger = {
   info: (m) => console.warn(m),
@@ -1152,7 +1166,7 @@ The file format. The skill loader only reads the YAML frontmatter's \`name\` and
 \`\`\`
 ---
 name: <name>
-description: One paragraph stating when to use the skill. Spell out triggers verbatim — phrases the user is likely to type, file types, error messages. A vague description means the skill never activates.
+description: One paragraph stating when to use the skill. Spell out triggers verbatim — phrases the user is likely to type, file types, error messages. A vague description means the skill never activates. Keep it under ${SKILL_DESCRIPTION_MAX_CHARS} characters: every session's skill list carries it.
 source: muscle-memory
 ---
 
@@ -1168,7 +1182,9 @@ Naming and path rules:
 - Do not use the \`typeclaw-\` prefix — that namespace is reserved for skills shipped with the typeclaw package, and a collision with a system skill silently drops your skill (system wins).
 - If a skill with the same name already exists under \`.agents/skills/\` (user-installed), your skill will lose the collision too. List \`.agents/skills/\` once before picking a name to avoid this.
 
-Refining a stale skill. If new fragments show the procedure has changed, \`write\` a new version to the same \`memory/skills/<name>/SKILL.md\` path — \`write\` overwrites. You cannot \`rm\` files; outright deletion of muscle-memory skills is the user's call, not yours. Refinement is your only response to a stale skill, and it is always sufficient as long as the skill is still about a real procedure.
+A skill holds the current procedure only: triggers, steps, and things not to do. It is not a log. Leave out dated observations and incident stories ("observed on 10/7 that..."), the ids of past messages or runs, and snapshots of current state ("the current round is the semifinal"). Keep a date or identifier that the procedure itself uses, such as a deadline, a channel id to post to, or an endpoint. A dated fact belongs in a topic shard, where it is cited and can be superseded. Keep the body under ${SKILL_BODY_MAX_CHARS} characters.
+
+Refining a stale skill. If new fragments show the procedure has changed, \`write\` a new version to the same \`memory/skills/<name>/SKILL.md\` path — \`write\` overwrites. Rewrite the whole skill as the procedure that is true now; do not append what happened this time below the old steps. You cannot \`rm\` files; outright deletion of muscle-memory skills is the user's call, not yours. Refinement is your only response to a stale skill, and it is always sufficient as long as the skill is still about a real procedure.
 
 Do not create skills speculatively. A skill the main agent never reaches for is dead weight in the prompt budget. If you cannot point to specific fragments showing the procedure recurring, do not write the skill.
 
@@ -1218,7 +1234,7 @@ Do not suggest CLIs or plugins speculatively. The same recurrence + generalizabi
 
 # Doing nothing is a valid outcome
 
-If no inlined fragment clears the bar, AND no procedure clears the muscle-memory bar, AND every existing topic looks well-shaped at its current strength (no obvious merge, split, rename, or terse-demotion candidates), do not write shards and do not write a skill just to touch something. Stop without writing. The point of dreaming is consolidation, not activity. The runtime advances the watermark either way. But: if there ARE new fragments, or if the strength table shows topics that should clearly rebalance, the run is productive even without skill activity — rebalancing IS work.`
+If no inlined fragment clears the bar, AND no procedure clears the muscle-memory bar, AND every existing topic looks well-shaped at its current strength (no obvious merge, split, rename, or terse-demotion candidates), AND the user prompt lists no skill as over the skill budget, do not write shards and do not write a skill just to touch something. Stop without writing. The point of dreaming is consolidation, not activity. The runtime advances the watermark either way. But: if there ARE new fragments, or if the strength table shows topics that should clearly rebalance, the run is productive even without skill activity — rebalancing IS work.`
 
 function buildInitialPrompt(
   payload: DreamingPayload,
@@ -1226,6 +1242,7 @@ function buildInitialPrompt(
   strengths: ShardStrength[],
   relatedSlugs: readonly string[],
   overBudget: OverBudgetShard[],
+  overBudgetSkills: OverBudgetSkill[],
 ): string {
   const today = formatLocalDate()
   const lines: string[] = [
@@ -1268,6 +1285,16 @@ function buildInitialPrompt(
       'Over the embedding budget. These shards are too long for the embedding model — their tail is truncated and never reaches semantic retrieval. Per rule 8, compact each into the one-belief-sentence form (or split a genuinely-two-belief shard), preserving EVERY `fragments:`/`superseded:` id. Do not drop a citation to save tokens.',
       '',
       overBudgetTable,
+    )
+  }
+
+  const overBudgetSkillsTable = renderOverBudgetSkillsTable(overBudgetSkills)
+  if (overBudgetSkillsTable.length > 0) {
+    lines.push(
+      '',
+      `Over the skill budget. These muscle-memory skills have a description over ${SKILL_DESCRIPTION_MAX_CHARS} characters or a body over ${SKILL_BODY_MAX_CHARS} characters, which usually means past refinements appended history instead of rewriting the procedure. Rewrite each one as the current procedure: keep every trigger, step, and thing not to do, including any date or identifier a step uses; drop dated observations, the ids of past messages or runs, incident stories, and superseded state. Git keeps the old version.`,
+      '',
+      overBudgetSkillsTable,
     )
   }
 
@@ -1449,6 +1476,57 @@ function findOverBudgetShards(shards: TopicShard[]): OverBudgetShard[] {
     .sort((a, b) => b.estimatedTokens - a.estimatedTokens || a.slug.localeCompare(b.slug))
 }
 
+// The budget is advisory, so a skill that cannot be read is skipped with a
+// warning rather than failing the whole dreaming run.
+async function findOverBudgetSkills(agentDir: string, logger: DreamingLogger): Promise<OverBudgetSkill[]> {
+  const skillsDir = join(agentDir, 'memory', 'skills')
+  let names: string[]
+  try {
+    names = await readdir(skillsDir)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+      logger.warn(`[dreaming] skill budget skipped: cannot list ${skillsDir}: ${(err as Error).message}`)
+    }
+    return []
+  }
+  const skills: OverBudgetSkill[] = []
+  for (const name of names.sort()) {
+    let content: string
+    try {
+      content = await readFile(join(skillsDir, name, 'SKILL.md'), 'utf8')
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        logger.warn(`[dreaming] skill budget skipped ${name}: ${(err as Error).message}`)
+      }
+      continue
+    }
+    let parsed: { frontmatter: Record<string, unknown>; body: string }
+    try {
+      parsed = parseFrontmatter(content)
+    } catch {
+      // Malformed YAML: pi already reports it when loading skills, and there
+      // is no description to measure.
+      continue
+    }
+    const description = typeof parsed.frontmatter.description === 'string' ? parsed.frontmatter.description : ''
+    const skill = { name, descriptionChars: description.length, bodyChars: parsed.body.length }
+    if (skill.descriptionChars > SKILL_DESCRIPTION_MAX_CHARS || skill.bodyChars > SKILL_BODY_MAX_CHARS) {
+      skills.push(skill)
+    }
+  }
+  return skills
+}
+
+function renderOverBudgetSkillsTable(skills: readonly OverBudgetSkill[]): string {
+  if (skills.length === 0) return ''
+  const lines = ['| skill | description chars | body chars |', '| --- | ---: | ---: |']
+  for (const skill of skills) {
+    lines.push(`| ${escapeTableCell(skill.name)} | ${skill.descriptionChars} | ${skill.bodyChars} |`)
+  }
+  return lines.join('\n')
+}
+
 function renderOverBudgetTable(overBudget: readonly OverBudgetShard[]): string {
   if (overBudget.length === 0) return ''
   const lines = ['| slug | heading | est. tokens |', '| --- | --- | ---: |']
@@ -1538,6 +1616,7 @@ export function createDreamingSubagent(options: CreateDreamingSubagentOptions = 
       // does not apply. Gate on the same `index.db` existence the vector ops use.
       const vectorActive = existsSync(join(ctx.payload.agentDir, 'memory', '.vectors', 'index.db'))
       const overBudget = vectorActive ? findOverBudgetShards(await loadAllShards(ctx.payload.agentDir)) : []
+      const overBudgetSkills = await findOverBudgetSkills(ctx.payload.agentDir, logger)
       const relatedSlugs = await findRelatedShardSlugs(
         ctx.payload.agentDir,
         batch,
@@ -1550,7 +1629,7 @@ export function createDreamingSubagent(options: CreateDreamingSubagentOptions = 
       let providerFailure: Error | undefined
       try {
         await runSession({
-          userPrompt: buildInitialPrompt(ctx.payload, batch, strengths, relatedSlugs, overBudget),
+          userPrompt: buildInitialPrompt(ctx.payload, batch, strengths, relatedSlugs, overBudget, overBudgetSkills),
           onProviderFailure: (error) => {
             providerFailure = error
           },
@@ -1648,7 +1727,7 @@ export function createDreamingSubagent(options: CreateDreamingSubagentOptions = 
       try {
         await commit(ctx.payload.agentDir)
         logger.info(
-          `[dreaming] done topics_created=${metrics.topicsCreated} topics_removed=${metrics.topicsRemoved} superseded_new=${metrics.supersededDelta} fragments_dropped=${compaction.fragmentsDropped} over_budget=${overBudget.length} references_demoted=${referencesDemoted} references_evicted=${referencesEvicted} elapsed_ms=${Date.now() - start} ${formatMemorySnapshot()}`,
+          `[dreaming] done topics_created=${metrics.topicsCreated} topics_removed=${metrics.topicsRemoved} superseded_new=${metrics.supersededDelta} fragments_dropped=${compaction.fragmentsDropped} over_budget=${overBudget.length} over_budget_skills=${overBudgetSkills.length} references_demoted=${referencesDemoted} references_evicted=${referencesEvicted} elapsed_ms=${Date.now() - start} ${formatMemorySnapshot()}`,
         )
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err)

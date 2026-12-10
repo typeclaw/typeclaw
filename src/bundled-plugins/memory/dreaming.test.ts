@@ -1946,3 +1946,53 @@ describe('dreaming over-budget compaction signal', () => {
     expect(prompts[0]).not.toContain('Over the embedding budget')
   })
 })
+
+describe('dreaming over-budget skill signal', () => {
+  async function writeSkill(name: string, description: string, body: string): Promise<void> {
+    await mkdir(join(agentDir, 'memory', 'skills', name), { recursive: true })
+    await writeFile(
+      join(agentDir, 'memory', 'skills', name, 'SKILL.md'),
+      `---\nname: ${name}\ndescription: ${description}\nsource: muscle-memory\n---\n\n${body}`,
+    )
+  }
+
+  test('flags a skill whose body grew past the budget', async () => {
+    await writeFile(streamFile('2026-05-16'), fragmentLine('seed'))
+    await writeSkill('schedule-lookup', 'Use when asked for the schedule.', '- observed on 10/7 that...\n'.repeat(600))
+
+    const { prompts } = await invokeDreaming(agentDir)
+
+    expect(prompts[0]).toContain('Over the skill budget')
+    expect(prompts[0]).toContain('| schedule-lookup |')
+  })
+
+  test('flags a skill whose description is over the Agent Skills limit', async () => {
+    await writeFile(streamFile('2026-05-16'), fragmentLine('seed'))
+    await writeSkill('futures-alert', `Use when ${'경기 일정 '.repeat(200)}`, '# Futures alert\n')
+
+    const { prompts } = await invokeDreaming(agentDir)
+
+    expect(prompts[0]).toContain('Over the skill budget')
+    expect(prompts[0]).toContain('| futures-alert |')
+  })
+
+  test('skips an unreadable skill and still flags an oversized one', async () => {
+    await writeFile(streamFile('2026-05-16'), fragmentLine('seed'))
+    await mkdir(join(agentDir, 'memory', 'skills', 'broken', 'SKILL.md'), { recursive: true })
+    await writeSkill('schedule-lookup', 'Use when asked for the schedule.', '- observed on 10/7 that...\n'.repeat(600))
+
+    const { prompts } = await invokeDreaming(agentDir)
+
+    expect(prompts[0]).toContain('| schedule-lookup |')
+    expect(prompts[0]).not.toContain('| broken |')
+  })
+
+  test('does not flag a compact skill', async () => {
+    await writeFile(streamFile('2026-05-16'), fragmentLine('seed'))
+    await writeSkill('release-checklist', 'Use when cutting a release.', '# Release\n\n1. Bump the version.\n')
+
+    const { prompts } = await invokeDreaming(agentDir)
+
+    expect(prompts[0]).not.toContain('Over the skill budget')
+  })
+})
