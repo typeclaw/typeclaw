@@ -285,6 +285,11 @@ export const TURN_FAILED_REACTION_EMOJI = 'warning'
 // Best-effort "zipping it / going quiet" ack dropped on the triggering message
 // when the model disengages (channel_disengage); fire-and-forget like engage :eyes:.
 export const DISENGAGE_REACTION_EMOJI = 'zipper_mouth_face'
+
+export const ENGAGEMENT_PATTERN_NOTE =
+  '[runtime note: this message woke you because it matched an engagement pattern the operator configured ' +
+  'in `engagement.patterns`, not necessarily because anyone addressed you. Handle it the way this chat ' +
+  'calls for; if it needs nothing from you, reply `NO_REPLY`.]'
 // Per-adapter fallback for platforms that cannot render the default. GitHub's
 // Reactions API is a fixed 8-emoji set with no zipper-mouth; 'confused' is the
 // closest "stepping back" signal it can post, so a GitHub disengage still acks
@@ -820,6 +825,9 @@ type QueuedInbound = {
   githubReviewRound?: GithubReviewFollowupRound
   githubReviewThreadCloseout?: GithubReviewThreadCloseout
   routingNote?: string
+  // An operator engagement pattern woke the agent for this message. Kept off
+  // routingNote, which outreach binding reads as a participant-origin hint.
+  patternWake?: true
   // The outreach this reply selected (null: none or ambiguous); bound to the
   // turn that answers it by bindTurnOutreach.
   outreach?: OutreachOrigin | null
@@ -7349,6 +7357,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
       // engage so it self-clears once the first turn advances `turnSeq`; explicit
       // address (mention/reply/DM) keeps the historical silent-on-empty path.
       live.coldStartSoloFallbackTurnActive =
+        decision !== 'pattern' &&
         live.createdFromColdStart &&
         live.turnSeq === 0 &&
         effectiveHumans <= 1 &&
@@ -7375,6 +7384,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
         engageReaction,
         admission.inputId,
         outreach,
+        decision === 'pattern',
       )
 
       // Start showing "typing..." the moment we know we're going to engage,
@@ -7525,10 +7535,12 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     engageReaction: WaitingReactionHandle | null,
     inputId: string,
     outreach?: OutreachOrigin | null,
+    patternWake = false,
   ): void => {
     clearQueuedEngageReactions(live)
     live.promptQueue.push({
       inputId,
+      ...(patternWake ? { patternWake: true as const } : {}),
       ...(outreach !== undefined ? { outreach } : {}),
       text: event.text,
       ...(event.referenceContext !== undefined ? { referenceContext: event.referenceContext } : {}),
@@ -11416,7 +11428,15 @@ export function composeTurnPrompt(
   // The gate gets us into the turn; the model decides whether to speak.
   // Cache-neutral (user-turn suffix), and skipped when the loop guard already
   // fired to avoid stacking two silence notices in one turn.
-  if (hasChatInput && state.groupChatNudge === true && !state.loopGuardActive) {
+  // A pattern wake is operator-requested work, so "reply only when addressed"
+  // would talk the model out of it; derived from the batch, not session state,
+  // so a later chatter message cannot re-arm the nudge before the turn runs.
+  if (
+    hasChatInput &&
+    state.groupChatNudge === true &&
+    !state.loopGuardActive &&
+    !batch.some((item) => item.patternWake === true)
+  ) {
     parts.push(
       '---',
       '**[SYSTEM MESSAGE — not from a human]**',
@@ -11559,11 +11579,13 @@ function formatInboundPromptLines(
     text: string
     referenceContext?: InboundReferenceContext
     routingNote?: string
+    patternWake?: true
   },
   adapter: AdapterId,
   maxTextChars?: number,
 ): string {
   const lines = inbound.routingNote !== undefined ? [inbound.routingNote] : []
+  if (inbound.patternWake === true) lines.push(ENGAGEMENT_PATTERN_NOTE)
   lines.push(...(inbound.referenceContext?.sources.map(renderQuoteAnchor) ?? []))
   lines.push(
     formatAuthorLine(
