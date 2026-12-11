@@ -1024,8 +1024,9 @@ export const configSchema = z
     // `reflectionInAction` (formerly `retrospect`) pauses the agent at a
     // surprise (the same tool failure twice, a todo item closed) with
     // what was asked, what it did, and what is open, and asks for one concrete
-    // next step; read at each tool
-    // result, so a reload applies to running sessions too.
+    // next step; it also checks the requester's next message against what the
+    // previous request closed. Read at each tool result, so a reload applies to
+    // running sessions too.
     experimental: z
       .strictObject({
         obsessiveTodo: z.boolean().default(false),
