@@ -1574,6 +1574,28 @@ describe('migrateLegacyConfigShape', () => {
     expect(result.applied).toEqual([{ kind: 'rename-eval-to-codemode' }])
   })
 
+  test('renames experimental.retrospect to reflectionInAction, keeping its value', () => {
+    const result = migrateLegacyConfigShape({
+      models: { default: VALID_MODEL },
+      experimental: { obsessiveTodo: true, retrospect: true },
+    })
+    expect(result.json).toEqual({
+      models: { default: VALID_MODEL },
+      experimental: { obsessiveTodo: true, reflectionInAction: true },
+    })
+    expect(result.applied).toEqual([{ kind: 'rename-experimental-retrospect' }])
+    expect(configSchema.parse(result.json).experimental.reflectionInAction).toBe(true)
+  })
+
+  test('keeps an explicit reflectionInAction over a leftover retrospect', () => {
+    const result = migrateLegacyConfigShape({
+      models: { default: VALID_MODEL },
+      experimental: { retrospect: true, reflectionInAction: false },
+    })
+    expect(result.json).toEqual({ models: { default: VALID_MODEL }, experimental: { reflectionInAction: false } })
+    expect(result.applied).toEqual([{ kind: 'rename-experimental-retrospect' }])
+  })
+
   test('returns applied: [] when nothing migrated', () => {
     const result = migrateLegacyConfigShape({ models: { default: VALID_MODEL }, port: 9001 })
     expect(result.applied).toEqual([])

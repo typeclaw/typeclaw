@@ -861,7 +861,10 @@ type ObservedInbound = {
 
 type TimedAttachment = { ts: number; attachment: InboundAttachment; current?: boolean }
 
-type ChannelAgentSession = AgentSession & { getAbortReason?: () => string | undefined; resetLoopGuard?: () => void }
+type ChannelAgentSession = AgentSession & {
+  getAbortReason?: () => string | undefined
+  resetLoopGuard?: (request?: string) => void
+}
 
 // Provenance of a queued system reminder, which decides whether the
 // reminder-only drain iteration it drives CONTINUES the current logical turn or
@@ -6431,10 +6434,10 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
         // Only a fresh inbound batch is a new request. Retry and wakeup turns
         // (empty batch, reminders only) keep the loop guard's history so a
         // stranded or aborted cycle cannot clear itself through a retry.
-        if (isRealUserTurn) live.session.resetLoopGuard?.()
+        const retrievalQuery = composeRetrievalQuery(batch)
+        if (isRealUserTurn) live.session.resetLoopGuard?.(retrievalQuery)
         await awaitLatestTodoOutcomeWrite(live)
         await recordTodoTurnStart(live, batch)
-        const retrievalQuery = composeRetrievalQuery(batch)
         // A fresh real-user batch opens a new logical turn. Capture its question
         // shape as PENDING (committed only once the turn completes below). The
         // drain is serial and retries are reminder-only, so a prior pending must
@@ -8595,7 +8598,6 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     let messageId: string | undefined
     let messageIds: readonly string[] | undefined
     let reactionRef: ReactionRef | undefined
-    let deliveredText: string | undefined
     try {
       if (hasOutboundReviewer()) {
         const reviewed = await reviewOutbound({
@@ -8611,10 +8613,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
         })
         // Admission, duplicate reservations and output-kind decisions stay based
         // on the authored text. A nondeterministic reviewer cannot evade them.
-        if (msg.text !== undefined) {
-          msg = { ...msg, text: reviewed }
-          deliveredText = reviewed
-        }
+        if (msg.text !== undefined) msg = { ...msg, text: reviewed }
       }
       for (const cb of snapshot) {
         if (dependentLiveSend && !inboundJournal.health().available) {
@@ -8784,7 +8783,9 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
       ...(messageId !== undefined ? { messageId } : {}),
       ...(messageIds !== undefined ? { messageIds } : {}),
       ...(reactionRef !== undefined ? { reactionRef } : {}),
-      ...(deliveredText !== undefined ? { deliveredText } : {}),
+      // The text the adapter was given, after reasoning-strip, quote anchor and
+      // review; empty for an attachments-only send.
+      deliveredText: msg.text ?? '',
     }
   }
 

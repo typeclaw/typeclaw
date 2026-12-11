@@ -89,9 +89,9 @@ import {
   withPromptCacheKey,
 } from './prompt-cache-key'
 import { wrapTransformContextWithLocalFailureMarker } from './provider-error'
+import { attachReflection } from './reflection'
 import { createReloadTool } from './reload-tool'
 import type { RestartHandoffOrigin } from './restart-handoff'
-import { attachRetrospect } from './retrospect'
 import type { SubagentBashPolicy } from './reviewer-bash-policy'
 import { loadSelf } from './self'
 import { SESSION_META_CUSTOM_TYPE, sessionMetaPayload } from './session-meta'
@@ -287,7 +287,7 @@ export type CreateSessionOptions = {
 }
 
 export type CreateSessionResult = {
-  session: AgentSession & { getAbortReason?: () => string | undefined; resetLoopGuard?: () => void }
+  session: AgentSession & { getAbortReason?: () => string | undefined; resetLoopGuard?: (request?: string) => void }
   dispose: () => Promise<void>
   getAbortReason?: () => string | undefined
 }
@@ -762,14 +762,14 @@ export async function createSessionWithDispose(options: CreateSessionOptions = {
   // request starts. Runtime retries and reminders of the same request must not,
   // or an aborted cycle could clear itself by being retried.
   const loopGuardSessionId = options.plugins?.sessionId ?? sessionManager.getSessionId()
-  const retrospectOrigin = getOrigin()
-  const retrospect =
-    retrospectOrigin?.kind === 'channel' || retrospectOrigin?.kind === 'tui'
-      ? attachRetrospect(session, {
-          retrospect: () => getConfig().experimental.retrospect,
+  const reflectionOrigin = getOrigin()
+  const reflection =
+    reflectionOrigin?.kind === 'channel' || reflectionOrigin?.kind === 'tui'
+      ? attachReflection(session, {
+          reflectionInAction: () => getConfig().experimental.reflectionInAction,
           obsessiveTodo: () => getConfig().experimental.obsessiveTodo,
           readTodos: () => {
-            const scope = resolveTodoScope(getOrigin() ?? retrospectOrigin)
+            const scope = resolveTodoScope(getOrigin() ?? reflectionOrigin)
             return scope === null ? null : readTodoListSync(options.plugins?.agentDir ?? process.cwd(), scope)
           },
           deliver: (text) =>
@@ -784,9 +784,9 @@ export async function createSessionWithDispose(options: CreateSessionOptions = {
               ),
         })
       : undefined
-  const resetLoopGuard = () => {
+  const resetLoopGuard = (request?: string) => {
     resetSharedLoopGuardSession(loopGuardSessionId)
-    retrospect?.reset()
+    reflection?.reset(request)
   }
   const sessionWithAbortReason = Object.assign(session, { getAbortReason, resetLoopGuard })
   const unsubLoopGuardTurn = attachLoopGuardTurnTracking(session.agent, () => {
@@ -883,7 +883,7 @@ export async function createSessionWithDispose(options: CreateSessionOptions = {
     unsubLoopGuardTurn()
     unsubRestart?.()
     unsubToolNudge()
-    retrospect?.dispose()
+    reflection?.dispose()
     if (materializedSkills) await materializedSkills.dispose()
   }
   return { session: sessionWithAbortReason, dispose, getAbortReason }

@@ -616,7 +616,7 @@ describe('createKakaotalkAdapter — outbound', () => {
       chat: '111',
       text: 'hello',
     })
-    expect(result).toEqual({ ok: true, messageId: 'L1', messageIds: ['L1'] })
+    expect(result).toEqual({ ok: true, deliveredText: 'hello', messageId: 'L1', messageIds: ['L1'] })
     expect(client.sendMessageCalls).toEqual([{ chatId: '111', text: 'hello' }])
 
     await adapter.stop()
