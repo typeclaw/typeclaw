@@ -940,7 +940,9 @@ function containsEscapeOrComment(command: string): boolean {
 type SafeCd = { kind: 'none' } | { kind: 'unsafe' } | { kind: 'safe'; cwd: string; rest: string }
 
 function parseSafeCdPrefix(command: string, baseCwd: string): SafeCd {
-  const match = command.match(/^\s*cd\s+("[^"]*"|'[^']*'|[^\s'"]+)\s+&&\s*(\S[\s\S]*?)\s*$/)
+  const match = command.match(
+    /^\s*cd\s+("[^"]*"|'[^']*'|[^\s'"]+)\s+(?:&&|\|\|[ \t]*exit[ \t]*[;\n])\s*(\S[\s\S]*?)\s*$/,
+  )
   if (match === null) return { kind: 'none' }
   const dir = stripPairedQuotes(match[1] as string)
   if (!isSafeCdDirectory(dir)) return { kind: 'unsafe' }
