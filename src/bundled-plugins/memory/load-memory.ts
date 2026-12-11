@@ -110,14 +110,20 @@ function unchangedRetrievedItemReference(item: RetrievedMemoryItem): string {
   return 'recent observation — unchanged since earlier this session; call `memory_search({ query: ... })` with terms from this heading to re-read the full text.'
 }
 
+// Channel turns show the strongest matches as belief lines and the next ones as
+// slug-only hints. Agents rarely call `memory_search` on their own, so a fact the
+// turn needs must be inline, while weaker matches only need to be findable.
+const CHANNEL_BELIEF_LINES = 3
+const CHANNEL_HINT_SLUGS = 5
+
 // Vector turns inject the top-K relevant memories (not all shards).
-// Same merged `# Memory` channel preamble as the fallback index, so the passive-
-// context guarantees hold regardless of which branch ran.
 //
 // Channel origins get headings only (excerpt stripped, fetched on demand via
 // `memory_search`), matching the channel policy that channels never carry
 // bodies — a heading is a self-contained belief sentence, so the body is dead
-// weight until the model decides the topic is worth opening.
+// weight until the model decides the topic is worth opening. Past the first
+// CHANNEL_BELIEF_LINES items only topic/reference slugs remain as hints; a
+// lower-ranked recent observation has no slug and stays reachable by query.
 // Non-channel origins keep the excerpt, where the extra round-trip isn't worth it.
 export function renderRetrievedMemorySection(
   items: RetrievedMemoryItem[],
@@ -126,8 +132,11 @@ export function renderRetrievedMemorySection(
   if (items.length === 0) return ''
   const isChannel = options.origin?.kind === 'channel'
   const lines = isChannel ? ['# Memory', '', ...CHANNEL_MEMORY_PREAMBLE, ''] : ['# Memory', '', MEMORY_FRAMING, '']
-  for (const item of items) {
-    if (!isChannel) {
+  const hints: string[] = []
+  for (const [rank, item] of items.entries()) {
+    if (isChannel && rank >= CHANNEL_BELIEF_LINES) {
+      if (item.source !== 'stream' && hints.length < CHANNEL_HINT_SLUGS) hints.push(`\`${item.key}\``)
+    } else if (!isChannel) {
       lines.push(`## ${defuseRuntimeMarkers(item.heading)}`)
       const provenance = renderProvenanceLine(item)
       if (provenance !== null) lines.push(provenance)
@@ -142,28 +151,17 @@ export function renderRetrievedMemorySection(
       lines.push(defuseRuntimeMarkers(`- ${item.heading} _(recent observation)_${suffix}`))
     }
   }
+  if (hints.length > 0) lines.push(`- Also related: ${hints.join(', ')}`)
   return lines.join('\n').trimEnd()
 }
 
 // Non-channel vector turns run top-K retrieval even for tiny memory sets. If the
 // relevance gate suppresses every candidate (or the index is empty/stale), this
 // headings-only fallback preserves discoverability without dumping shard bodies.
-export function renderTopicIndexMemorySection(
-  shards: TopicShard[],
-  options: Pick<LoadMemoryOptions, 'origin'> = {},
-): string {
+export function renderTopicIndexMemorySection(shards: TopicShard[]): string {
   if (shards.length === 0) return ''
-  const channel = options.origin?.kind === 'channel'
-  const lines = channel
-    ? ['# Memory', '', ...CHANNEL_MEMORY_PREAMBLE, '']
-    : ['# Memory', '', MEMORY_FRAMING, '', topicIndexDirective(), '']
-  for (const shard of shards) {
-    lines.push(
-      channel
-        ? channelTopicEntry(shard.frontmatter.heading, shard.slug, shard.body)
-        : topicIndexEntry(shard.frontmatter.heading, shard.slug),
-    )
-  }
+  const lines = ['# Memory', '', MEMORY_FRAMING, '', topicIndexDirective(), '']
+  for (const shard of shards) lines.push(topicIndexEntry(shard.frontmatter.heading, shard.slug))
   return lines.join('\n').trimEnd()
 }
 

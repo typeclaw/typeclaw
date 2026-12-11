@@ -208,16 +208,15 @@ function isInternalInfraTurn(origin: SessionOrigin | undefined): boolean {
   return spawnedBy?.kind === 'cron' && spawnedBy.jobId === DREAMING_CRON_JOB_ID
 }
 
-// Builds the per-turn user-prompt memory block for a vector agent. Non-channel
-// turns always use top-K hybrid search, regardless of total shard size. Repeated
-// retrieved excerpts de-duplicate across turns, and an empty retrieval falls back
-// to an all-topic headings index so tiny memory sets are never silently hidden by
-// a relevance gate or stale vector index.
+// Builds the per-turn user-prompt memory block for a vector agent. Every turn uses
+// top-K hybrid search, regardless of total shard size. Repeated retrieved excerpts
+// de-duplicate across turns, and an empty non-channel retrieval falls back to an
+// all-topic headings index so tiny memory sets are never silently hidden by a
+// relevance gate or stale vector index.
 //
-// Channel origins never carry bodies (memory-bleed defense). A channel direct-mode
-// turn is force-indexed to a headings-only section over EVERY shard, not run
-// through hybridSearch: hybrid is relevance-filtered top-K, so an off-topic turn or
-// stale vector index could silently drop headings that direct mode always had.
+// Channel origins never carry bodies (memory-bleed defense) and get only the
+// relevant matches, never every heading: a channel turn that listed all shards
+// buried the request under unrelated beliefs on every message.
 async function renderVectorTurnMemory(
   event: { agentDir: string; userPrompt: string; origin?: SessionOrigin },
   injectionBudgetBytes: number,
@@ -234,10 +233,6 @@ async function renderVectorTurnMemory(
   if (event.userPrompt.trim() === '') return ''
   const plan = await loadMemoryInjectionPlan(event.agentDir, { injectionBudgetBytes })
   const isChannel = event.origin?.kind === 'channel'
-  if (plan.mode === 'direct' && isChannel) {
-    logger?.info(`[vector-retrieval] mode=index topics=${plan.shards.length} channel=forced`)
-    return renderTopicIndexMemorySection(plan.shards, { origin: event.origin })
-  }
   const store = VectorStore.open(join(event.agentDir, 'memory', '.vectors', 'index.db'))
   try {
     const startedAt = Date.now()
@@ -275,7 +270,7 @@ async function renderVectorTurnMemory(
         logger?.info(`[vector-retrieval] reference access bump failed: ${err instanceof Error ? err.message : err}`)
       })
     }
-    if (shouldFallbackToTopicIndex) return renderTopicIndexMemorySection(plan.shards, { origin: event.origin })
+    if (shouldFallbackToTopicIndex) return renderTopicIndexMemorySection(plan.shards)
     if (isChannel) return renderRetrievedMemorySection(results, { origin: event.origin })
     const deduped = partitionRetrievedMemoryItems(results, injectedState)
     return renderDedupedRetrievedMemorySection(deduped)
