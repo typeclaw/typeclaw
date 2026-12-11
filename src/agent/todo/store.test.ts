@@ -4,7 +4,15 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
 import type { TodoScope } from './scope'
-import { incompleteTodos, readTodoList, readTodos, type Todo, todoContentPath, writeTodos } from './store'
+import {
+  incompleteTodos,
+  readTodoList,
+  readTodoListSync,
+  readTodos,
+  type Todo,
+  todoContentPath,
+  writeTodos,
+} from './store'
 
 const TUI_SCOPE: TodoScope = { kind: 'tui', key: 'tui' }
 const CHANNEL_SCOPE: TodoScope = { kind: 'channel', key: 'channel/slack-bot,T1,C1,_root' }
@@ -113,6 +121,12 @@ describe('readTodos validation (corrupt / hand-edited files)', () => {
   test('a non-array todos field reads as empty', async () => {
     await writeRaw(TUI_SCOPE, JSON.stringify({ version: 1, todos: 'nope' }))
     expect(await readTodos(agentDir, TUI_SCOPE)).toEqual([])
+  })
+
+  test('a file holding a JSON null reads as empty, sync and async', async () => {
+    await writeRaw(TUI_SCOPE, 'null')
+    expect(await readTodos(agentDir, TUI_SCOPE)).toEqual([])
+    expect(readTodoListSync(agentDir, TUI_SCOPE)).toEqual({ todos: [], updatedAt: null })
   })
 })
 

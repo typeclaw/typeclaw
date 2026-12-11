@@ -91,6 +91,7 @@ import {
 import { wrapTransformContextWithLocalFailureMarker } from './provider-error'
 import { createReloadTool } from './reload-tool'
 import type { RestartHandoffOrigin } from './restart-handoff'
+import { attachRetrospect } from './retrospect'
 import type { SubagentBashPolicy } from './reviewer-bash-policy'
 import { loadSelf } from './self'
 import { SESSION_META_CUSTOM_TYPE, sessionMetaPayload } from './session-meta'
@@ -107,6 +108,8 @@ import {
   USER_INTENT_RULE,
   GOAL_OWNERSHIP_RULE,
 } from './system-prompt'
+import { resolveTodoScope } from './todo/scope'
+import { readTodoListSync } from './todo/store'
 import { attachToolNotFoundNudge } from './tool-not-found-nudge'
 import { createBudgetState, type ToolResultBudget, wrapToolDefinitionWithBudget } from './tool-result-budget'
 import { createChannelDisengageTool } from './tools/channel-disengage'
@@ -759,7 +762,31 @@ export async function createSessionWithDispose(options: CreateSessionOptions = {
   // request starts. Runtime retries and reminders of the same request must not,
   // or an aborted cycle could clear itself by being retried.
   const loopGuardSessionId = options.plugins?.sessionId ?? sessionManager.getSessionId()
-  const resetLoopGuard = () => resetSharedLoopGuardSession(loopGuardSessionId)
+  const retrospectOrigin = getOrigin()
+  const retrospect =
+    retrospectOrigin?.kind === 'channel' || retrospectOrigin?.kind === 'tui'
+      ? attachRetrospect(session, {
+          enabled: () => getConfig().experimental.retrospect,
+          readTodos: () => {
+            const scope = resolveTodoScope(getOrigin() ?? retrospectOrigin)
+            return scope === null ? null : readTodoListSync(options.plugins?.agentDir ?? process.cwd(), scope).todos
+          },
+          deliver: (text) =>
+            session.agent.steer({ role: 'user', content: [{ type: 'text', text }], timestamp: Date.now() }),
+          runningWork: () =>
+            (options.liveSubagentRegistry?.list({ parentSessionId: toolSessionId }) ?? [])
+              .filter((child) => child.status === 'running')
+              .map((child) =>
+                child.backgroundBash !== undefined
+                  ? `background bash \`${child.backgroundBash.command.slice(0, 60)}\``
+                  : `${child.subagentName} subagent`,
+              ),
+        })
+      : undefined
+  const resetLoopGuard = () => {
+    resetSharedLoopGuardSession(loopGuardSessionId)
+    retrospect?.reset()
+  }
   const sessionWithAbortReason = Object.assign(session, { getAbortReason, resetLoopGuard })
   const unsubLoopGuardTurn = attachLoopGuardTurnTracking(session.agent, () => {
     loopGuardTurnId += 1
@@ -855,6 +882,7 @@ export async function createSessionWithDispose(options: CreateSessionOptions = {
     unsubLoopGuardTurn()
     unsubRestart?.()
     unsubToolNudge()
+    retrospect?.dispose()
     if (materializedSkills) await materializedSkills.dispose()
   }
   return { session: sessionWithAbortReason, dispose, getAbortReason }

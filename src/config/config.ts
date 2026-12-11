@@ -1020,11 +1020,16 @@ export const configSchema = z
     // that stop before their result is delivered. Read per session, so a
     // reload applies to sessions created afterwards. `aggressiveMemory` lets
     // the memory plugin build memory from channel messages the agent observed
-    // but never answered; the plugin wires its hooks at boot.
+    // but never answered; the plugin wires its hooks at boot. `retrospect`
+    // pauses the agent at action boundaries (a delivery while todos are still
+    // open, the same tool failure twice) with what it and its team did, what is
+    // happening now, and what happens if it keeps going; read at each tool
+    // result, so a reload applies to running sessions too.
     experimental: z
       .strictObject({
         obsessiveTodo: z.boolean().default(false),
         aggressiveMemory: z.boolean().default(false),
+        retrospect: z.boolean().default(false),
       })
       .prefault({}),
   })
@@ -1321,6 +1326,7 @@ export const FIELD_EFFECTS: Record<string, FieldEffect> = {
   compaction: 'applied',
   'experimental.obsessiveTodo': 'applied',
   'experimental.aggressiveMemory': 'restart-required',
+  'experimental.retrospect': 'applied',
 }
 
 // Stable JSON for value comparison. Fields are small JSON-shaped objects, so
