@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative } from 'node:path'
 
@@ -54,20 +55,37 @@ export async function readTodos(agentDir: string, scope: TodoScope): Promise<Tod
 }
 
 export async function readTodoList(agentDir: string, scope: TodoScope): Promise<TodoList> {
-  const path = todoContentPath(agentDir, scope)
   let raw: string
   try {
-    raw = await readFile(path, 'utf8')
+    raw = await readFile(todoContentPath(agentDir, scope), 'utf8')
   } catch (err) {
     if (isEnoent(err)) return { todos: [], updatedAt: null }
     throw err
   }
+  return parseTodoFile(raw)
+}
+
+// For decisions that must not yield to the event loop (see src/agent/retrospect.ts).
+// The file is small and read only at the moments that need it.
+export function readTodoListSync(agentDir: string, scope: TodoScope): TodoList {
+  let raw: string
+  try {
+    raw = readFileSync(todoContentPath(agentDir, scope), 'utf8')
+  } catch (err) {
+    if (isEnoent(err)) return { todos: [], updatedAt: null }
+    throw err
+  }
+  return parseTodoFile(raw)
+}
+
+function parseTodoFile(raw: string): TodoList {
   let parsed: Partial<TodoFile>
   try {
     parsed = JSON.parse(raw) as Partial<TodoFile>
   } catch {
     return { todos: [], updatedAt: null }
   }
+  if (typeof parsed !== 'object' || parsed === null) return { todos: [], updatedAt: null }
   const updatedAt = typeof parsed.updatedAt === 'number' && Number.isFinite(parsed.updatedAt) ? parsed.updatedAt : null
   if (!Array.isArray(parsed.todos)) return { todos: [], updatedAt }
   // The file is force-committed and hand-editable, so a corrupt or partially
