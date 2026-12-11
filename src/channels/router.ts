@@ -863,7 +863,7 @@ type TimedAttachment = { ts: number; attachment: InboundAttachment; current?: bo
 
 type ChannelAgentSession = AgentSession & {
   getAbortReason?: () => string | undefined
-  resetLoopGuard?: (request?: string) => void
+  resetLoopGuard?: (request?: string, options?: { feedback?: boolean }) => string | null
 }
 
 // Provenance of a queued system reminder, which decides whether the
@@ -6435,7 +6435,10 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
         // (empty batch, reminders only) keep the loop guard's history so a
         // stranded or aborted cycle cannot clear itself through a retry.
         const retrievalQuery = composeRetrievalQuery(batch)
-        if (isRealUserTurn) live.session.resetLoopGuard?.(retrievalQuery)
+        // A peer bot's message is not feedback on the agent's own work.
+        const feedbackCheck = isRealUserTurn
+          ? (live.session.resetLoopGuard?.(retrievalQuery, { feedback: batch.some((b) => !b.authorIsBot) }) ?? null)
+          : null
         await awaitLatestTodoOutcomeWrite(live)
         await recordTodoTurnStart(live, batch)
         // A fresh real-user batch opens a new logical turn. Capture its question
@@ -6468,6 +6471,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
         const promptText = [
           ...restoredContext,
           text,
+          ...(feedbackCheck ? [feedbackCheck] : []),
           ...(retrievalContext.results ? [retrievalContext.results] : []),
         ].join('\n\n')
         applyTurnThinkingLevel(live.session, retrievalQuery, live.turnThinkingDefault, live.lastQuestionSignal)

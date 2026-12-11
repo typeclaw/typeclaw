@@ -182,8 +182,12 @@ class FakeSession {
   public isCompacting = false
   public streamCalls = 0
   public loopGuardResets = 0
-  resetLoopGuard = (): void => {
+  public loopGuardResetCalls: Array<{ request?: string; options?: { feedback?: boolean } }> = []
+  public feedbackCheck: string | null = null
+  resetLoopGuard = (request?: string, options?: { feedback?: boolean }): string | null => {
     this.loopGuardResets++
+    this.loopGuardResetCalls.push({ request, options })
+    return this.feedbackCheck
   }
 
   // Mirrors the real `AgentSession.agent` surface the router touches:
@@ -8437,6 +8441,38 @@ describe('ChannelRouter channel-turn protocol', () => {
     // then
     expect(sessions[0]!.prompts).toHaveLength(3)
     expect(sessions[0]!.loopGuardResets).toBe(2)
+  })
+
+  test('a human request carries its text into the reset and gets the feedback check in its prompt', async () => {
+    // given
+    const dir = await tempDir()
+    const { router, sessions } = makeRouter(dir)
+    router.registerOutbound('discord-bot', async () => ({ ok: true }))
+    await router.route(inbound({ text: '감사하면 끝임?' }))
+    sessions[0]!.feedbackCheck = '<system-reminder>\nReflect. feedback check\n</system-reminder>'
+    sessions[0]!.onPrompt = () => sessions[0]!.setAssistantText('다시 볼게.')
+
+    // when
+    await router.__testing!.flushDebounce(KEY)
+
+    // then
+    expect(sessions[0]!.loopGuardResetCalls).toEqual([{ request: '감사하면 끝임?', options: { feedback: true } }])
+    expect(sessions[0]!.prompts[0]).toContain('Reflect. feedback check')
+  })
+
+  test("a peer bot message is not feedback on the agent's work", async () => {
+    // given
+    const dir = await tempDir()
+    const { router, sessions } = makeRouter(dir)
+    router.registerOutbound('discord-bot', async () => ({ ok: true }))
+    await router.route(inbound({ text: 'status: v11 queued', authorId: 'peer', authorName: 'peer', authorIsBot: true }))
+    sessions[0]!.onPrompt = () => sessions[0]!.setAssistantText('ok')
+
+    // when
+    await router.__testing!.flushDebounce(KEY)
+
+    // then
+    expect(sessions[0]!.loopGuardResetCalls).toEqual([{ request: 'status: v11 queued', options: { feedback: false } }])
   })
 
   test('mid-turn recovery: retries unfinished toolUse prose instead of publishing it as the reply', async () => {
