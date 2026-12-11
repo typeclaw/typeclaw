@@ -143,11 +143,12 @@ describe('parseContinuationState (fail-closed validation)', () => {
     expect(parseContinuationState(state).lastTurnOutcome).toEqual({ turnId: 't', stopReason: 'length', endedAt: 1 })
   })
 
-  test('the delivered-after-todo-write flag round-trips and a non-true value is dropped', () => {
-    const flagged = { lastTurnOutcome: { turnId: 't', stopReason: 'stop', endedAt: 1, deliveredAfterTodoWrite: true } }
-    expect(parseContinuationState(flagged).lastTurnOutcome?.deliveredAfterTodoWrite).toBe(true)
-    const bogus = { lastTurnOutcome: { turnId: 't', stopReason: 'stop', endedAt: 1, deliveredAfterTodoWrite: 'yes' } }
-    expect(parseContinuationState(bogus).lastTurnOutcome).toEqual({ turnId: 't', stopReason: 'stop', endedAt: 1 })
+  test('the handed-back list round-trips and a malformed one is dropped', () => {
+    const handedBackList = { updatedAt: 1500, incompleteHash: 'abc' }
+    expect(parseContinuationState({ handedBackList }).handedBackList).toEqual(handedBackList)
+    expect(parseContinuationState({ handedBackList: { updatedAt: 'x', incompleteHash: 'abc' } })).not.toHaveProperty(
+      'handedBackList',
+    )
   })
 
   test('an unknown suppressor value is dropped', () => {
@@ -300,9 +301,17 @@ describe('decideContinuation', () => {
     expect(decide(baseState(), INCOMPLETE, 2000, null)).toEqual({ kind: 'skip', reason: 'stale-list' })
   })
 
-  test('skips a turn that delivered a message after its last todo_write', () => {
-    const state = baseState({ lastTurnOutcome: { ...STOP, deliveredAfterTodoWrite: true } })
-    expect(decide(state)).toEqual({ kind: 'skip', reason: 'delivered-after-todo-write' })
+  const handedBack = baseState({ handedBackList: { updatedAt: 1500, incompleteHash: hashIncomplete(INCOMPLETE) } })
+
+  test('skips the list exactly as it stood when the work was handed back', () => {
+    expect(decide(handedBack, INCOMPLETE, 2000, 1500)).toEqual({ kind: 'skip', reason: 'delivered-after-todo-write' })
+  })
+
+  test('nudges a list rewritten after the hand-back, whatever its write time', () => {
+    const replanned: Todo[] = [{ content: 'do the next thing', status: 'pending' }]
+    expect(decide(handedBack, INCOMPLETE, 2000, 1501).kind).toBe('inject')
+    expect(decide(handedBack, replanned, 2000, 1500).kind).toBe('inject')
+    expect(decide(handedBack, INCOMPLETE, 2000, 1400).kind).toBe('inject')
   })
 
   test('still nudges a turn that stopped silently with work left', () => {

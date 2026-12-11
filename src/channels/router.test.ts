@@ -18291,11 +18291,12 @@ describe('ChannelRouter post-tool follow-up suppression', () => {
     const flags: Array<boolean | undefined> = []
     const { router, sessions } = makeRouter(dir, {
       runIdleContinuation: async () => {
-        flags.push((await readContinuationState(dir, scope)).lastTurnOutcome?.deliveredAfterTodoWrite)
+        flags.push((await readContinuationState(dir, scope)).handedBackList !== undefined)
         return false
       },
     })
     router.registerOutbound(key.adapter, async () => ({ ok: true }))
+    await writeTodos(dir, scope, [{ content: 'finish the request', status: 'in_progress' }])
     await router.route(inbound({ adapter: key.adapter, workspace: key.workspace, chat: key.chat }))
     sessions[0]!.onPrompt = async () => {
       await steps(router, sessions[0]!)
@@ -18378,6 +18379,45 @@ describe('ChannelRouter post-tool follow-up suppression', () => {
       )
     })
     expect(flag).not.toBe(true)
+  })
+
+  // Turn 1 delivers and leaves its item open; turn 2 is a quiet turn in the same
+  // conversation that either leaves the list alone or rewrites it.
+  async function nudgedAfterQuietTurn(rewriteListInQuietTurn: boolean): Promise<boolean> {
+    const dir = await tempDir()
+    const logs: string[] = []
+    const scope = resolveTodoScope({ kind: 'channel', ...KEY, participants: [] })!
+    const { router, sessions } = makeRouter(dir, { logs })
+    router.registerOutbound('discord-bot', async () => ({ ok: true }))
+
+    await router.route(inbound({ text: 'review this' }))
+    sessions[0]!.onPrompt = async () => {
+      await writeTodos(dir, scope, [{ content: 'Review posted', status: 'in_progress' }])
+      await sendUpdate(router)
+      sessions[0]!.emit({ type: 'message_end', message: assistantMessage('') })
+    }
+    await router.__testing!.flushDebounce(KEY)
+
+    await router.route(inbound({ text: 'Deployment preview is ready.' }))
+    sessions[0]!.onPrompt = async () => {
+      if (rewriteListInQuietTurn) {
+        await writeTodos(dir, scope, [{ content: 'Preview checked', status: 'in_progress' }])
+      }
+      sessions[0]!.setAssistantText('NO_REPLY')
+      sessions[0]!.emit({ type: 'message_end', message: assistantMessage('NO_REPLY') })
+      sessions[0]!.onPrompt = () => sessions[0]!.setAssistantText('NO_REPLY')
+    }
+    await router.__testing!.flushDebounce(KEY)
+    await router.stop()
+    return logs.some((line) => line.endsWith('todo_continuation inject'))
+  }
+
+  test('a later quiet turn does not revive an item left open when the work was handed back', async () => {
+    expect(await nudgedAfterQuietTurn(false)).toBe(false)
+  })
+
+  test('a list rewritten after the hand-back is continued again', async () => {
+    expect(await nudgedAfterQuietTurn(true)).toBe(true)
   })
 
   test('records a terminal reply turn output once, on the provider tool-use outcome', async () => {
@@ -18713,10 +18753,8 @@ describe('ChannelRouter post-tool follow-up suppression', () => {
     // The terminal-reply provenance still keeps the runtime's own abort from
     // arming the user-stop block; the delivered reply is what skips the nudge.
     expect(state.autoResumeBlockedUntilRealUserTurn).toBe(false)
-    expect(state.lastTurnOutcome).toMatchObject({
-      termination: 'terminal-after-channel-reply',
-      deliveredAfterTodoWrite: true,
-    })
+    expect(state.lastTurnOutcome).toMatchObject({ termination: 'terminal-after-channel-reply' })
+    expect(state.handedBackList).toBeDefined()
   })
 
   test('an unproven abort with incomplete todos remains blocked until a later user turn', async () => {

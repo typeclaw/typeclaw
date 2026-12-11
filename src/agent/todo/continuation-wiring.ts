@@ -1,7 +1,7 @@
 import type { SessionOrigin } from '@/agent/session-origin'
 
 import { type ContinuationInjectResult, maybeInjectContinuation } from './continuation'
-import { type TurnOutcome } from './continuation-policy'
+import { hashIncomplete, type TurnOutcome } from './continuation-policy'
 import {
   armRestartKickSuppression,
   clearAbortSuppression,
@@ -12,7 +12,7 @@ import {
   writeContinuationState,
 } from './continuation-state'
 import { resolveTodoScope } from './scope'
-import { incompleteTodos, readTodos, writeTodos } from './store'
+import { incompleteTodos, readTodoList, readTodos, writeTodos } from './store'
 
 // Map a pi `message_end` event's stopReason onto the TurnOutcome stopReason
 // space. Anything we don't recognize collapses to 'unknown' so the idle path
@@ -73,18 +73,20 @@ export async function recordTurnOutcome(args: {
   await writeContinuationState(args.agentDir, scope, onTurnOutcome(state, outcome))
 }
 
-// Mark the recorded outcome as a turn that handed output back to the person.
-// Called at idle rather than when the outcome is written, because a channel
-// turn can still deliver its final prose after its last assistant message
-// ends. No-op for scopeless origins or before any outcome exists.
+// Record that a turn handed output back to the person, pinned to the list as
+// it stands. Called at idle rather than when the outcome is written, because a
+// channel turn can still deliver its final prose after its last assistant
+// message ends. No-op for scopeless origins and for a list with no write stamp,
+// which continuation already skips as stale.
 export async function recordTurnHandBack(args: { agentDir: string; origin: SessionOrigin }): Promise<void> {
   const scope = resolveTodoScope(args.origin)
   if (scope === null) return
+  const { todos, updatedAt } = await readTodoList(args.agentDir, scope)
+  if (updatedAt === null) return
   const state = await readContinuationState(args.agentDir, scope)
-  if (state.lastTurnOutcome === null) return
   await writeContinuationState(args.agentDir, scope, {
     ...state,
-    lastTurnOutcome: { ...state.lastTurnOutcome, deliveredAfterTodoWrite: true },
+    handedBackList: { updatedAt, incompleteHash: hashIncomplete(todos) },
   })
 }
 

@@ -68,19 +68,23 @@ export type TurnOutcome = {
   // wakeup that happens to land inside an open episode, is not continuation
   // spend.
   continuationTurn?: true
-  // Set at idle when the channel turn delivered output (a message or a formal
-  // review) after its last todo_write (or, with no todo_write, at all) and that
-  // output did not renew a promise to keep working. Delivering output hands the
-  // turn back to the person;
-  // nudging after it mostly produced premature or repeated posts about work
-  // still waiting on something outside the turn. A silent stop is the case
-  // continuation exists for.
-  deliveredAfterTodoWrite?: true
 }
 
 export type ContinuationState = {
   // A linked watch replied about these items; only ordinary human input releases them.
   watchHandedBackTodos?: readonly string[]
+  // When a channel turn last handed the work back to the person: it delivered
+  // output (a message or a formal review) after its last todo_write (or, with
+  // no todo_write, at all) and that output did not renew a promise to keep
+  // working. Nudging after a hand-back mostly produced premature or repeated
+  // posts about work still waiting on something outside the turn; a silent stop
+  // is the case continuation exists for. It outlives the turn: items the agent
+  // left open when it handed back stay handed back until the list is rewritten,
+  // so a later quiet turn in the same conversation (a bot notice, an author's
+  // note) does not revive them. The list is identified by its write stamp and
+  // its open items rather than by comparing times, so a rewrite in the same
+  // millisecond or after the clock steps back still counts as new work.
+  handedBackList?: { updatedAt: number; incompleteHash: string }
   episode: ContinuationEpisode | null
   lastTurnOutcome: TurnOutcome | null
   // One-shot suppressor: the restart kick prompt owns the first post-restart
@@ -128,6 +132,7 @@ export function parseContinuationState(value: unknown): ContinuationState {
     suppressNextIdleNudgeReason: v.suppressNextIdleNudgeReason === 'restart-kick' ? 'restart-kick' : null,
     autoResumeBlockedUntilRealUserTurn: v.autoResumeBlockedUntilRealUserTurn === true,
     restartAbortPending: v.restartAbortPending === true,
+    ...(isHandedBackList(v.handedBackList) ? { handedBackList: v.handedBackList } : {}),
     ...(Array.isArray(v.watchHandedBackTodos)
       ? {
           watchHandedBackTodos: v.watchHandedBackTodos.filter(
@@ -172,8 +177,13 @@ function parseOutcome(value: unknown): TurnOutcome | null {
     ...(o.termination === 'terminal-after-channel-reply' ? { termination: o.termination } : {}),
     ...(isFiniteNumber(o.tokens) ? { tokens: o.tokens } : {}),
     ...(o.continuationTurn === true ? { continuationTurn: true as const } : {}),
-    ...(o.deliveredAfterTodoWrite === true ? { deliveredAfterTodoWrite: true as const } : {}),
   }
+}
+
+function isHandedBackList(value: unknown): value is { updatedAt: number; incompleteHash: string } {
+  if (typeof value !== 'object' || value === null) return false
+  const list = value as Record<string, unknown>
+  return isFiniteNumber(list.updatedAt) && typeof list.incompleteHash === 'string'
 }
 
 function isFiniteNumber(value: unknown): value is number {
@@ -272,7 +282,13 @@ export function decideContinuation(args: {
     return { kind: 'skip', reason: 'turn-not-safe' }
   }
 
-  if (outcome?.deliveredAfterTodoWrite === true) return { kind: 'skip', reason: 'delivered-after-todo-write' }
+  if (
+    state.handedBackList !== undefined &&
+    state.handedBackList.updatedAt === listUpdatedAt &&
+    state.handedBackList.incompleteHash === hashIncomplete(todos)
+  ) {
+    return { kind: 'skip', reason: 'delivered-after-todo-write' }
+  }
 
   const hash = hashIncomplete(todos)
   const base: ContinuationEpisode = state.episode ?? {
