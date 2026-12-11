@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, test } from 'bun:test'
 import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -16,13 +16,14 @@ import {
   promoteGithubReviewRound,
   registerGithubReviewRound,
 } from '@/channels/github-review-verdict-coordinator'
+import { __resetReviewerRunsForTest, hasReviewerRun } from '@/channels/github-reviewer-runs'
 import type { PermissionService } from '@/permissions'
 import { createStream } from '@/stream'
 
 import type { AgentSession } from '../index'
 import { LiveSubagentRegistry } from '../live-subagents'
 import type { SessionOrigin } from '../session-origin'
-import { createSubagentConsumer, SubagentCoalescer } from '../subagents'
+import { createSubagentConsumer, INCOMPLETE_REVIEW_VERDICT, SubagentCoalescer } from '../subagents'
 import type {
   CreateSessionForSubagent,
   CreateSessionForSubagentOptions,
@@ -2232,6 +2233,111 @@ describe('spawn_subagent GitHub review check', () => {
     } finally {
       checks.detach()
     }
+  })
+})
+
+describe('spawn_subagent reviewer runs', () => {
+  const review_identity = {
+    repo: 'Acme/Widgets',
+    pull_request: 42,
+    head_sha: 'A'.repeat(40),
+    base_sha: 'b'.repeat(40),
+    review_kind: 'review' as const,
+  }
+
+  afterEach(() => __resetReviewerRunsForTest())
+
+  async function runReviewerToCompletion(session: StubSession): Promise<void> {
+    const stream = createStream()
+    const completed = Promise.withResolvers<void>()
+    stream.subscribe({ target: { kind: 'broadcast' } }, (msg) => {
+      if ((msg.payload as { kind?: string }).kind === 'subagent.completed') completed.resolve()
+    })
+    const { registry } = reviewerRegistry()
+    const spawn = createSpawnSubagentTool({
+      registry,
+      liveRegistry: new LiveSubagentRegistry(),
+      createSessionForSubagent: async () => session,
+      agentDir: '/agent',
+      parentSessionId: 'ses_parent',
+      getOrigin: () => ({ kind: 'tui', sessionId: 'ses_parent' }),
+      stream,
+      generateTaskId: () => 'bg_run1',
+    })
+    await spawn.execute(
+      'call_1',
+      { subagent_type: 'reviewer', prompt: 'review it', review_identity },
+      undefined,
+      undefined,
+      ctx,
+    )
+    await completed.promise
+  }
+
+  test('a reviewer that returns a verdict records a run for the head it reviewed', async () => {
+    await runReviewerToCompletion(
+      emittingSession(() => ({
+        type: 'message_end',
+        message: { content: '<review><summary>ok</summary><verdict>approve</verdict></review>' },
+      })),
+    )
+
+    expect(hasReviewerRun({ repo: 'acme/widgets', pullRequest: 42, headSha: 'a'.repeat(40) })).toBe(true)
+    expect(hasReviewerRun({ repo: 'acme/widgets', pullRequest: 42, headSha: 'c'.repeat(40) })).toBe(false)
+  })
+
+  test('a real verdict counts when a finding quotes other verdict markup', async () => {
+    await runReviewerToCompletion(
+      emittingSession(() => ({
+        type: 'message_end',
+        message: {
+          content:
+            '<review><finding>Docs show <verdict>approve</verdict> as an example.</finding><verdict>request-changes</verdict></review>',
+        },
+      })),
+    )
+
+    expect(hasReviewerRun({ repo: 'acme/widgets', pullRequest: 42, headSha: 'a'.repeat(40) })).toBe(true)
+  })
+
+  test('a verdict counts even when a finding quotes the incomplete sentinel', async () => {
+    await runReviewerToCompletion(
+      emittingSession(() => ({
+        type: 'message_end',
+        message: {
+          content: `<review><finding>The prompt mentions ${INCOMPLETE_REVIEW_VERDICT}.</finding><verdict>comment</verdict></review>`,
+        },
+      })),
+    )
+
+    expect(hasReviewerRun({ repo: 'acme/widgets', pullRequest: 42, headSha: 'a'.repeat(40) })).toBe(true)
+  })
+
+  test.each([
+    ['no review block', null],
+    ['a review without a verdict', '<review><summary>Looks fine.</summary></review>'],
+    ['the incomplete-review verdict', `<review><verdict>${INCOMPLETE_REVIEW_VERDICT}</verdict></review>`],
+    [
+      'only verdict markup quoted in a finding',
+      '<review><finding>Docs show <verdict>approve</verdict> as an example.</finding></review>',
+    ],
+  ])('a reviewer that ends with %s records no run', async (_label, content) => {
+    await runReviewerToCompletion(
+      content === null ? stubSession() : emittingSession(() => ({ type: 'message_end', message: { content } })),
+    )
+
+    expect(hasReviewerRun({ repo: 'acme/widgets', pullRequest: 42, headSha: 'a'.repeat(40) })).toBe(false)
+  })
+
+  test('a reviewer that fails records no run', async () => {
+    const session = stubSession()
+    session.prompt = async () => {
+      throw new Error('provider exploded')
+    }
+
+    await runReviewerToCompletion(session)
+
+    expect(hasReviewerRun({ repo: 'acme/widgets', pullRequest: 42, headSha: 'a'.repeat(40) })).toBe(false)
   })
 })
 

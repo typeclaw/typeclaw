@@ -5,6 +5,7 @@ import { Type } from 'typebox'
 
 import { githubReviewerWorkKey } from '@/channels/github-repo'
 import { githubReviewChecks, type ReviewerSettlement } from '@/channels/github-review-check'
+import { recordReviewerRun } from '@/channels/github-reviewer-runs'
 import type { ChannelRouter } from '@/channels/router'
 import type { PermissionService } from '@/permissions'
 import type { Stream } from '@/stream'
@@ -468,10 +469,15 @@ export function createSpawnSubagentTool(options: CreateSpawnSubagentToolOptions)
           // can resolve the completion before the abort itself settles.
           void (async () => {
             const cancelAccepted = abortAttempt !== undefined && (await abortAttempt)
-            await githubReviewChecks.reviewerSettled(
-              taskId,
-              reviewerSettlement(c, won, cancelAccepted, liveRegistry, taskId),
-            )
+            const settlement = reviewerSettlement(c, won, cancelAccepted, liveRegistry, taskId)
+            if (settlement.kind === 'ok' && reviewerReachedVerdict(c.finalMessage)) {
+              recordReviewerRun({
+                repo: reviewIdentity.repo,
+                pullRequest: reviewIdentity.pull_request,
+                headSha: reviewIdentity.head_sha,
+              })
+            }
+            await githubReviewChecks.reviewerSettled(taskId, settlement)
           })()
         }
         if (!won || !stream || !background) return
@@ -607,6 +613,16 @@ function isPublicSubagent(sub: Subagent<unknown>): boolean {
   return sub.visibility === 'public'
 }
 
+export function canSpawnSubagent(
+  registry: SubagentRegistry,
+  permissions: PermissionService | undefined,
+  origin: SessionOrigin | undefined,
+  name: string,
+): boolean {
+  const subagent = lookupPublicSubagent(registry, name)
+  return subagent !== null && hasPermissionForSubagent(permissions, origin, name, subagent)
+}
+
 function lookupPublicSubagent(registry: SubagentRegistry, name: string): Subagent<unknown> | null {
   const sub = registry[name]
   if (sub === undefined) return null
@@ -648,6 +664,11 @@ function completionToFinalShape(
     durationMs,
     ...(c.finalMessage !== undefined ? { finalMessage: c.finalMessage } : {}),
   }
+}
+
+function reviewerReachedVerdict(finalMessage: string | undefined): boolean {
+  const verdict = [...(finalMessage ?? '').matchAll(/<verdict>([^<]*)<\/verdict>\s*<\/review>/g)].at(-1)?.[1]?.trim()
+  return verdict === 'approve' || verdict === 'request-changes' || verdict === 'comment'
 }
 
 const REVIEW_CANCELLED: ReviewerSettlement = { kind: 'cancelled', reason: 'the review was cancelled' }
