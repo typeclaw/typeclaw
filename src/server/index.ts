@@ -208,7 +208,7 @@ type SessionState = {
   watchAcknowledgment?: Promise<void>
   promptingWatch?: boolean
   onWatchTargetReady?: () => void
-  session: AgentSession & { resetLoopGuard?: (request?: string) => void }
+  session: AgentSession & { resetLoopGuard?: (request?: string, options?: { feedback?: boolean }) => string | null }
   activeModelRef: ReturnType<typeof resolveFallbackChain>[number]
   // The session's creation-time thinking level, captured once. An escalated turn
   // moves `session.thinkingLevel` to `high`, so neither turn-driving path (drain
@@ -889,7 +889,7 @@ export function createServer({
               return
             }
             send(ws, { type: 'prompt_started', messageId: `local-${crypto.randomUUID()}`, text: msg.text })
-            state.session.resetLoopGuard?.(msg.text)
+            const feedbackCheck = state.session.resetLoopGuard?.(msg.text) ?? null
             const fallbackHooks = state.runtimeSnapshot?.hooks
             const retrievalContext: { results: string } = { results: '' }
             if (fallbackHooks !== undefined && agentDir !== undefined) {
@@ -903,10 +903,9 @@ export function createServer({
             }
             state.lastUsage = null
             try {
-              const turnText =
-                retrievalContext.results.length > 0
-                  ? `${renderTurnTimeAnchor()}\n\n${msg.text}\n\n${retrievalContext.results}`
-                  : `${renderTurnTimeAnchor()}\n\n${msg.text}`
+              const turnText = [renderTurnTimeAnchor(), msg.text, feedbackCheck, retrievalContext.results]
+                .filter((part) => part !== null && part.length > 0)
+                .join('\n\n')
               applyTurnThinkingLevel(state.session, msg.text, state.turnThinkingDefault, state.lastQuestionSignal)
               await promptWithSameRefRetryOnly(state.session, turnText)
               // A usable turn seeds the next turn's escalation; a failed leaf must
@@ -1300,7 +1299,7 @@ async function drain(
       send(ws, { type: 'prompt_started', messageId: item.streamMessageId, text: item.text })
       // Only a prompt typed in the TUI is a new request; continuations,
       // subagent completions, and restart handoffs keep the loop guard's history.
-      if (item.source === 'tui') state.session.resetLoopGuard?.(item.text)
+      const feedbackCheck = item.source === 'tui' ? (state.session.resetLoopGuard?.(item.text) ?? null) : null
 
       if (agentDir !== undefined) {
         // recordTurnStart is a read-modify-write of the same state file; let
@@ -1325,10 +1324,9 @@ async function drain(
       state.lastUsage = null
       state.promptingWatch = item.source === 'watch'
       try {
-        const turnText =
-          retrievalContext.results.length > 0
-            ? `${renderTurnTimeAnchor()}\n\n${item.text}\n\n${retrievalContext.results}`
-            : `${renderTurnTimeAnchor()}\n\n${item.text}`
+        const turnText = [renderTurnTimeAnchor(), item.text, feedbackCheck, retrievalContext.results]
+          .filter((part) => part !== null && part.length > 0)
+          .join('\n\n')
         applyTurnThinkingLevel(state.session, item.text, state.turnThinkingDefault, state.lastQuestionSignal)
         const result = await promptPersistentTurnWithFallback({
           refs: resolveFallbackChain(getConfig().models, undefined),

@@ -448,6 +448,95 @@ describe('attachReflection: completion check with the real todo writer', () => {
     }))
 })
 
+describe('attachReflection: feedback check on the next request (reflectionInAction)', () => {
+  const closed = (content: string): Todo => ({ content, status: 'completed' })
+
+  test('the next request gets what the previous one closed and what it last said', () => {
+    const { tool, store, handle } = attached({
+      ...onlyReflection,
+      todos: [{ content: '미술관 메일 후속 처리', status: 'in_progress' }],
+    })
+
+    expect(handle.reset('미술관 메일 처리해줘')).toBeNull()
+    store.list = { todos: [closed('미술관 메일 후속 처리')], updatedAt: 2000 }
+    tool('todo_write', ok())
+    tool('channel_reply', ok({ ok: true, delivered: '감사 메일 보냈어' }))
+
+    const feedback = handle.reset('감사하면 끝임?')
+
+    expect(feedback).toStartWith('<system-reminder>\nReflect.')
+    expect(feedback).toContain('"미술관 메일 후속 처리"')
+    expect(feedback).toContain('channel_reply "감사 메일 보냈어"')
+  })
+
+  test('in the TUI the final plain-text answer counts as what was said', () => {
+    const listeners: Array<(event: unknown) => void> = []
+    const store: { list: TodoList } = { list: { todos: [{ content: 'Deploy', status: 'in_progress' }], updatedAt: 0 } }
+    const handle = attachReflection(
+      { subscribe: (listener) => (listeners.push(listener), () => {}) },
+      {
+        ...onlyReflection,
+        answersInText: true,
+        readTodos: () => store.list,
+        runningWork: () => [],
+        deliver: () => {},
+      },
+    )
+    const emit = (event: unknown) => listeners.forEach((listener) => listener(event))
+
+    handle.reset('deploy it')
+    store.list = { todos: [], updatedAt: 2000 }
+    emit({ type: 'tool_execution_end', toolName: 'todo_write', result: ok(), isError: false })
+    emit({
+      type: 'message_end',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Deployed to staging.' }] },
+    })
+
+    expect(handle.reset('did it go to prod?')).toContain('answer "Deployed to staging."')
+  })
+
+  test('is returned once: the request after next starts from the new baseline', () => {
+    const { tool, store, handle } = attached(onlyReflection)
+
+    handle.reset('first')
+    store.list = { todos: [closed('Deploy')], updatedAt: 2000 }
+    tool('todo_write', ok())
+    handle.reset('second')
+
+    expect(handle.reset('third')).toBeNull()
+  })
+
+  test('a request that closed nothing gives the next one no check', () => {
+    const { tool, handle } = attached(onlyReflection)
+
+    handle.reset('first')
+    tool('read', ok())
+
+    expect(handle.reset('second')).toBeNull()
+  })
+
+  test('a message that is not from a human gets no check but still starts a new baseline', () => {
+    const { tool, store, handle } = attached(onlyReflection)
+
+    handle.reset('first')
+    store.list = { todos: [closed('Deploy')], updatedAt: 2000 }
+    tool('todo_write', ok())
+
+    expect(handle.reset('peer status', { feedback: false })).toBeNull()
+    expect(handle.reset('human follow-up')).toBeNull()
+  })
+
+  test('off without reflectionInAction', () => {
+    const { tool, store, handle } = attached(onlyObsessive)
+
+    handle.reset('first')
+    store.list = { todos: [closed('Deploy')], updatedAt: 2000 }
+    tool('todo_write', ok())
+
+    expect(handle.reset('second')).toBeNull()
+  })
+})
+
 describe('attachReflection: budget and flags', () => {
   test(`at most ${MAX_REFLECTIONS_PER_REQUEST} per request, and reset starts a new request`, () => {
     const { tool, delivered, handle } = attached()

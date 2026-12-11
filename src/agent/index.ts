@@ -287,7 +287,10 @@ export type CreateSessionOptions = {
 }
 
 export type CreateSessionResult = {
-  session: AgentSession & { getAbortReason?: () => string | undefined; resetLoopGuard?: (request?: string) => void }
+  session: AgentSession & {
+    getAbortReason?: () => string | undefined
+    resetLoopGuard?: (request?: string, options?: { feedback?: boolean }) => string | null
+  }
   dispose: () => Promise<void>
   getAbortReason?: () => string | undefined
 }
@@ -767,6 +770,7 @@ export async function createSessionWithDispose(options: CreateSessionOptions = {
     reflectionOrigin?.kind === 'channel' || reflectionOrigin?.kind === 'tui'
       ? attachReflection(session, {
           reflectionInAction: () => getConfig().experimental.reflectionInAction,
+          answersInText: reflectionOrigin.kind === 'tui',
           obsessiveTodo: () => getConfig().experimental.obsessiveTodo,
           readTodos: () => {
             const scope = resolveTodoScope(getOrigin() ?? reflectionOrigin)
@@ -784,9 +788,9 @@ export async function createSessionWithDispose(options: CreateSessionOptions = {
               ),
         })
       : undefined
-  const resetLoopGuard = (request?: string) => {
+  const resetLoopGuard = (request?: string, options?: { feedback?: boolean }): string | null => {
     resetSharedLoopGuardSession(loopGuardSessionId)
-    reflection?.reset(request)
+    return reflection?.reset(request, options) ?? null
   }
   const sessionWithAbortReason = Object.assign(session, { getAbortReason, resetLoopGuard })
   const unsubLoopGuardTurn = attachLoopGuardTurnTracking(session.agent, () => {

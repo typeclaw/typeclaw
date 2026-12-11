@@ -19,6 +19,13 @@ import { defuseRuntimeMarkers } from './tools/runtime-notice'
 //     rather than completed rows appearing, because todo_write clears a list
 //     whose last item it completes; read from the store, so codemode writes
 //     count.
+//
+// Feedback (`experimental.reflectionInAction`): the requester's next message is
+// the feedback on what was closed since their last one ("you only thanked
+// them?"). When items were closed, `reset` returns a check for the next
+// request's prompt: what was closed, what the agent last said, and whether this
+// message says it is not done yet. It rides the user prompt, so it costs no
+// extra call and does not count against the per-request budget.
 //   - delivery (`experimental.obsessiveTodo`): a review, message, or
 //     skip_response lands while todos are still open, so items whose outcome
 //     already holds get closed before the turn ends. A channel_reply does not
@@ -65,14 +72,19 @@ export type ReflectionOptions = {
   readTodos: () => TodoList | null
   now?: () => number
   runningWork: () => readonly string[]
+  // True where the agent answers in plain assistant text (the TUI) rather than
+  // through a delivery tool, so its final text counts as what it delivered.
+  answersInText?: boolean
   // Must enqueue synchronously; see the note above.
   deliver: (text: string) => void
 }
 
 export type ReflectionHandle = {
   // Starts a new request; `request` is the requester's message, shown back to
-  // the agent as what was asked.
-  reset: (request?: string) => void
+  // the agent as what was asked. Returns the feedback check to append to this
+  // request's prompt, or null; pass `feedback: false` when the message is not
+  // from a human (a peer bot's message is not feedback on the agent's work).
+  reset: (request?: string, options?: { feedback?: boolean }) => string | null
   dispose: () => void
 }
 
@@ -112,7 +124,12 @@ export function attachReflection(events: ReflectionEvents, options: ReflectionOp
   let batchEndsRun = false
 
   const unsubscribe = events.subscribe((raw) => {
-    const event = raw as { type?: unknown; toolName?: unknown; result?: unknown; isError?: unknown }
+    const event = raw as { type?: unknown; toolName?: unknown; result?: unknown; isError?: unknown; message?: unknown }
+    if (event.type === 'message_end' && options.answersInText === true) {
+      const answer = assistantText(event.message)
+      if (answer.length > 0) ledger.delivered.push(`answer "${excerpt(answer, MAX_SAID_CHARS)}"`)
+      return
+    }
     if (event.type === 'turn_end') {
       if (!batchEndsRun) for (const text of queued) options.deliver(text)
       queued = []
@@ -204,12 +221,16 @@ export function attachReflection(events: ReflectionEvents, options: ReflectionOp
   }
 
   return {
-    reset: (request) => {
-      ledger = emptyLedger(
-        now(),
-        request === undefined ? '' : excerpt(request, MAX_REQUEST_CHARS),
-        options.reflectionInAction() ? openItems(readTodosOrNull()) : null,
-      )
+    reset: (request, resetOptions) => {
+      const previous = ledger
+      const list = options.reflectionInAction() ? readTodosOrNull() : null
+      // A closure written after the last tool result (codemode at the end of a
+      // turn) is only seen here.
+      trackClosed(previous, list)
+      ledger = emptyLedger(now(), request === undefined ? '' : excerpt(request, MAX_REQUEST_CHARS), openItems(list))
+      if (resetOptions?.feedback === false || ledger.openSeen === null) return null
+      const closed = [...previous.closed.values()]
+      return closed.length === 0 ? null : renderFeedback(closed, previous.delivered.at(-1))
     },
     dispose: unsubscribe,
   }
@@ -246,6 +267,19 @@ export function renderReflection(
     `Check: ${check}`,
     ...move,
     'Keep this check to yourself and carry on.',
+    '</system-reminder>',
+  ].join('\n')
+}
+
+export function renderFeedback(closed: readonly string[], lastDelivered: string | undefined): string {
+  const items = closed.map((item) => `"${excerpt(item, MAX_TODO_CHARS)}"`).join(', ')
+  return [
+    '<system-reminder>',
+    `Reflect. Since the requester's last message you closed ${items}.`,
+    ...(lastDelivered === undefined ? [] : [`You last delivered: ${lastDelivered}.`]),
+    'Check: does this new message say it is not done yet?',
+    'Move: if it does, reopen it with todo_write and take the next step now; if not, carry on.',
+    'Keep this check to yourself.',
     '</system-reminder>',
   ].join('\n')
 }
@@ -359,6 +393,16 @@ function deliveryOf(end: ToolEnd): string | null {
   return end.toolName === 'post_github_review' && typeof state === 'string'
     ? `${end.toolName} (${state})`
     : end.toolName
+}
+
+function assistantText(message: unknown): string {
+  const { role, content } = (message ?? {}) as { role?: unknown; content?: unknown }
+  if (role !== 'assistant' || !Array.isArray(content)) return ''
+  return content
+    .filter((part): part is { type: 'text'; text: string } => part?.type === 'text' && typeof part.text === 'string')
+    .map((part) => part.text)
+    .join(' ')
+    .trim()
 }
 
 function details(end: ToolEnd): {
