@@ -47,6 +47,8 @@ Lives at the agent folder root. Reloads live via `typeclaw reload`.
 | `subagent`   | `string` (name) | optional; if set, spawns the named subagent instead of a top-level session, with payload `{ prompt }` (or however the subagent's `payloadSchema` accepts it)  |
 | `selfRevise` | `boolean`       | optional, defaults to `true`; lets a run of this job revise its own `prompt` (see [Self-revision](#self-revision)). Set `false` for a job that must not drift |
 
+A prompt job's session (not one started with `subagent`) is told to keep the run's own setup and tooling failures (an install, a wrong directory, a timeout) out of channels: it retries or logs the blocker, posts such a failure only when it blocks every run until a person acts (credentials, access, billing), and never posts that one recovered, even when the job prompt asks it to. Outages and recoveries of what the job monitors are results and are still reported as the prompt asks.
+
 ## `kind: "exec"`
 
 | Field     | Type       | Notes                                                                              |

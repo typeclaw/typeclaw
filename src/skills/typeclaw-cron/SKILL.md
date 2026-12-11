@@ -57,6 +57,7 @@ What this means for how you write prompts:
 - **Treat the prompt as a self-contained instruction to your future self.** It runs in a session with no memory of past prompt-job runs unless you persist across runs (e.g. by writing to `MEMORY.md` or `memory/`).
 - **The session has all your tools.** You can `read`, `write`, `bash`, edit files, commit to git — anything you can do in a normal turn.
 - **There is no human on the other end.** No one will answer clarifying questions. Make the prompt complete and unambiguous.
+- **Don't make the job announce its own plumbing.** Never tell a recurring job to post setup failures (install, checkout, auth preflight, timeouts) or "recovered" notices to a channel. A flaky step then posts a failure and a recovery every few runs, and people read the agent as broken. Have the run retry or log the blocker under `workspace/cron/<jobId>/`; reserve channel posts for the job's results (including outages and recoveries of what it monitors) and for a failure that blocks every run until a person acts. The runtime tells a prompt job's own session the same thing and it overrides a job prompt that asks otherwise; a job started with `subagent` does not get that instruction, so write the rule into its prompt instead.
 - **Be specific about side effects.** "Summarize today" is vague. "Read every `sessions/*.jsonl` modified today and append a summary to `memory/$(date +%F)-summary.md`" is actionable.
 
 ### Self-revision (`selfRevise`)
