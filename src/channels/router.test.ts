@@ -26411,7 +26411,7 @@ describe('channel handoff', () => {
     // then: only the first DM prompt carries the origin hint
     const [first, ...rest] = sessions[1]!.prompts
     expect(first).toContain('chat="general"')
-    expect(first).toContain('channel_handoff')
+    expect(first).not.toContain('channel_handoff')
     expect(rest.some((p) => p.includes('chat="general"'))).toBe(false)
   })
 
@@ -26423,7 +26423,7 @@ describe('channel handoff', () => {
     await router.route(dm())
     await flushHandoff(router)
 
-    expect(sessions[1]!.prompts[0]).not.toContain('channel_handoff')
+    expect(sessions[1]!.prompts[0]).not.toContain('chat="general"')
   })
 
   test("refuses a target whose rules would grant more than the requester's source role", async () => {

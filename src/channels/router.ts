@@ -10481,9 +10481,8 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     const thread = k.thread !== null ? ` thread="${k.thread}"` : ''
     return (
       `[runtime note: this user was just talking with you in another conversation ` +
-      `(adapter="${k.adapter}" workspace="${k.workspace}" chat="${k.chat}"${thread}). ` +
-      'If they ask you to continue there or to deliver a result there, use `channel_handoff` with that target ' +
-      'instead of `channel_send`, so the session that owns that conversation answers with its current context.]'
+      `(adapter="${k.adapter}" workspace="${k.workspace}" chat="${k.chat}"${thread}); ` +
+      'this message may continue it.]'
     )
   }
 

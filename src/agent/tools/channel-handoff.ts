@@ -20,7 +20,7 @@ export function createChannelHandoffTool({ router, sessionId }: CreateChannelHan
     label: 'Channel Handoff',
     description:
       'Hand a result or request to the session that owns ANOTHER conversation, on any adapter. Not available in a turn that was itself started by a handoff (reply with `channel_reply` there). ' +
-      'Find the target first with `channel_session_search` by conversation name, topic, or participant. When the work belongs there, hand it off instead of posting there yourself (`channel_read` is fine when allowed; a speaker denied the read stays on this path even when search finds nothing). ' +
+      'Find the target with `channel_session_search` by conversation name, topic, or participant. Work you can do from this session (including changes to your own config, files, or roles) is not handed off; do it here. A speaker denied `channel_read` there can still use this path. ' +
       "Your `text` is a private brief of what was done and what is left, not a message to post verbatim; the target reads its latest messages before deciding what to post, and acts with the requester's permissions there without gaining authority over their source role. No recent participation is required. " +
       'A PR in a watched GitHub repo is a target even with no live session (adapter `github`, workspace `owner/repo`, chat `pr:<N>`); hand PR review requests there, because only the PR session can post a formal review. ' +
       'When a runtime note says you messaged this conversation from another one, pass `outreach: true` instead of a target to hand back there. ' +
