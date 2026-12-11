@@ -16,6 +16,7 @@ import {
   abortGithubReviewStateForPr,
   configureReviewVerdictCoordinator,
 } from '@/channels/github-review-verdict-coordinator'
+import { __resetReviewerRunsForTest, recordReviewerRun } from '@/channels/github-reviewer-runs'
 import { createChannelRouter, type ChannelRouter } from '@/channels/router'
 import { defaultHistoryConfig } from '@/channels/schema'
 import type { OutboundMessage, SubmitReviewRequest } from '@/channels/types'
@@ -57,6 +58,94 @@ describe('post_github_review', () => {
     resetReviewTurn('concurrent-session')
     __resetReviewObserverForTest()
     __resetReviewVerdictGuardForTest()
+    __resetReviewerRunsForTest()
+  })
+
+  describe('when the session can spawn the reviewer', () => {
+    const reviewedHead = 'a'.repeat(40)
+
+    function gatedTool(channelRouter: ChannelRouter, canSpawnReviewer = true) {
+      return createPostGithubReviewTool({
+        router: channelRouter,
+        origin: githubOrigin,
+        sessionId,
+        canSpawnReviewer: () => canSpawnReviewer,
+      })
+    }
+
+    function recordingRouter() {
+      const channelRouter = router()
+      const submitted: SubmitReviewRequest[] = []
+      channelRouter.registerReviewSubmitter('github', async (request) => {
+        submitted.push(request)
+        return { ok: true, reviewId: 93, state: 'COMMENTED' }
+      })
+      return { channelRouter, submitted }
+    }
+
+    test.each(['APPROVE', 'REQUEST_CHANGES', 'COMMENT'] as const)(
+      'refuses %s with no reviewer run on the PR and points at the reviewer',
+      async (event) => {
+        const { channelRouter, submitted } = recordingRouter()
+
+        const result = await run(gatedTool(channelRouter), {
+          event,
+          body: '차단할 문제는 못 찾았습니다.',
+          head_sha: reviewedHead,
+        })
+
+        expect(result.details).toMatchObject({ ok: false })
+        expect(result.content[0]?.type === 'text' ? result.content[0].text : '').toContain('`reviewer`')
+        expect(submitted).toEqual([])
+      },
+    )
+
+    test('refuses a head the reviewer did not review', async () => {
+      const { channelRouter, submitted } = recordingRouter()
+      recordReviewerRun({ repo: 'Acme/Widgets', pullRequest: 7, headSha: reviewedHead })
+
+      const result = await run(gatedTool(channelRouter), {
+        event: 'COMMENT',
+        body: 'summary',
+        head_sha: 'b'.repeat(40),
+      })
+
+      expect(result.details).toMatchObject({ ok: false })
+      expect(submitted).toEqual([])
+    })
+
+    test('refuses a review that does not name the reviewed head', async () => {
+      const { channelRouter, submitted } = recordingRouter()
+      recordReviewerRun({ repo: 'Acme/Widgets', pullRequest: 7, headSha: reviewedHead })
+
+      const result = await run(gatedTool(channelRouter), { event: 'COMMENT', body: 'summary' })
+
+      expect(result.details).toMatchObject({ ok: false })
+      expect(submitted).toEqual([])
+    })
+
+    test('posts against the head named by a reviewer run, even with a newer run on another head', async () => {
+      // given: overlapping reviewer runs finished for two heads
+      const { channelRouter, submitted } = recordingRouter()
+      recordReviewerRun({ repo: 'Acme/Widgets', pullRequest: 7, headSha: reviewedHead })
+      recordReviewerRun({ repo: 'Acme/Widgets', pullRequest: 7, headSha: 'b'.repeat(40) })
+
+      // when: the verdict for the earlier head is posted
+      const result = await run(gatedTool(channelRouter), { event: 'COMMENT', body: 'summary', head_sha: reviewedHead })
+
+      // then: it is bound to the head it reviewed
+      expect(result.details).toMatchObject({ ok: true, reviewId: 93 })
+      expect(submitted.map((request) => request.expectedHeadSha)).toEqual([reviewedHead])
+    })
+
+    test('posts when the session cannot spawn the reviewer', async () => {
+      const { channelRouter, submitted } = recordingRouter()
+
+      const result = await run(gatedTool(channelRouter, false), { event: 'COMMENT', body: 'summary' })
+
+      expect(result.details).toMatchObject({ ok: true, reviewId: 93 })
+      expect(submitted).toHaveLength(1)
+    })
   })
 
   test.each([

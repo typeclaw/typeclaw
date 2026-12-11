@@ -123,7 +123,7 @@ import { createGrantRoleTool } from './tools/grant-role'
 import { createPostGithubReviewTool } from './tools/post-github-review'
 import { createRestartTool } from './tools/restart'
 import { createSkipResponseTool } from './tools/skip-response'
-import { createSpawnSubagentTool, renderPublicSubagentRoster } from './tools/spawn-subagent'
+import { canSpawnSubagent, createSpawnSubagentTool, renderPublicSubagentRoster } from './tools/spawn-subagent'
 import { createStreamSnapshotTool } from './tools/stream-snapshot'
 import { createSubagentCancelTool } from './tools/subagent-cancel'
 import { createSubagentOutputTool } from './tools/subagent-output'
@@ -467,6 +467,15 @@ export async function createSessionWithDispose(options: CreateSessionOptions = {
     }
   }
 
+  const reviewerRegistry = options.subagentRegistry
+  const canSpawnReviewer =
+    reviewerRegistry !== undefined &&
+    options.liveSubagentRegistry !== undefined &&
+    options.createSessionForSubagent !== undefined &&
+    options.plugins?.agentDir !== undefined
+      ? () => canSpawnSubagent(reviewerRegistry, options.permissions, getOrigin(), 'reviewer')
+      : undefined
+
   // Plugin subagents (operator/reviewer) see ONLY their declared builtins plus
   // the orchestration tools — never the full main-session tool surface. The
   // orchestration tools self-omit unless `liveSubagentRegistry`/
@@ -518,6 +527,7 @@ export async function createSessionWithDispose(options: CreateSessionOptions = {
               getOrigin,
               options.permissions,
               options.plugins?.agentDir,
+              canSpawnReviewer,
             ),
             ...(options.containerName
               ? [
@@ -1011,6 +1021,7 @@ export function buildChannelTools(
   getOrigin?: () => SessionOrigin | undefined,
   permissions?: PermissionService,
   agentDir?: string,
+  canSpawnReviewer?: () => boolean,
 ): ToolDefinition[] {
   if (!channelRouter) return []
   const tools: ToolDefinition[] = []
@@ -1063,7 +1074,14 @@ export function buildChannelTools(
       }),
     )
     if (origin.adapter === 'github' && sessionId !== undefined)
-      tools.push(createPostGithubReviewTool({ router: channelRouter, origin: channelOrigin, sessionId }))
+      tools.push(
+        createPostGithubReviewTool({
+          router: channelRouter,
+          origin: channelOrigin,
+          sessionId,
+          ...(canSpawnReviewer !== undefined ? { canSpawnReviewer } : {}),
+        }),
+      )
     tools.push(createChannelHistoryTool({ router: channelRouter, origin: channelOrigin }))
     tools.push(
       createChannelReadTool({
