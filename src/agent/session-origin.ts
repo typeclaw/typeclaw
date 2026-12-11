@@ -386,6 +386,14 @@ function renderCronOrigin(origin: Extract<SessionOrigin, { kind: 'cron' }>): str
     '`channel_send`) where appropriate. Do not ask clarifying questions —',
     "the prompt has everything you should need. If you can't proceed, log",
     'your blockers and exit.',
+    '',
+    "This run's own setup and tooling failures (an install, a wrong directory,",
+    'a timeout) are not results: retry or fix them in this run, and if the run',
+    'still cannot finish, log the blocker instead of posting it. Post such a',
+    'failure only when it blocks every run until a person acts (credentials,',
+    'access, billing), and never post that one recovered, even when the job',
+    'prompt asks you to report errors or recoveries. Outages and recoveries of',
+    'what the job monitors are results: report them as the prompt asks.',
     ...(origin.jobKind === 'prompt'
       ? ['', `Files this job reuses across runs belong in \`workspace/cron/${origin.jobId}/\`.`]
       : []),
