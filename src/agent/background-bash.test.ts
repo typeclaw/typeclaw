@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
@@ -108,6 +108,20 @@ describe('bash run_in_background', () => {
     const reminder = renderSubagentCompletionReminder(payload)
     expect(reminder).toContain(`Background bash ${taskId} exited with code 3`)
     expect(reminder).toContain('finished')
+  })
+
+  test('runs in the call cwd', async () => {
+    // given a checkout folder inside the agent folder
+    const { agentDir, stream, run } = await setup()
+    await mkdir(path.join(agentDir, 'repo'))
+
+    // when a background command runs with that cwd
+    const completion = nextCompletion(stream)
+    await run({ command: 'touch here', cwd: 'repo', run_in_background: true })
+
+    // then it ran there
+    expect(await completion).toMatchObject({ ok: true })
+    expect((await stat(path.join(agentDir, 'repo', 'here'))).isFile()).toBe(true)
   })
 
   test('a call that fails before spawning reports on the call itself and registers nothing', async () => {

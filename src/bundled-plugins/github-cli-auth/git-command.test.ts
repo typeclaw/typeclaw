@@ -440,6 +440,13 @@ describe('analyzeGitCommand — cd rewrite', () => {
       rewrittenCommand: "git -C '/agent/workspace/repo' push origin main",
     })
   })
+  test('cd repo || exit on its own line is rewritten like cd repo &&', async () => {
+    const result = await analyze("cd 'workspace/repo' || exit\ngit push origin main", ghRemote)
+    expect(result).toMatchObject({
+      kind: 'inject',
+      rewrittenCommand: "git -C '/agent/workspace/repo' push origin main",
+    })
+  })
   test('cd with absolute path', async () => {
     const result = await analyze('cd /agent/workspace/repo && git push', ghRemote)
     expect(result).toMatchObject({ kind: 'inject', rewrittenCommand: "git -C '/agent/workspace/repo' push" })

@@ -129,7 +129,7 @@ After `typeclaw restart`, the agent folder gains:
 - `mounts/typeclaw/` → bind-mounted to `~/workspace/typeclaw` on the host (read-write)
 - `mounts/notes/` → bind-mounted to `~/notes` on the host (read-only)
 
-You access these like any other directory under your cwd: `read mounts/typeclaw/src/foo.ts`, `bash cd mounts/typeclaw && bun test`, etc. **Writes to `:ro` mounts will fail with EROFS — do not promise the user you can edit a read-only mount.**
+You access these like any other directory under your cwd: `read mounts/typeclaw/src/foo.ts`, `bash` with `cwd: "mounts/typeclaw"` and `bun test`, etc. **Writes to `:ro` mounts will fail with EROFS — do not promise the user you can edit a read-only mount.**
 
 The `mounts/` directory itself is **gitignored** in your agent folder. The mount _contents_ live on the host (and likely have their own VCS); your agent folder commits do not capture them. If a user asks "did you commit my changes to `mounts/x/...`", the answer is: those changes are inside `mounts/x` which is the host repo, not your agent folder. Suggest they commit there.
 

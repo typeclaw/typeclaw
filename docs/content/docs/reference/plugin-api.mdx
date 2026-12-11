@@ -233,6 +233,8 @@ Return nothing (or `undefined`) to allow; return `{ block: true, reason }` to bl
 
 A `bash` call with `run_in_background: true` sees the flag already removed: `tool.before` fires before the process spawns, as for any bash call, and can block it. `tool.after` fires when the process exits, not when the call returns its task id. Its rewritten result becomes the output tail in the completion reminder.
 
+A `bash` call can pass `cwd`, an absolute path or one relative to the agent folder. The runtime turns it into a leading `cd '<cwd>' || exit` line on the command before `tool.before` runs, so hooks and guards see a command the model could have typed itself. A missing directory fails through the shell's own `cd` error, which names the path, and no part of the command runs, including parts after `||`, `;`, or a newline.
+
 `session.prompt` brackets system-prompt assembly — mutate near the **end** of `event.prompt` to preserve provider prompt-cache hits; mutations near the start invalidate the cache on every call. `session.turn.start` / `session.turn.end` bracket every `session.prompt(...)` turn (distinct from `session.start` / `session.end`, which bracket session lifetime). `session.idle` carries an `idleMs` window; plugins wanting delayed reactions install their own `setTimeout`.
 
 #### Channel edge hooks

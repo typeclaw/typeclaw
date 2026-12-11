@@ -80,6 +80,7 @@ import {
   RUN_IN_BACKGROUND_DESCRIPTION,
   startBackgroundBash,
 } from './background-bash'
+import { applyBashCwd, CWD_DESCRIPTION, CWD_PARAMETER_DESCRIPTION } from './bash-cwd'
 import { normalizeFileReference } from './file-reference'
 import type { InternalGuard } from './guard-types'
 import { createLoopGuard, type LoopGuard, type LoopGuardDecision } from './loop-guard'
@@ -259,13 +260,14 @@ function createPiBuiltinToolDefinition(name: PiBuiltinToolName, cwd: string): To
           },
         },
       })
-      // Pi's execute reads only `command`/`timeout`; `run_in_background` is
-      // consumed by wrapBuiltinToolDefinition before the call reaches it.
+      // Pi's execute reads only `command`/`timeout`; `cwd` and
+      // `run_in_background` are consumed by wrapBuiltinToolDefinition.
       return {
         ...definition,
-        description: `${definition.description} ${RUN_IN_BACKGROUND_DESCRIPTION}`,
+        description: `${definition.description} ${CWD_DESCRIPTION} ${RUN_IN_BACKGROUND_DESCRIPTION}`,
         parameters: Type.Object({
           ...definition.parameters.properties,
+          cwd: Type.Optional(Type.String({ description: CWD_PARAMETER_DESCRIPTION })),
           run_in_background: Type.Optional(Type.Boolean({ description: RUN_IN_BACKGROUND_DESCRIPTION })),
         }),
       }
@@ -651,6 +653,7 @@ export function wrapBuiltinToolDefinition<TParams extends TSchema, TDetails = un
       const envelope = extractGuardAcknowledgements(params, tool.name, opts.guards ?? [])
       if (!envelope.ok) throw new Error(`invalid arguments: ${envelope.error}`)
       const mutableArgs = envelope.pluginArgs as Record<string, unknown>
+      if (tool.name === 'bash') applyBashCwd(mutableArgs)
       const originalBashCommand =
         tool.name === 'bash' && typeof mutableArgs.command === 'string' ? mutableArgs.command : undefined
       normalizeDefaultTreeRoot(tool.name, mutableArgs)
