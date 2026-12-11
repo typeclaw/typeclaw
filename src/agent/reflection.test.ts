@@ -62,7 +62,7 @@ const blocked = 'blocked: Allowed shape: a single bare `gh <cmd> -R owner/repo`'
 const onlyObsessive = { reflectionInAction: () => false, obsessiveTodo: () => true }
 const onlyReflection = { reflectionInAction: () => true, obsessiveTodo: () => false }
 
-describe('attachReflection: delivery', () => {
+describe('attachReflection: delivery (obsessiveTodo)', () => {
   test('a delivery while todos are open shows what was asked, what was said, and what is open', () => {
     const { tool, delivered, handle } = attached({ runningWork: () => ['reviewer subagent'] })
 
@@ -87,13 +87,22 @@ describe('attachReflection: delivery', () => {
     expect(delivered).toHaveLength(1)
   })
 
-  test('a reply that keeps the turn going counts', () => {
+  test('a reply does not fire it: an acknowledgement comes before the work it announces', () => {
     const { tool, delivered } = attached()
 
     tool('channel_reply', ok({ ok: true, continue_after_reply: true }), false, { text: '확인할게' })
 
+    expect(delivered).toHaveLength(0)
+  })
+
+  test('a reply still shows up as delivered when a later trigger fires', () => {
+    const { tool, delivered } = attached()
+
+    tool('channel_reply', ok({ ok: true, continue_after_reply: true }), false, { text: '확인할게' })
+    tool('channel_send', ok(), false, { text: 'Posted the summary' })
+
     expect(delivered).toHaveLength(1)
-    expect(delivered[0]).toContain('channel_reply "확인할게"')
+    expect(delivered[0]).toContain('channel_reply "확인할게"; channel_send "Posted the summary"')
   })
 
   test('reads the todo store at the moment of delivery, so writes made outside tool events count', () => {
@@ -136,6 +145,14 @@ describe('attachReflection: delivery', () => {
     const noScope = attached({ todos: null })
     noScope.tool('channel_send', ok())
     expect(noScope.delivered).toHaveLength(0)
+  })
+
+  test('reflectionInAction alone does not fire it', () => {
+    const { tool, delivered } = attached(onlyReflection)
+
+    tool('post_github_review', ok())
+
+    expect(delivered).toHaveLength(0)
   })
 })
 

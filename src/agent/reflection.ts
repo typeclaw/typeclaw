@@ -11,10 +11,11 @@ import type { Todo, TodoList } from './todo/store'
 //   - repeated failure (`experimental.reflectionInAction`): the same tool fails
 //     the same way twice. The loop guard keys on identical arguments, so a model
 //     rewording a refused command is invisible to it; this keys on the error.
-//   - delivery (`experimental.reflectionInAction` or `obsessiveTodo`): a review,
-//     message, skip_response, or reply that keeps the turn going lands while
-//     todos are still open, so items whose outcome already holds get closed
-//     before the turn ends.
+//   - delivery (`experimental.obsessiveTodo`): a review, message, or
+//     skip_response lands while todos are still open, so items whose outcome
+//     already holds get closed before the turn ends. A channel_reply does not
+//     count: a terminal one ends the run, and one that keeps the turn going is
+//     usually an acknowledgement sent before the work it announces.
 //   - no outcome (`experimental.obsessiveTodo`): the third work call of a request
 //     with no todo written since the request began. The policy asks for the todo
 //     before work starts, but some models follow it only half the time; agents
@@ -124,7 +125,7 @@ export function attachReflection(events: ReflectionEvents, options: ReflectionOp
     const obsessiveTodo = options.obsessiveTodo()
     const enabled = candidates.filter((candidate) => {
       if (candidate.kind === 'repeated-failure') return reflectionInAction && !ledger.firedFailure
-      if (candidate.kind === 'delivery') return (reflectionInAction || obsessiveTodo) && !ledger.firedDelivery
+      if (candidate.kind === 'delivery') return obsessiveTodo && !ledger.firedDelivery
       return obsessiveTodo && !ledger.firedNoOutcome
     })
     if (enabled.length === 0) return
@@ -179,7 +180,7 @@ export function attachReflection(events: ReflectionEvents, options: ReflectionOp
       if (end.toolName === 'channel_handoff') ledger.handoffs += 1
       if (DELIVERY_TOOLS.has(end.toolName)) {
         ledger.delivered.push(text === undefined ? deliveryLabel(end) : `${deliveryLabel(end)} "${text}"`)
-        if (end.toolName !== 'channel_reply' || !endsRun(end)) candidates.push({ kind: 'delivery' })
+        if (end.toolName !== 'channel_reply') candidates.push({ kind: 'delivery' })
       }
     }
     if (isWork && ledger.workCalls >= NO_OUTCOME_WORK_CALLS) candidates.push({ kind: 'no-outcome' })
