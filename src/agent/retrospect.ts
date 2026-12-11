@@ -1,6 +1,6 @@
-import type { Todo } from './todo/store'
+import type { Todo, TodoList } from './todo/store'
 
-// Retrospect in action (`experimental.retrospect`): at two action boundaries the
+// Retrospect in action: at action boundaries the
 // runtime pauses the agent with what it and its team did in this request (past),
 // what is happening now (present), and asks what happens if it keeps going and
 // which other options it has (future). The runtime fills in past and present
@@ -8,12 +8,17 @@ import type { Todo } from './todo/store'
 // the model only answers the future and acts on it.
 //
 // Triggers, each at most once per request:
-//   - delivery: a review, message, or skip_response lands while todos are still
-//     open. Agents that post their result and end the turn leave items open; the
-//     moment of delivery is when closing them costs one call instead of a turn.
-//   - repeated failure: the same tool fails the same way twice. The loop guard
-//     keys on identical arguments, so a model rewording a refused command is
-//     invisible to it; this keys on the error instead.
+//   - delivery (`experimental.retrospect` or `obsessiveTodo`): a review, message,
+//     or skip_response lands while todos are still open. Agents that post their
+//     result and end the turn leave items open; the moment of delivery is when
+//     closing them costs one call instead of a turn.
+//   - repeated failure (`experimental.retrospect`): the same tool fails the same
+//     way twice. The loop guard keys on identical arguments, so a model rewording
+//     a refused command is invisible to it; this keys on the error instead.
+//   - no outcome (`experimental.obsessiveTodo`): the third work call of a request
+//     with no todo written since the request began. The policy asks for the todo
+//     before work starts, but some models follow it only half the time; agents
+//     often look before they write, so the first call is too early to tell.
 //
 // Reminders are queued while a tool batch runs and handed to pi's steering queue
 // at `turn_end`, which pi emits before it polls that queue for the next model
@@ -22,6 +27,7 @@ import type { Todo } from './todo/store'
 // for the same reason, including the todo read.
 
 export const MAX_RETROSPECTS_PER_REQUEST = 2
+export const NO_OUTCOME_WORK_CALLS = 3
 
 const DELIVERY_TOOLS = new Set(['post_github_review', 'channel_send', 'channel_reply', 'skip_response'])
 const TODO_TOOLS = new Set(['todo_write', 'todo_read', 'todo_clear'])
@@ -35,11 +41,13 @@ export type RetrospectEvents = {
 
 export type RetrospectOptions = {
   // Read at every tool result, so a config reload applies to running sessions.
-  enabled: () => boolean
+  retrospect: () => boolean
+  obsessiveTodo: () => boolean
   // The current list from the todo store, or null when the session has no todo
   // scope. Read from the store rather than tracked from tool events, so writes
   // that bypass the session's tool events (codemode) count too.
-  readTodos: () => readonly Todo[] | null
+  readTodos: () => TodoList | null
+  now?: () => number
   runningWork: () => readonly string[]
   // Must enqueue synchronously; see the note above.
   deliver: (text: string) => void
@@ -52,6 +60,8 @@ export type RetrospectHandle = {
 
 type Ledger = {
   toolCalls: number
+  workCalls: number
+  startedAt: number
   delivered: string[]
   subagentResults: number
   handoffs: number
@@ -59,14 +69,16 @@ type Ledger = {
   fired: number
   firedDelivery: boolean
   firedFailure: boolean
+  firedNoOutcome: boolean
 }
 
-type Trigger = { kind: 'delivery' } | { kind: 'repeated-failure'; signature: string }
+type Trigger = { kind: 'delivery' } | { kind: 'repeated-failure'; signature: string } | { kind: 'no-outcome' }
 
 type ToolEnd = { toolName: string; result: unknown; isError: boolean }
 
 export function attachRetrospect(events: RetrospectEvents, options: RetrospectOptions): RetrospectHandle {
-  let ledger = emptyLedger()
+  const now = options.now ?? Date.now
+  let ledger = emptyLedger(now())
   let queued: string[] = []
   let batchEndsRun = false
 
@@ -81,25 +93,40 @@ export function attachRetrospect(events: RetrospectEvents, options: RetrospectOp
     if (event.type !== 'tool_execution_end' || typeof event.toolName !== 'string') return
     const end: ToolEnd = { toolName: event.toolName, result: event.result, isError: event.isError === true }
     if (endsRun(end)) batchEndsRun = true
-    const trigger = record(end)
-    if (trigger === null || !options.enabled() || ledger.fired >= MAX_RETROSPECTS_PER_REQUEST) return
-    const todos = readTodosOrNull()
-    if (trigger.kind === 'delivery') {
-      if (ledger.firedDelivery || todos === null || openTodos(todos).length === 0) return
-      ledger.firedDelivery = true
-    } else {
-      if (ledger.firedFailure) return
-      ledger.firedFailure = true
-    }
+    const candidates = record(end)
+    if (candidates.length === 0 || ledger.fired >= MAX_RETROSPECTS_PER_REQUEST) return
+    const retrospect = options.retrospect()
+    const obsessiveTodo = options.obsessiveTodo()
+    const enabled = candidates.filter((candidate) => {
+      if (candidate.kind === 'delivery') return (retrospect || obsessiveTodo) && !ledger.firedDelivery
+      if (candidate.kind === 'repeated-failure') return retrospect && !ledger.firedFailure
+      return obsessiveTodo && !ledger.firedNoOutcome
+    })
+    if (enabled.length === 0) return
+    const list = readTodosOrNull()
+    const open = openTodos(list?.todos ?? [])
+    const trigger = enabled.find((candidate) => {
+      if (candidate.kind === 'delivery') return open.length > 0
+      if (candidate.kind === 'repeated-failure') return true
+      // A clear also stamps the store, so only a list with items counts as an
+      // outcome written this request; once seen, later calls skip the read.
+      if (list?.updatedAt != null && list.updatedAt >= ledger.startedAt && list.todos.length > 0) {
+        ledger.firedNoOutcome = true
+        return false
+      }
+      return list !== null
+    })
+    if (trigger === undefined) return
+    if (trigger.kind === 'delivery') ledger.firedDelivery = true
+    else if (trigger.kind === 'repeated-failure') ledger.firedFailure = true
+    else ledger.firedNoOutcome = true
     ledger.fired += 1
-    queued.push(
-      renderRetrospect(trigger, ledger, { openTodos: openTodos(todos ?? []), running: options.runningWork() }),
-    )
+    queued.push(renderRetrospect(trigger, ledger, { openTodos: open, running: options.runningWork() }, obsessiveTodo))
   })
 
   // This path only adds a reminder, often after a message has already landed,
   // so an unreadable list skips the reminder instead of failing the run.
-  function readTodosOrNull(): readonly Todo[] | null {
+  function readTodosOrNull(): TodoList | null {
     try {
       return options.readTodos()
     } catch {
@@ -107,25 +134,34 @@ export function attachRetrospect(events: RetrospectEvents, options: RetrospectOp
     }
   }
 
-  function record(end: ToolEnd): Trigger | null {
+  // Every trigger this result makes eligible, most specific first; the caller
+  // takes the first one whose flag is on.
+  function record(end: ToolEnd): Trigger[] {
+    const candidates: Trigger[] = []
     if (!TODO_TOOLS.has(end.toolName)) ledger.toolCalls += 1
+    const isWork = !TODO_TOOLS.has(end.toolName) && !DELIVERY_TOOLS.has(end.toolName) && !end.toolName.startsWith('__')
+    if (isWork) ledger.workCalls += 1
     const failure = failureReason(end)
     if (failure !== null) {
       const signature = truncate(`${end.toolName}: ${failure.replace(/\d+/g, '#')}`, MAX_SIGNATURE_CHARS)
       const count = (ledger.failures.get(signature) ?? 0) + 1
       ledger.failures.set(signature, count)
-      return count === 2 ? { kind: 'repeated-failure', signature } : null
+      if (count === 2) candidates.push({ kind: 'repeated-failure', signature })
+    } else {
+      if (end.toolName === 'subagent_output') ledger.subagentResults += 1
+      if (end.toolName === 'channel_handoff') ledger.handoffs += 1
+      if (DELIVERY_TOOLS.has(end.toolName)) {
+        ledger.delivered.push(deliveryLabel(end))
+        candidates.push({ kind: 'delivery' })
+      }
     }
-    if (end.toolName === 'subagent_output') ledger.subagentResults += 1
-    if (end.toolName === 'channel_handoff') ledger.handoffs += 1
-    if (!DELIVERY_TOOLS.has(end.toolName)) return null
-    ledger.delivered.push(deliveryLabel(end))
-    return { kind: 'delivery' }
+    if (isWork && ledger.workCalls >= NO_OUTCOME_WORK_CALLS) candidates.push({ kind: 'no-outcome' })
+    return candidates
   }
 
   return {
     reset: () => {
-      ledger = emptyLedger()
+      ledger = emptyLedger(now())
     },
     dispose: unsubscribe,
   }
@@ -135,11 +171,22 @@ export function renderRetrospect(
   trigger: Trigger,
   ledger: Pick<Ledger, 'toolCalls' | 'delivered' | 'subagentResults' | 'handoffs' | 'failures'>,
   present: { openTodos: readonly Todo[]; running: readonly string[] },
+  obsessiveTodo = false,
 ): string {
   const moment =
     trigger.kind === 'delivery'
       ? 'You just delivered output while todo items are still open.'
-      : `The same failure happened twice: \`${trigger.signature}\`.`
+      : trigger.kind === 'repeated-failure'
+        ? `The same failure happened twice: \`${trigger.signature}\`.`
+        : 'You are working on this request without writing a todo for it.'
+  const action =
+    trigger.kind === 'no-outcome'
+      ? present.openTodos.length > 0
+        ? 'Act on it now: if no open item already covers this request, record the outcome the requester wants with todo_write, then keep working. Do not post this reflection.'
+        : 'Act on it now: record the outcome the requester wants with todo_write, then keep working. Do not post this reflection.'
+      : trigger.kind === 'delivery' && obsessiveTodo
+        ? 'Act on it now: with todo_write, complete or cancel every item whose outcome already holds before you end the turn, and keep the rest open only for work that truly remains. Do not post this reflection.'
+        : 'Decide, then act on it: record the decision with todo_write (complete or cancel items whose outcome already holds, add the changed plan), change your approach, or keep working. Do not post this reflection.'
   const past = [
     `${ledger.toolCalls} tool call(s) in this request.`,
     ledger.delivered.length > 0 ? `Delivered: ${ledger.delivered.join(', ')}.` : 'Nothing delivered yet.',
@@ -166,14 +213,16 @@ export function renderRetrospect(
     `Past (what you and your team did in this request): ${past}`,
     `Present (what you and your team are doing now): ${presentLines}`,
     'Future: if you keep going this way, what happens? What other options do you and your team have?',
-    'Decide, then act on it: record the decision with todo_write (complete or cancel items whose outcome already holds, add the changed plan), change your approach, or keep working. Do not post this reflection.',
+    action,
     '</system-reminder>',
   ].join('\n')
 }
 
-function emptyLedger(): Ledger {
+function emptyLedger(startedAt: number): Ledger {
   return {
     toolCalls: 0,
+    workCalls: 0,
+    startedAt,
     delivered: [],
     subagentResults: 0,
     handoffs: 0,
@@ -181,6 +230,7 @@ function emptyLedger(): Ledger {
     fired: 0,
     firedDelivery: false,
     firedFailure: false,
+    firedNoOutcome: false,
   }
 }
 

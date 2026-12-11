@@ -4,8 +4,13 @@ import { Agent, type AgentTool } from '@earendil-works/pi-agent-core'
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from '@earendil-works/pi-ai'
 import { Type } from 'typebox'
 
-import { attachRetrospect, MAX_RETROSPECTS_PER_REQUEST, type RetrospectOptions } from './retrospect'
-import type { Todo } from './todo/store'
+import {
+  attachRetrospect,
+  MAX_RETROSPECTS_PER_REQUEST,
+  NO_OUTCOME_WORK_CALLS,
+  type RetrospectOptions,
+} from './retrospect'
+import type { Todo, TodoList } from './todo/store'
 
 const OPEN: Todo[] = [{ content: 'PR #12 리뷰 제출', status: 'in_progress' }]
 
@@ -14,7 +19,9 @@ type End = { toolName: string; result: unknown; isError?: boolean }
 function attached(overrides: Partial<RetrospectOptions> & { todos?: readonly Todo[] | null } = {}) {
   const listeners: Array<(event: unknown) => void> = []
   const delivered: string[] = []
-  const store = { todos: overrides.todos === undefined ? OPEN : overrides.todos }
+  const clock = { value: 1000 }
+  const initial = overrides.todos === undefined ? OPEN : overrides.todos
+  const store: { list: TodoList | null } = { list: initial === null ? null : { todos: [...initial], updatedAt: 0 } }
   const handle = attachRetrospect(
     {
       subscribe(listener) {
@@ -23,8 +30,10 @@ function attached(overrides: Partial<RetrospectOptions> & { todos?: readonly Tod
       },
     },
     {
-      enabled: () => true,
-      readTodos: () => store.todos,
+      retrospect: () => true,
+      obsessiveTodo: () => false,
+      readTodos: () => store.list,
+      now: () => clock.value,
       runningWork: () => [],
       deliver: (text) => delivered.push(text),
       ...overrides,
@@ -38,7 +47,7 @@ function attached(overrides: Partial<RetrospectOptions> & { todos?: readonly Tod
     emit({ type: 'turn_end' })
   }
   const tool = (toolName: string, result: unknown, isError = false) => batch({ toolName, result, isError })
-  return { delivered, store, batch, tool, handle }
+  return { delivered, store, clock, batch, tool, handle }
 }
 
 const ok = (details: Record<string, unknown> = { ok: true }) => ({ content: [{ type: 'text', text: 'done' }], details })
@@ -75,7 +84,7 @@ describe('attachRetrospect: delivery', () => {
     tool('channel_send', ok())
     expect(delivered).toHaveLength(0)
 
-    store.todos = [{ content: 'Deploy checked', status: 'pending' }]
+    store.list = { todos: [{ content: 'Deploy checked', status: 'pending' }], updatedAt: 0 }
     tool('skip_response', ok())
     expect(delivered).toHaveLength(1)
     expect(delivered[0]).toContain('[pending] Deploy checked')
@@ -84,7 +93,7 @@ describe('attachRetrospect: delivery', () => {
   test('an item closed in the store without a tool event no longer counts as open', () => {
     const { tool, delivered, store } = attached()
 
-    store.todos = [{ content: 'PR #12 리뷰 제출', status: 'completed' }]
+    store.list = { todos: [{ content: 'PR #12 리뷰 제출', status: 'completed' }], updatedAt: 0 }
     tool('post_github_review', ok())
 
     expect(delivered).toHaveLength(0)
@@ -211,7 +220,7 @@ describe('attachRetrospect: budget and flag', () => {
 
   test('the flag is read at each tool result, so turning it on applies mid-session', () => {
     let enabled = false
-    const { tool, delivered } = attached({ enabled: () => enabled })
+    const { tool, delivered } = attached({ retrospect: () => enabled })
 
     tool('post_github_review', ok())
     expect(delivered).toHaveLength(0)
@@ -219,6 +228,128 @@ describe('attachRetrospect: budget and flag', () => {
     enabled = true
     tool('channel_send', ok())
     expect(delivered).toHaveLength(1)
+  })
+})
+
+describe('attachRetrospect: obsessiveTodo enforcement', () => {
+  const obsessive = { retrospect: () => false, obsessiveTodo: () => true }
+  const work = (tool: (name: string, result: unknown, isError?: boolean) => void, calls: number) => {
+    for (let call = 0; call < calls; call++) tool('read', ok())
+  }
+
+  test(`asks for the outcome at work call ${NO_OUTCOME_WORK_CALLS} when no todo was written this request`, () => {
+    const { tool, delivered } = attached({ ...obsessive, todos: [] })
+
+    work(tool, NO_OUTCOME_WORK_CALLS - 1)
+    expect(delivered).toHaveLength(0)
+    work(tool, 1)
+
+    expect(delivered).toHaveLength(1)
+    expect(delivered[0]).toContain('without writing a todo for it')
+    expect(delivered[0]).toContain('record the outcome the requester wants with todo_write')
+  })
+
+  test('fires on the third call even when that call is a repeated failure', () => {
+    const { tool, delivered } = attached({ ...obsessive, todos: [] })
+
+    tool('read', ok())
+    tool('bash', failure(blocked), true)
+    tool('bash', failure(blocked), true)
+
+    expect(delivered).toHaveLength(1)
+    expect(delivered[0]).toContain('without writing a todo for it')
+  })
+
+  test('a write to the store during the request, however it was made, counts as the outcome', () => {
+    const { tool, delivered, store, clock } = attached({ ...obsessive, todos: [] })
+
+    clock.value = 2000
+    tool('read', ok())
+    store.list = { todos: [{ content: 'PR #12 reviewed', status: 'in_progress' }], updatedAt: 1500 }
+    work(tool, NO_OUTCOME_WORK_CALLS)
+
+    expect(delivered).toHaveLength(0)
+  })
+
+  test('clearing an old list at the start of a request is not an outcome', () => {
+    const { tool, delivered, store, clock } = attached({ ...obsessive, todos: [] })
+
+    clock.value = 2000
+    store.list = { todos: [], updatedAt: 2000 }
+    work(tool, NO_OUTCOME_WORK_CALLS)
+
+    expect(delivered).toHaveLength(1)
+    expect(delivered[0]).toContain('without writing a todo for it')
+  })
+
+  test('open items from earlier work do not silence it; the agent is asked whether they cover this request', () => {
+    const { tool, delivered } = attached({ ...obsessive, todos: [{ content: 'Release 1.2', status: 'pending' }] })
+
+    work(tool, NO_OUTCOME_WORK_CALLS)
+
+    expect(delivered).toHaveLength(1)
+    expect(delivered[0]).toContain('[pending] Release 1.2')
+    expect(delivered[0]).toContain('if no open item already covers this request')
+  })
+
+  test('deliveries, replies, and todo tools are not work calls', () => {
+    const { tool, delivered } = attached({ ...obsessive, todos: [] })
+
+    tool('read', ok())
+    tool('channel_reply', ok({ ok: true, continue_after_reply: true }))
+    tool('todo_read', ok())
+    tool('read', ok())
+
+    expect(delivered).toHaveLength(0)
+  })
+
+  test('closes items at delivery without the retrospect flag, before the turn ends', () => {
+    const { tool, delivered } = attached(obsessive)
+
+    tool('post_github_review', ok())
+
+    expect(delivered).toHaveLength(1)
+    expect(delivered[0]).toContain('before you end the turn')
+  })
+
+  test('repeated failures stay a retrospect-only trigger', () => {
+    const { tool, delivered, store, clock } = attached(obsessive)
+
+    clock.value = 2000
+    store.list = { todos: OPEN, updatedAt: 2000 }
+    tool('bash', failure('blocked: same'), true)
+    tool('bash', failure('blocked: same'), true)
+
+    expect(delivered).toHaveLength(0)
+  })
+
+  test('without either flag the todo store is never read', () => {
+    let reads = 0
+    const { tool, delivered } = attached({
+      retrospect: () => false,
+      obsessiveTodo: () => false,
+      readTodos: () => {
+        reads++
+        throw new Error('EACCES: permission denied')
+      },
+    })
+
+    work(tool, NO_OUTCOME_WORK_CALLS + 2)
+    tool('post_github_review', ok())
+    tool('bash', failure('x'), true)
+    tool('bash', failure('x'), true)
+
+    expect(reads).toBe(0)
+    expect(delivered).toHaveLength(0)
+  })
+
+  test('without either flag nothing fires', () => {
+    const { tool, delivered } = attached({ retrospect: () => false, obsessiveTodo: () => false, todos: [] })
+
+    work(tool, NO_OUTCOME_WORK_CALLS)
+    tool('channel_send', ok())
+
+    expect(delivered).toHaveLength(0)
   })
 })
 
@@ -250,8 +381,9 @@ describe('attachRetrospect with a real agent loop', () => {
       streamFn: models.streamSimple.bind(models),
     })
     const handle = attachRetrospect(agent, {
-      enabled: () => true,
-      readTodos: () => [],
+      retrospect: () => true,
+      obsessiveTodo: () => false,
+      readTodos: () => ({ todos: [], updatedAt: null }),
       runningWork: () => [],
       deliver: (text) => agent.steer({ role: 'user', content: [{ type: 'text', text }], timestamp: Date.now() }),
     })
@@ -292,8 +424,9 @@ describe('attachRetrospect with a real agent loop', () => {
       streamFn: models.streamSimple.bind(models),
     })
     const handle = attachRetrospect(agent, {
-      enabled: () => true,
-      readTodos: () => OPEN,
+      retrospect: () => true,
+      obsessiveTodo: () => false,
+      readTodos: () => ({ todos: OPEN, updatedAt: 0 }),
       runningWork: () => [],
       deliver: (text) => agent.steer({ role: 'user', content: [{ type: 'text', text }], timestamp: Date.now() }),
     })

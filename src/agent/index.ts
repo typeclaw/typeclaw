@@ -766,10 +766,11 @@ export async function createSessionWithDispose(options: CreateSessionOptions = {
   const retrospect =
     retrospectOrigin?.kind === 'channel' || retrospectOrigin?.kind === 'tui'
       ? attachRetrospect(session, {
-          enabled: () => getConfig().experimental.retrospect,
+          retrospect: () => getConfig().experimental.retrospect,
+          obsessiveTodo: () => getConfig().experimental.obsessiveTodo,
           readTodos: () => {
             const scope = resolveTodoScope(getOrigin() ?? retrospectOrigin)
-            return scope === null ? null : readTodoListSync(options.plugins?.agentDir ?? process.cwd(), scope).todos
+            return scope === null ? null : readTodoListSync(options.plugins?.agentDir ?? process.cwd(), scope)
           },
           deliver: (text) =>
             session.agent.steer({ role: 'user', content: [{ type: 'text', text }], timestamp: Date.now() }),
