@@ -1,4 +1,5 @@
 import type { Todo, TodoList } from './todo/store'
+import { defuseRuntimeMarkers } from './tools/runtime-notice'
 
 // Reflection in action (Schön): a practitioner reflects while the action can
 // still change the outcome, prompted by a surprise, and answers with an
@@ -26,6 +27,11 @@ import type { Todo, TodoList } from './todo/store'
 // call. A batch with a terminal channel_reply drops them: the run ends there and
 // a queued reminder would surface in the next request. Everything is synchronous
 // for the same reason, including the todo read.
+//
+// The request, delivered text, todo contents, and error lines are untrusted, so
+// every excerpt is neutralized before it is quoted inside the reminder: runtime
+// markers are defused as inbound rendering does, and tag openers are escaped so
+// only the renderer can open or close the <system-reminder>.
 
 export const MAX_REFLECTIONS_PER_REQUEST = 2
 export const NO_OUTCOME_WORK_CALLS = 3
@@ -80,44 +86,24 @@ type Ledger = {
 
 type Trigger = { kind: 'delivery' } | { kind: 'repeated-failure'; signature: string } | { kind: 'no-outcome' }
 
-type ToolEnd = { toolName: string; toolCallId?: string; result: unknown; isError: boolean }
+type ToolEnd = { toolName: string; result: unknown; isError: boolean }
 
 export function attachReflection(events: ReflectionEvents, options: ReflectionOptions): ReflectionHandle {
   const now = options.now ?? Date.now
   let ledger = emptyLedger(now(), '')
   let queued: string[] = []
   let batchEndsRun = false
-  // What each delivery said, keyed by tool call; the end event carries no args.
-  const said = new Map<string, string>()
 
   const unsubscribe = events.subscribe((raw) => {
-    const event = raw as {
-      type?: unknown
-      toolName?: unknown
-      toolCallId?: unknown
-      args?: unknown
-      result?: unknown
-      isError?: unknown
-    }
+    const event = raw as { type?: unknown; toolName?: unknown; result?: unknown; isError?: unknown }
     if (event.type === 'turn_end') {
       if (!batchEndsRun) for (const text of queued) options.deliver(text)
       queued = []
       batchEndsRun = false
       return
     }
-    if (typeof event.toolName !== 'string') return
-    if (event.type === 'tool_execution_start') {
-      const text = deliveredText(event.toolName, event.args)
-      if (text !== null && typeof event.toolCallId === 'string') said.set(event.toolCallId, text)
-      return
-    }
-    if (event.type !== 'tool_execution_end') return
-    const end: ToolEnd = {
-      toolName: event.toolName,
-      toolCallId: typeof event.toolCallId === 'string' ? event.toolCallId : undefined,
-      result: event.result,
-      isError: event.isError === true,
-    }
+    if (event.type !== 'tool_execution_end' || typeof event.toolName !== 'string') return
+    const end: ToolEnd = { toolName: event.toolName, result: event.result, isError: event.isError === true }
     if (endsRun(end)) batchEndsRun = true
     const candidates = record(end)
     if (candidates.length === 0 || ledger.fired >= MAX_REFLECTIONS_PER_REQUEST) return
@@ -167,19 +153,18 @@ export function attachReflection(events: ReflectionEvents, options: ReflectionOp
     if (!TODO_TOOLS.has(end.toolName)) ledger.toolCalls += 1
     const isWork = !TODO_TOOLS.has(end.toolName) && !DELIVERY_TOOLS.has(end.toolName) && !end.toolName.startsWith('__')
     if (isWork) ledger.workCalls += 1
-    const text = end.toolCallId === undefined ? undefined : said.get(end.toolCallId)
-    if (end.toolCallId !== undefined) said.delete(end.toolCallId)
     const failure = failureReason(end)
     if (failure !== null) {
-      const signature = truncate(`${end.toolName}: ${failure.replace(/\d+/g, '#')}`, MAX_SIGNATURE_CHARS)
+      const signature = excerpt(`${end.toolName}: ${failure.replace(/\d+/g, '#')}`, MAX_SIGNATURE_CHARS)
       const count = (ledger.failures.get(signature) ?? 0) + 1
       ledger.failures.set(signature, count)
       if (count === 2) candidates.push({ kind: 'repeated-failure', signature })
     } else {
       if (end.toolName === 'subagent_output') ledger.subagentResults += 1
       if (end.toolName === 'channel_handoff') ledger.handoffs += 1
-      if (DELIVERY_TOOLS.has(end.toolName)) {
-        ledger.delivered.push(text === undefined ? deliveryLabel(end) : `${deliveryLabel(end)} "${text}"`)
+      const delivery = deliveryOf(end)
+      if (delivery !== null) {
+        ledger.delivered.push(delivery)
         if (end.toolName !== 'channel_reply') candidates.push({ kind: 'delivery' })
       }
     }
@@ -190,7 +175,6 @@ export function attachReflection(events: ReflectionEvents, options: ReflectionOp
   return {
     reset: (request) => {
       ledger = emptyLedger(now(), request === undefined ? '' : excerpt(request, MAX_REQUEST_CHARS))
-      said.clear()
     },
     dispose: unsubscribe,
   }
@@ -213,7 +197,7 @@ export function renderReflection(
   ].join(' ')
   const todoLines = present.openTodos
     .slice(0, MAX_LISTED_TODOS)
-    .map((todo) => `[${todo.status}] ${truncate(todo.content, MAX_TODO_CHARS)}`)
+    .map((todo) => `[${todo.status}] ${excerpt(todo.content, MAX_TODO_CHARS)}`)
   const more =
     present.openTodos.length > MAX_LISTED_TODOS ? `; +${present.openTodos.length - MAX_LISTED_TODOS} more` : ''
   const open = todoLines.length > 0 ? `${todoLines.join('; ')}${more}` : 'none'
@@ -285,14 +269,28 @@ function openTodos(todos: readonly Todo[]): Todo[] {
   return todos.filter((todo) => todo.status !== 'completed' && todo.status !== 'cancelled')
 }
 
-function deliveredText(toolName: string, args: unknown): string | null {
-  if (!DELIVERY_TOOLS.has(toolName) || typeof args !== 'object' || args === null) return null
-  const { text, body } = args as { text?: unknown; body?: unknown }
-  const value = typeof text === 'string' ? text : typeof body === 'string' ? body : null
-  return value === null || value.trim().length === 0 ? null : excerpt(value, MAX_SAID_CHARS)
+// What a successful delivery tool landed, from its own receipt rather than its
+// input: a channel send reports the text it posted, and a send that posted
+// nothing (resolving an already-resolved review thread) is not a delivery.
+function deliveryOf(end: ToolEnd): string | null {
+  if (!DELIVERY_TOOLS.has(end.toolName)) return null
+  const { state, delivered } = details(end)
+  if (end.toolName === 'channel_reply' || end.toolName === 'channel_send') {
+    if (typeof delivered !== 'string') return null
+    return delivered.trim().length > 0 ? `${end.toolName} "${excerpt(delivered, MAX_SAID_CHARS)}"` : end.toolName
+  }
+  return end.toolName === 'post_github_review' && typeof state === 'string'
+    ? `${end.toolName} (${state})`
+    : end.toolName
 }
 
-function details(end: ToolEnd): { ok?: unknown; error?: unknown; continue_after_reply?: unknown; state?: unknown } {
+function details(end: ToolEnd): {
+  ok?: unknown
+  error?: unknown
+  continue_after_reply?: unknown
+  state?: unknown
+  delivered?: unknown
+} {
   return (end.result as { details?: Record<string, unknown> } | undefined)?.details ?? {}
 }
 
@@ -312,13 +310,6 @@ function endsRun(end: ToolEnd): boolean {
   return ok !== false && keepGoing !== true
 }
 
-function deliveryLabel(end: ToolEnd): string {
-  const { state } = details(end)
-  return end.toolName === 'post_github_review' && typeof state === 'string'
-    ? `${end.toolName} (${state})`
-    : end.toolName
-}
-
 function firstLine(result: unknown): string {
   const content = (result as { content?: unknown } | undefined)?.content
   if (!Array.isArray(content)) return ''
@@ -332,7 +323,13 @@ function firstLine(result: unknown): string {
 }
 
 function excerpt(text: string, max: number): string {
-  return truncate(text.replace(/\s+/g, ' ').trim(), max)
+  // Collapse first: neutralizing first would miss a marker split by a newline
+  // that the collapse then rejoins.
+  return truncate(neutralize(text.replace(/\s+/g, ' ').trim()), max)
+}
+
+function neutralize(text: string): string {
+  return defuseRuntimeMarkers(text).replace(/<(?=\/?[a-z])/gi, '&lt;')
 }
 
 function truncate(text: string, max: number): string {
