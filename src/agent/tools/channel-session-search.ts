@@ -21,8 +21,8 @@ export function createChannelSessionSearchTool(options: {
     description:
       'Find the session that owns another conversation across all adapters. Search conversation names, recent ' +
       'messages, or participants in any language. Returns up to 20 authorized, live handoff targets with short ' +
-      'activity hints, newest first. For work belonging elsewhere, search here and pass a result target to ' +
-      'channel_handoff instead of posting there yourself. Identity comes from your authenticated requester, ' +
+      'activity hints, newest first; pass a result target to channel_handoff to have that session answer. ' +
+      'Identity comes from your authenticated requester, ' +
       'never from the query. Only live, recently active sessions are listed, so no results does not mean the ' +
       'conversation is unreachable.',
     parameters: Type.Object({

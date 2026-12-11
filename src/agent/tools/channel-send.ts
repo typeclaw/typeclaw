@@ -58,7 +58,7 @@ export function createChannelSendTool({
     description:
       'Post to an external conversation. Choose `adapter` and a conversation or DM target. Use `channel_reply` for this conversation. ' +
       'Receipts name the target and available `messageId`/`messageIds` in send order. Reuse existing thread coordinates; a posted ID starts a thread only on adapters that accept it, such as Slack, not Discord. ' +
-      'For work elsewhere, prefer `channel_session_search` then `channel_handoff` when available. Post directly only if no live session owns it and the speaker may read it.',
+      "Post only where the speaker may read; `channel_handoff` instead lets that conversation's live session answer with its own context.",
     parameters: Type.Object({
       adapter: Type.Union(
         ADAPTER_IDS.map((a) => Type.Literal(a)),
