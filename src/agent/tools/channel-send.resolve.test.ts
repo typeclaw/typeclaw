@@ -162,7 +162,7 @@ describe('channel_send resolve_review_thread', () => {
       resolve_review_thread: true,
     })
 
-    expect(result.details).toEqual({ ok: true })
+    expect(result.details).toEqual({ ok: true, delivered: 'addressed in abc123 — resolving' })
     expect(order).toEqual(['resolve', 'send'])
     expect(resolveCalls[0]).toEqual({
       adapter: 'github',

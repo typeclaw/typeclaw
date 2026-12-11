@@ -4248,6 +4248,7 @@ describe('ChannelRouter outbound', () => {
     })
     expect(result.ok).toBe(true)
     expect(captured).toBe('Done — shipped it.')
+    expect(result).toMatchObject({ deliveredText: 'Done — shipped it.' })
   })
 
   test('does not forward the reasoning when the whole body was a think block', async () => {
@@ -4266,6 +4267,7 @@ describe('ChannelRouter outbound', () => {
     })
     expect(result.ok).toBe(true)
     expect(capturedText === undefined || capturedText === '').toBe(true)
+    expect(result).toMatchObject({ deliveredText: '' })
   })
 })
 
@@ -10168,7 +10170,7 @@ describe('ChannelRouter consecutive-send accounting', () => {
       { accountingTarget: origin },
     )
 
-    expect(result).toEqual({ ok: true })
+    expect(result).toEqual({ ok: true, deliveredText: 'root comment' })
     expect(delivered).toEqual([{ thread: null, text: 'root comment' }])
     expect(router.getConsecutiveSendCount(origin)).toBe(1)
   })
@@ -10250,7 +10252,7 @@ describe('ChannelRouter duplicate-send guard', () => {
     await router.__testing!.flushDebounce(KEY)
 
     const first = await router.send({ adapter: 'discord-bot', workspace: 'g1', chat: 'c1', text: 'hello' })
-    expect(first).toEqual({ ok: true })
+    expect(first).toEqual({ ok: true, deliveredText: 'hello' })
 
     const second = await router.send({ adapter: 'discord-bot', workspace: 'g1', chat: 'c1', text: 'hello' })
     expect(second).toEqual({ ok: false, error: DUPLICATE_SEND_ERROR, code: 'duplicate' })
@@ -10266,7 +10268,7 @@ describe('ChannelRouter duplicate-send guard', () => {
 
     await router.send({ adapter: 'discord-bot', workspace: 'g1', chat: 'c1', text: 'first' })
     const second = await router.send({ adapter: 'discord-bot', workspace: 'g1', chat: 'c1', text: 'second' })
-    expect(second).toEqual({ ok: true })
+    expect(second).toEqual({ ok: true, deliveredText: 'second' })
   })
 
   test('passes the adapter messageId/messageIds through to the send result', async () => {
@@ -10277,7 +10279,7 @@ describe('ChannelRouter duplicate-send guard', () => {
     await router.__testing!.flushDebounce(KEY)
 
     const result = await router.send({ adapter: 'discord-bot', workspace: 'g1', chat: 'c1', text: 'hello' })
-    expect(result).toEqual({ ok: true, messageId: 'm1', messageIds: ['m1', 'm2'] })
+    expect(result).toEqual({ ok: true, deliveredText: 'hello', messageId: 'm1', messageIds: ['m1', 'm2'] })
   })
 
   test('omits messageId when the adapter does not report one', async () => {
@@ -10288,7 +10290,7 @@ describe('ChannelRouter duplicate-send guard', () => {
     await router.__testing!.flushDebounce(KEY)
 
     const result = await router.send({ adapter: 'discord-bot', workspace: 'g1', chat: 'c1', text: 'hello' })
-    expect(result).toEqual({ ok: true })
+    expect(result).toEqual({ ok: true, deliveredText: 'hello' })
   })
 
   test('failed delivery does not reserve a dup slot — retry with same text succeeds', async () => {
@@ -10305,7 +10307,7 @@ describe('ChannelRouter duplicate-send guard', () => {
     const first = await router.send({ adapter: 'discord-bot', workspace: 'g1', chat: 'c1', text: 'flaky' })
     expect(first.ok).toBe(false)
     const retry = await router.send({ adapter: 'discord-bot', workspace: 'g1', chat: 'c1', text: 'flaky' })
-    expect(retry).toEqual({ ok: true })
+    expect(retry).toEqual({ ok: true, deliveredText: 'flaky' })
   })
 
   test('resets on the next user batch so across-turn repeats are not blocked', async () => {
@@ -10316,12 +10318,12 @@ describe('ChannelRouter duplicate-send guard', () => {
     await router.__testing!.flushDebounce(KEY)
 
     const a = await router.send({ adapter: 'discord-bot', workspace: 'g1', chat: 'c1', text: 'yes I am here' })
-    expect(a).toEqual({ ok: true })
+    expect(a).toEqual({ ok: true, deliveredText: 'yes I am here' })
 
     await router.route(inbound({ externalMessageId: 'm2' }))
     await router.__testing!.flushDebounce(KEY)
     const b = await router.send({ adapter: 'discord-bot', workspace: 'g1', chat: 'c1', text: 'yes I am here' })
-    expect(b).toEqual({ ok: true })
+    expect(b).toEqual({ ok: true, deliveredText: 'yes I am here' })
   })
 
   test('scopes per (chat:thread): same text to a different thread is not flagged', async () => {
@@ -10341,7 +10343,7 @@ describe('ChannelRouter duplicate-send guard', () => {
       thread: 't-B',
       text: 'shared',
     })
-    expect(b).toEqual({ ok: true })
+    expect(b).toEqual({ ok: true, deliveredText: 'shared' })
   })
 
   test('attachments-only sends (text undefined) do not poison the dup tracker', async () => {
@@ -10388,7 +10390,7 @@ describe('ChannelRouter duplicate-send guard', () => {
       text: '',
       attachments: [{ path: '/agent/b.png' }],
     })
-    expect(second).toEqual({ ok: true })
+    expect(second).toEqual({ ok: true, deliveredText: '' })
   })
 
   test('parallel router.send for same text — only one delivers, the rest are duplicate-denied', async () => {
@@ -10433,7 +10435,7 @@ describe('ChannelRouter duplicate-send guard', () => {
       { adapter: 'discord-bot', workspace: 'g1', chat: 'c1', text: 'hello' },
       { source: 'system' },
     )
-    expect(sys).toEqual({ ok: true })
+    expect(sys).toEqual({ ok: true, deliveredText: 'hello' })
     expect(delivered).toBe(2)
   })
   test('recovery transport preserves a live turn send budget and duplicate lock', async () => {
@@ -10634,7 +10636,7 @@ describe('ChannelRouter outbound flood guard', () => {
     nowRef.value += 200
 
     const result = await router.send({ adapter: 'discord-bot', workspace: 'g1', chat: 'c1', text: 'normal reply' })
-    expect(result).toEqual({ ok: true })
+    expect(result).toEqual({ ok: true, deliveredText: 'normal reply' })
     expect(sent).toHaveLength(1)
     expect(sent[0]).toContain('normal reply')
   })
@@ -10650,7 +10652,7 @@ describe('ChannelRouter per-turn send cap', () => {
 
     for (let i = 0; i < MAX_CHANNEL_SENDS_PER_TURN; i++) {
       const r = await router.send({ adapter: 'discord-bot', workspace: 'g1', chat: 'c1', text: `msg-${i}` })
-      expect(r).toEqual({ ok: true })
+      expect(r).toEqual({ ok: true, deliveredText: `msg-${i}` })
     }
     const overflow = await router.send({
       adapter: 'discord-bot',
@@ -10675,7 +10677,7 @@ describe('ChannelRouter per-turn send cap', () => {
     await router.__testing!.flushDebounce(KEY)
 
     const fresh = await router.send({ adapter: 'discord-bot', workspace: 'g1', chat: 'c1', text: 'post' })
-    expect(fresh).toEqual({ ok: true })
+    expect(fresh).toEqual({ ok: true, deliveredText: 'post' })
   })
 
   test('system-source bypasses the cap', async () => {
@@ -10692,7 +10694,7 @@ describe('ChannelRouter per-turn send cap', () => {
       { adapter: 'discord-bot', workspace: 'g1', chat: 'c1', text: 'recovery' },
       { source: 'system' },
     )
-    expect(sys).toEqual({ ok: true })
+    expect(sys).toEqual({ ok: true, deliveredText: 'recovery' })
   })
 
   test('parallel router.send for distinct text — at most cap deliveries; the rest turn-capped', async () => {
@@ -10864,7 +10866,7 @@ describe('ChannelRouter cross-tool sharing', () => {
     await router.__testing!.flushDebounce(KEY)
 
     const first = await router.send({ adapter: 'discord-bot', workspace: 'g1', chat: 'c1', text: 'shared' })
-    expect(first).toEqual({ ok: true })
+    expect(first).toEqual({ ok: true, deliveredText: 'shared' })
 
     const second = await router.send({ adapter: 'discord-bot', workspace: 'g1', chat: 'c1', text: 'shared' })
     expect(second.ok).toBe(false)

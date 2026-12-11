@@ -150,7 +150,7 @@ describe('createChannelSendTool', () => {
       chat: 'c1',
       text: 'hi',
     })
-    expect(result.details).toEqual({ ok: true })
+    expect(result.details).toEqual({ ok: true, delivered: 'hi' })
     const block = result.content[0]
     if (block?.type !== 'text') throw new Error('Expected text receipt')
     expect(block.text).not.toContain('message_id=')
@@ -183,7 +183,7 @@ describe('createChannelSendTool', () => {
     expect(openDmCalls).toEqual([{ adapter: 'discord-bot', user: 'user-42', workspace: 'g1' }])
     expect(calls).toHaveLength(1)
     expect(calls[0]).toMatchObject({ adapter: 'discord-bot', workspace: '@dm', chat: 'dm-channel-1', text: '안녕' })
-    expect(result.details).toEqual({ ok: true })
+    expect(result.details).toMatchObject({ ok: true })
     expect((result.content[0] as { text: string }).text).toContain('posted to discord-bot:@dm/dm-channel-1')
   })
 
@@ -280,7 +280,7 @@ describe('createChannelSendTool', () => {
     const block = result.content[0]
     if (block?.type !== 'text') throw new Error('Expected text receipt')
     const content = block.text
-    expect(result.details).toEqual({ ok: true, ...ids })
+    expect(result.details).toMatchObject({ ok: true, ...ids })
     expect(content).toContain('message_id="1700000000.000100"')
     expect(content).toContain(receipt)
     expect(content.indexOf(receipt)).toBeGreaterThan(content.indexOf('**[SYSTEM MESSAGE — not from a human]**'))
@@ -578,7 +578,7 @@ describe('createChannelSendTool', () => {
         chat: 'c1',
         attachments: [{ path: '/agent/a.png' }],
       })
-      expect(result.details).toEqual({ ok: true })
+      expect(result.details).toMatchObject({ ok: true })
       expect(calls[0]?.text).toBeUndefined()
       expect(calls[0]?.attachments).toEqual([{ path: '/agent/a.png' }])
     })
@@ -667,7 +667,7 @@ describe('createChannelSendTool', () => {
         text: 'NO_REPLY means stay silent',
       })
       expect(calls).toHaveLength(1)
-      expect(result.details).toEqual({ ok: true })
+      expect(result.details).toMatchObject({ ok: true })
     })
 
     test('does NOT block on lowercase or other casings (must match exactly)', async () => {
@@ -680,7 +680,7 @@ describe('createChannelSendTool', () => {
       })
       const result = await runTool(tool, { adapter: 'slack-bot', workspace: 'T0', chat: 'C0', text: 'no_reply' })
       expect(calls).toHaveLength(1)
-      expect(result.details).toEqual({ ok: true })
+      expect(result.details).toMatchObject({ ok: true })
     })
 
     test('blocks the parenthesized "(NO_REPLY)" form (mirrors router lenience)', async () => {
@@ -759,7 +759,7 @@ describe('createChannelSendTool', () => {
         text: 'Empty response from the cache layer; retrying now.',
       })
       expect(calls).toHaveLength(1)
-      expect(result.details).toEqual({ ok: true })
+      expect(result.details).toMatchObject({ ok: true })
     })
 
     test('does NOT block when the sentinel substring appears mid-message', async () => {
@@ -777,7 +777,7 @@ describe('createChannelSendTool', () => {
         text: "I saw the line `(Empty response: {'stop_reason': 'end_turn'})` in the logs; investigating.",
       })
       expect(calls).toHaveLength(1)
-      expect(result.details).toEqual({ ok: true })
+      expect(result.details).toMatchObject({ ok: true })
     })
   })
 
@@ -819,7 +819,7 @@ describe('createChannelSendTool', () => {
         text: 'I will call channel_send:0 next.',
       })
       expect(calls).toHaveLength(1)
-      expect(result.details).toEqual({ ok: true })
+      expect(result.details).toMatchObject({ ok: true })
     })
   })
 
@@ -922,7 +922,7 @@ describe('createChannelSendTool', () => {
       })
 
       expect(calls).toHaveLength(1)
-      expect(result.details).toEqual({ ok: true })
+      expect(result.details).toMatchObject({ ok: true })
     })
 
     test('records an explicit false only after its exact-thread send succeeds', async () => {
@@ -970,7 +970,7 @@ describe('createChannelSendTool', () => {
       })
 
       expect(calls).toHaveLength(1)
-      expect(result.details).toEqual({ ok: true })
+      expect(result.details).toMatchObject({ ok: true })
     })
 
     test('does not require the choice on a github PR send outside a review thread (no thread)', async () => {
@@ -990,7 +990,7 @@ describe('createChannelSendTool', () => {
       })
 
       expect(calls).toHaveLength(1)
-      expect(result.details).toEqual({ ok: true })
+      expect(result.details).toMatchObject({ ok: true })
     })
 
     test('does not require the choice on a non-github thread send', async () => {
@@ -1011,7 +1011,7 @@ describe('createChannelSendTool', () => {
       })
 
       expect(calls).toHaveLength(1)
-      expect(result.details).toEqual({ ok: true })
+      expect(result.details).toMatchObject({ ok: true })
     })
 
     test('an explicit true still drives the resolve-before-post path', async () => {
@@ -1038,7 +1038,7 @@ describe('createChannelSendTool', () => {
         resolve_review_thread: true,
       })
 
-      expect(result.details).toEqual({ ok: true })
+      expect(result.details).toMatchObject({ ok: true })
       expect(order).toEqual(['resolve:RC_kwABC', 'send'])
     })
 

@@ -8598,7 +8598,6 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     let messageId: string | undefined
     let messageIds: readonly string[] | undefined
     let reactionRef: ReactionRef | undefined
-    let deliveredText: string | undefined
     try {
       if (hasOutboundReviewer()) {
         const reviewed = await reviewOutbound({
@@ -8614,10 +8613,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
         })
         // Admission, duplicate reservations and output-kind decisions stay based
         // on the authored text. A nondeterministic reviewer cannot evade them.
-        if (msg.text !== undefined) {
-          msg = { ...msg, text: reviewed }
-          deliveredText = reviewed
-        }
+        if (msg.text !== undefined) msg = { ...msg, text: reviewed }
       }
       for (const cb of snapshot) {
         if (dependentLiveSend && !inboundJournal.health().available) {
@@ -8787,7 +8783,9 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
       ...(messageId !== undefined ? { messageId } : {}),
       ...(messageIds !== undefined ? { messageIds } : {}),
       ...(reactionRef !== undefined ? { reactionRef } : {}),
-      ...(deliveredText !== undefined ? { deliveredText } : {}),
+      // The text the adapter was given, after reasoning-strip, quote anchor and
+      // review; empty for an attachments-only send.
+      deliveredText: msg.text ?? '',
     }
   }
 

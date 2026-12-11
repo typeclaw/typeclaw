@@ -385,6 +385,10 @@ export function createChannelSendTool({
         error?: string
         messageId?: string
         messageIds?: readonly string[]
+        // The text that actually landed (after sanitizing; empty for an
+        // attachments-only send), so readers of the result need not trust the
+        // call's input. Absent when nothing was posted.
+        delivered?: string
         backgroundCoverage?: BackgroundObligationRef[]
         inboundCoverage?: InboundRef[]
       } = result.ok
@@ -393,6 +397,7 @@ export function createChannelSendTool({
             ...(settlesOrigin ? { backgroundCoverage, inboundCoverage } : {}),
             ...(result.messageId !== undefined ? { messageId: result.messageId } : {}),
             ...(result.messageIds !== undefined ? { messageIds: result.messageIds } : {}),
+            delivered: result.deliveredText ?? bodyText ?? '',
           }
         : { ok: false, error: result.error }
       // Success wraps the echoed sent text in the strong SYSTEM MESSAGE fence;

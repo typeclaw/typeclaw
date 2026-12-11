@@ -344,6 +344,10 @@ export function createChannelReplyTool({
         continue_after_reply?: boolean
         messageId?: string
         messageIds?: readonly string[]
+        // The text that actually landed (after sanitizing; empty for an
+        // attachments-only send), so readers of the result need not trust the
+        // call's input. Absent when nothing was posted.
+        delivered?: string
         backgroundCoverage?: BackgroundObligationRef[]
         inboundCoverage?: InboundRef[]
       } = result.ok
@@ -354,6 +358,7 @@ export function createChannelReplyTool({
             ...(keepTurnAlive ? { continue_after_reply: true } : {}),
             ...(result.messageId !== undefined ? { messageId: result.messageId } : {}),
             ...(result.messageIds !== undefined ? { messageIds: result.messageIds } : {}),
+            delivered: result.deliveredText ?? text ?? '',
           }
         : { ok: false, error: result.error }
       // Echo the delivered text back to the model. The adapter classifier
