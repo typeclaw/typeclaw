@@ -1,0 +1,307 @@
+import { describe, expect, test } from 'bun:test'
+
+import { Agent, type AgentTool } from '@earendil-works/pi-agent-core'
+import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from '@earendil-works/pi-ai'
+import { Type } from 'typebox'
+
+import { attachRetrospect, MAX_RETROSPECTS_PER_REQUEST, type RetrospectOptions } from './retrospect'
+import type { Todo } from './todo/store'
+
+const OPEN: Todo[] = [{ content: 'PR #12 리뷰 제출', status: 'in_progress' }]
+
+type End = { toolName: string; result: unknown; isError?: boolean }
+
+function attached(overrides: Partial<RetrospectOptions> & { todos?: readonly Todo[] | null } = {}) {
+  const listeners: Array<(event: unknown) => void> = []
+  const delivered: string[] = []
+  const store = { todos: overrides.todos === undefined ? OPEN : overrides.todos }
+  const handle = attachRetrospect(
+    {
+      subscribe(listener) {
+        listeners.push(listener)
+        return () => listeners.splice(listeners.indexOf(listener), 1)
+      },
+    },
+    {
+      enabled: () => true,
+      readTodos: () => store.todos,
+      runningWork: () => [],
+      deliver: (text) => delivered.push(text),
+      ...overrides,
+    },
+  )
+  const emit = (event: unknown) => {
+    for (const listener of listeners) listener(event)
+  }
+  const batch = (...ends: End[]) => {
+    for (const end of ends) emit({ type: 'tool_execution_end', isError: false, ...end })
+    emit({ type: 'turn_end' })
+  }
+  const tool = (toolName: string, result: unknown, isError = false) => batch({ toolName, result, isError })
+  return { delivered, store, batch, tool, handle }
+}
+
+const ok = (details: Record<string, unknown> = { ok: true }) => ({ content: [{ type: 'text', text: 'done' }], details })
+const failure = (text: string) => ({ content: [{ type: 'text', text }] })
+const blocked = 'blocked: Allowed shape: a single bare `gh <cmd> -R owner/repo`'
+
+describe('attachRetrospect: delivery', () => {
+  test('a delivery while todos are open reminds with past, present, and future', () => {
+    const { tool, delivered } = attached({ runningWork: () => ['reviewer subagent'] })
+
+    tool('bash', ok())
+    tool('post_github_review', ok({ ok: true, state: 'COMMENTED' }))
+
+    expect(delivered).toHaveLength(1)
+    expect(delivered[0]).toContain('You just delivered output while todo items are still open.')
+    expect(delivered[0]).toContain('Delivered: post_github_review (COMMENTED).')
+    expect(delivered[0]).toContain('[in_progress] PR #12 리뷰 제출')
+    expect(delivered[0]).toContain('Still running: reviewer subagent.')
+    expect(delivered[0]).toContain('if you keep going this way, what happens?')
+  })
+
+  test('fires once per request even when the agent delivers again', () => {
+    const { tool, delivered } = attached()
+
+    tool('post_github_review', ok())
+    tool('skip_response', ok())
+
+    expect(delivered).toHaveLength(1)
+  })
+
+  test('reads the todo store at the moment of delivery, so writes made outside tool events count', () => {
+    const { tool, delivered, store } = attached({ todos: [] })
+
+    tool('channel_send', ok())
+    expect(delivered).toHaveLength(0)
+
+    store.todos = [{ content: 'Deploy checked', status: 'pending' }]
+    tool('skip_response', ok())
+    expect(delivered).toHaveLength(1)
+    expect(delivered[0]).toContain('[pending] Deploy checked')
+  })
+
+  test('an item closed in the store without a tool event no longer counts as open', () => {
+    const { tool, delivered, store } = attached()
+
+    store.todos = [{ content: 'PR #12 리뷰 제출', status: 'completed' }]
+    tool('post_github_review', ok())
+
+    expect(delivered).toHaveLength(0)
+  })
+
+  test('an unreadable todo list skips the reminder instead of failing the run', () => {
+    const { tool, delivered } = attached({
+      readTodos: () => {
+        throw new Error('EACCES: permission denied')
+      },
+    })
+
+    expect(() => tool('post_github_review', ok())).not.toThrow()
+    expect(delivered).toHaveLength(0)
+  })
+
+  test('stays quiet when nothing is open or the session has no todo scope', () => {
+    const closed = attached({ todos: [{ content: 'PR #12 리뷰 제출', status: 'completed' }] })
+    closed.tool('post_github_review', ok())
+    expect(closed.delivered).toHaveLength(0)
+
+    const noScope = attached({ todos: null })
+    noScope.tool('channel_send', ok())
+    expect(noScope.delivered).toHaveLength(0)
+  })
+
+  test('a reply that keeps the turn going counts', () => {
+    const { tool, delivered } = attached()
+
+    tool('channel_reply', ok({ ok: true, continue_after_reply: true }))
+
+    expect(delivered).toHaveLength(1)
+  })
+})
+
+describe('attachRetrospect: a batch that ends the run', () => {
+  test('a terminal reply drops every reminder its batch queued', () => {
+    const { batch, delivered } = attached()
+
+    batch(
+      { toolName: 'bash', result: failure(blocked), isError: true },
+      { toolName: 'channel_reply', result: ok({ ok: true }) },
+      { toolName: 'channel_send', result: ok() },
+      { toolName: 'bash', result: failure(blocked), isError: true },
+    )
+
+    expect(delivered).toHaveLength(0)
+  })
+
+  test('the next request delivers normally', () => {
+    const { batch, tool, delivered, handle } = attached()
+
+    batch({ toolName: 'channel_reply', result: ok({ ok: true }) })
+    handle.reset()
+    tool('channel_send', ok())
+
+    expect(delivered).toHaveLength(1)
+  })
+})
+
+describe('attachRetrospect: repeated failure', () => {
+  test('fires on the second failure with the same signature, once per request', () => {
+    const { tool, delivered } = attached({ todos: [] })
+
+    tool('bash', failure(blocked), true)
+    tool('bash', failure(blocked), true)
+    tool('bash', failure(blocked), true)
+
+    expect(delivered).toHaveLength(1)
+    expect(delivered[0]).toContain('The same failure happened twice: `bash: blocked: Allowed shape')
+    expect(delivered[0]).toContain('Open todos: none.')
+  })
+
+  test('numbers in the error do not make two failures different', () => {
+    const { tool, delivered } = attached({ todos: [] })
+
+    tool('read', failure('Offset 400 is beyond end of file (12 lines total)'), true)
+    tool('read', failure('Offset 90 is beyond end of file (3 lines total)'), true)
+
+    expect(delivered).toHaveLength(1)
+  })
+
+  test('a structured failure counts by its reason', () => {
+    const { tool, delivered } = attached({ todos: [] })
+
+    tool('channel_send', {
+      content: [{ type: 'text', text: 'first wording' }],
+      details: { ok: false, error: 'not a member' },
+    })
+    tool('channel_send', {
+      content: [{ type: 'text', text: 'other wording' }],
+      details: { ok: false, error: 'not a member' },
+    })
+
+    expect(delivered).toHaveLength(1)
+    expect(delivered[0]).toContain('`channel_send: not a member`')
+  })
+
+  test('a second kind of repeated failure does not use up the delivery reminder', () => {
+    const { tool, delivered } = attached()
+
+    for (const error of ['first error', 'first error', 'second error', 'second error'])
+      tool('bash', failure(error), true)
+    tool('post_github_review', ok())
+
+    expect(delivered).toHaveLength(2)
+    expect(delivered[1]).toContain('You just delivered output')
+  })
+})
+
+describe('attachRetrospect: budget and flag', () => {
+  test(`at most ${MAX_RETROSPECTS_PER_REQUEST} per request, and reset starts a new request`, () => {
+    const { tool, delivered, handle } = attached()
+
+    tool('post_github_review', ok())
+    tool('bash', failure('x'), true)
+    tool('bash', failure('x'), true)
+    expect(delivered).toHaveLength(MAX_RETROSPECTS_PER_REQUEST)
+
+    handle.reset()
+    tool('channel_send', ok())
+    expect(delivered).toHaveLength(MAX_RETROSPECTS_PER_REQUEST + 1)
+  })
+
+  test('the flag is read at each tool result, so turning it on applies mid-session', () => {
+    let enabled = false
+    const { tool, delivered } = attached({ enabled: () => enabled })
+
+    tool('post_github_review', ok())
+    expect(delivered).toHaveLength(0)
+
+    enabled = true
+    tool('channel_send', ok())
+    expect(delivered).toHaveLength(1)
+  })
+})
+
+describe('attachRetrospect with a real agent loop', () => {
+  test('the reminder reaches the model before its next call', async () => {
+    const faux = fauxProvider({ provider: 'retrospect-local-test' })
+    const models = createModels()
+    models.setProvider(faux.provider)
+    const ghTool: AgentTool = {
+      name: 'bash',
+      label: 'bash',
+      description: 'run a command',
+      parameters: Type.Object({ command: Type.String() }),
+      execute: async () => {
+        throw new Error(blocked)
+      },
+    }
+    const seenByModel: string[] = []
+    faux.setResponses([
+      fauxAssistantMessage(fauxToolCall('bash', { command: 'gh pr view 12' }), { stopReason: 'toolUse' }),
+      fauxAssistantMessage(fauxToolCall('bash', { command: 'gh pr view 12 --json files' }), { stopReason: 'toolUse' }),
+      (context) => {
+        seenByModel.push(JSON.stringify(context.messages.at(-1)))
+        return fauxAssistantMessage('Switching to the allowed shape.')
+      },
+    ])
+    const agent = new Agent({
+      initialState: { model: faux.getModel(), tools: [ghTool] },
+      streamFn: models.streamSimple.bind(models),
+    })
+    const handle = attachRetrospect(agent, {
+      enabled: () => true,
+      readTodos: () => [],
+      runningWork: () => [],
+      deliver: (text) => agent.steer({ role: 'user', content: [{ type: 'text', text }], timestamp: Date.now() }),
+    })
+
+    await agent.prompt('check PR 12')
+    handle.dispose()
+
+    expect(faux.state.callCount).toBe(3)
+    expect(seenByModel[0]).toContain('The same failure happened twice')
+  })
+  test('a terminal reply in a batch keeps every reminder that batch queued out of the next model call', async () => {
+    const faux = fauxProvider({ provider: 'retrospect-terminal-local-test' })
+    const models = createModels()
+    models.setProvider(faux.provider)
+    const channelTool = (name: string, details: Record<string, unknown>): AgentTool => ({
+      name,
+      label: name,
+      description: name,
+      parameters: Type.Object({ text: Type.String() }),
+      execute: async () => ({ content: [{ type: 'text', text: 'sent' }], details }),
+    })
+    const seenByModel: string[] = []
+    faux.setResponses([
+      fauxAssistantMessage(
+        [fauxToolCall('channel_reply', { text: 'Done.' }), fauxToolCall('channel_send', { text: 'Also posted.' })],
+        { stopReason: 'toolUse' },
+      ),
+      (context) => {
+        seenByModel.push(JSON.stringify(context.messages))
+        return fauxAssistantMessage('ok')
+      },
+    ])
+    const agent = new Agent({
+      initialState: {
+        model: faux.getModel(),
+        tools: [channelTool('channel_reply', { ok: true }), channelTool('channel_send', { ok: true })],
+      },
+      streamFn: models.streamSimple.bind(models),
+    })
+    const handle = attachRetrospect(agent, {
+      enabled: () => true,
+      readTodos: () => OPEN,
+      runningWork: () => [],
+      deliver: (text) => agent.steer({ role: 'user', content: [{ type: 'text', text }], timestamp: Date.now() }),
+    })
+
+    await agent.prompt('reply and post')
+    handle.dispose()
+
+    expect(faux.state.callCount).toBe(2)
+    expect(seenByModel[0]).not.toContain('Retrospect')
+  })
+})
