@@ -287,7 +287,7 @@ export type CreateSessionOptions = {
 }
 
 export type CreateSessionResult = {
-  session: AgentSession & { getAbortReason?: () => string | undefined; resetLoopGuard?: () => void }
+  session: AgentSession & { getAbortReason?: () => string | undefined; resetLoopGuard?: (request?: string) => void }
   dispose: () => Promise<void>
   getAbortReason?: () => string | undefined
 }
@@ -784,9 +784,9 @@ export async function createSessionWithDispose(options: CreateSessionOptions = {
               ),
         })
       : undefined
-  const resetLoopGuard = () => {
+  const resetLoopGuard = (request?: string) => {
     resetSharedLoopGuardSession(loopGuardSessionId)
-    reflection?.reset()
+    reflection?.reset(request)
   }
   const sessionWithAbortReason = Object.assign(session, { getAbortReason, resetLoopGuard })
   const unsubLoopGuardTurn = attachLoopGuardTurnTracking(session.agent, () => {

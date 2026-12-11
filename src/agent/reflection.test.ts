@@ -69,6 +69,15 @@ describe('attachReflection: delivery', () => {
     expect(delivered[0]).toContain('if you keep going this way, what happens?')
   })
 
+  test('shows the request text as what was asked, whitespace collapsed', () => {
+    const { tool, delivered, handle } = attached()
+
+    handle.reset('  please   review\nPR #12  ')
+    tool('post_github_review', ok())
+
+    expect(delivered[0]).toContain('Asked: "please review PR #12"')
+  })
+
   test('fires once per request even when the agent delivers again', () => {
     const { tool, delivered } = attached()
 

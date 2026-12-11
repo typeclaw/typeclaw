@@ -34,6 +34,7 @@ const TODO_TOOLS = new Set(['todo_write', 'todo_read', 'todo_clear'])
 const MAX_LISTED_TODOS = 5
 const MAX_TODO_CHARS = 100
 const MAX_SIGNATURE_CHARS = 120
+const MAX_REQUEST_CHARS = 200
 
 export type ReflectionEvents = {
   subscribe: (listener: (event: unknown) => void) => () => void
@@ -54,11 +55,14 @@ export type ReflectionOptions = {
 }
 
 export type ReflectionHandle = {
-  reset: () => void
+  // Starts a new request; `request` is the requester's message, shown back to
+  // the agent as what was asked.
+  reset: (request?: string) => void
   dispose: () => void
 }
 
 type Ledger = {
+  request: string
   toolCalls: number
   workCalls: number
   startedAt: number
@@ -78,7 +82,7 @@ type ToolEnd = { toolName: string; result: unknown; isError: boolean }
 
 export function attachReflection(events: ReflectionEvents, options: ReflectionOptions): ReflectionHandle {
   const now = options.now ?? Date.now
-  let ledger = emptyLedger(now())
+  let ledger = emptyLedger(now(), '')
   let queued: string[] = []
   let batchEndsRun = false
 
@@ -160,8 +164,8 @@ export function attachReflection(events: ReflectionEvents, options: ReflectionOp
   }
 
   return {
-    reset: () => {
-      ledger = emptyLedger(now())
+    reset: (request) => {
+      ledger = emptyLedger(now(), request === undefined ? '' : excerpt(request, MAX_REQUEST_CHARS))
     },
     dispose: unsubscribe,
   }
@@ -169,7 +173,7 @@ export function attachReflection(events: ReflectionEvents, options: ReflectionOp
 
 export function renderReflection(
   trigger: Trigger,
-  ledger: Pick<Ledger, 'toolCalls' | 'delivered' | 'subagentResults' | 'handoffs' | 'failures'>,
+  ledger: Pick<Ledger, 'request' | 'toolCalls' | 'delivered' | 'subagentResults' | 'handoffs' | 'failures'>,
   present: { openTodos: readonly Todo[]; running: readonly string[] },
   obsessiveTodo = false,
 ): string {
@@ -210,6 +214,7 @@ export function renderReflection(
   return [
     '<system-reminder>',
     `Retrospect. ${moment}`,
+    ...(ledger.request.length > 0 ? [`Asked: "${ledger.request}"`] : []),
     `Past (what you and your team did in this request): ${past}`,
     `Present (what you and your team are doing now): ${presentLines}`,
     'Future: if you keep going this way, what happens? What other options do you and your team have?',
@@ -218,8 +223,9 @@ export function renderReflection(
   ].join('\n')
 }
 
-function emptyLedger(startedAt: number): Ledger {
+function emptyLedger(startedAt: number, request: string): Ledger {
   return {
+    request,
     toolCalls: 0,
     workCalls: 0,
     startedAt,
@@ -275,6 +281,10 @@ function firstLine(result: unknown): string {
     }
   }
   return ''
+}
+
+function excerpt(text: string, max: number): string {
+  return truncate(text.replace(/\s+/g, ' ').trim(), max)
 }
 
 function truncate(text: string, max: number): string {
