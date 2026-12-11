@@ -65,7 +65,7 @@ export async function readTodoList(agentDir: string, scope: TodoScope): Promise<
   return parseTodoFile(raw)
 }
 
-// For decisions that must not yield to the event loop (see src/agent/retrospect.ts).
+// For decisions that must not yield to the event loop (see src/agent/reflection.ts).
 // The file is small and read only at the moments that need it.
 export function readTodoListSync(agentDir: string, scope: TodoScope): TodoList {
   let raw: string

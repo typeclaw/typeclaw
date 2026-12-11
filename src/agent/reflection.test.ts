@@ -5,24 +5,24 @@ import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from '
 import { Type } from 'typebox'
 
 import {
-  attachRetrospect,
-  MAX_RETROSPECTS_PER_REQUEST,
+  attachReflection,
+  MAX_REFLECTIONS_PER_REQUEST,
   NO_OUTCOME_WORK_CALLS,
-  type RetrospectOptions,
-} from './retrospect'
+  type ReflectionOptions,
+} from './reflection'
 import type { Todo, TodoList } from './todo/store'
 
 const OPEN: Todo[] = [{ content: 'PR #12 리뷰 제출', status: 'in_progress' }]
 
 type End = { toolName: string; result: unknown; isError?: boolean }
 
-function attached(overrides: Partial<RetrospectOptions> & { todos?: readonly Todo[] | null } = {}) {
+function attached(overrides: Partial<ReflectionOptions> & { todos?: readonly Todo[] | null } = {}) {
   const listeners: Array<(event: unknown) => void> = []
   const delivered: string[] = []
   const clock = { value: 1000 }
   const initial = overrides.todos === undefined ? OPEN : overrides.todos
   const store: { list: TodoList | null } = { list: initial === null ? null : { todos: [...initial], updatedAt: 0 } }
-  const handle = attachRetrospect(
+  const handle = attachReflection(
     {
       subscribe(listener) {
         listeners.push(listener)
@@ -30,7 +30,7 @@ function attached(overrides: Partial<RetrospectOptions> & { todos?: readonly Tod
       },
     },
     {
-      retrospect: () => true,
+      reflectionInAction: () => true,
       obsessiveTodo: () => false,
       readTodos: () => store.list,
       now: () => clock.value,
@@ -54,7 +54,7 @@ const ok = (details: Record<string, unknown> = { ok: true }) => ({ content: [{ t
 const failure = (text: string) => ({ content: [{ type: 'text', text }] })
 const blocked = 'blocked: Allowed shape: a single bare `gh <cmd> -R owner/repo`'
 
-describe('attachRetrospect: delivery', () => {
+describe('attachReflection: delivery', () => {
   test('a delivery while todos are open reminds with past, present, and future', () => {
     const { tool, delivered } = attached({ runningWork: () => ['reviewer subagent'] })
 
@@ -129,7 +129,7 @@ describe('attachRetrospect: delivery', () => {
   })
 })
 
-describe('attachRetrospect: a batch that ends the run', () => {
+describe('attachReflection: a batch that ends the run', () => {
   test('a terminal reply drops every reminder its batch queued', () => {
     const { batch, delivered } = attached()
 
@@ -154,7 +154,7 @@ describe('attachRetrospect: a batch that ends the run', () => {
   })
 })
 
-describe('attachRetrospect: repeated failure', () => {
+describe('attachReflection: repeated failure', () => {
   test('fires on the second failure with the same signature, once per request', () => {
     const { tool, delivered } = attached({ todos: [] })
 
@@ -204,23 +204,23 @@ describe('attachRetrospect: repeated failure', () => {
   })
 })
 
-describe('attachRetrospect: budget and flag', () => {
-  test(`at most ${MAX_RETROSPECTS_PER_REQUEST} per request, and reset starts a new request`, () => {
+describe('attachReflection: budget and flag', () => {
+  test(`at most ${MAX_REFLECTIONS_PER_REQUEST} per request, and reset starts a new request`, () => {
     const { tool, delivered, handle } = attached()
 
     tool('post_github_review', ok())
     tool('bash', failure('x'), true)
     tool('bash', failure('x'), true)
-    expect(delivered).toHaveLength(MAX_RETROSPECTS_PER_REQUEST)
+    expect(delivered).toHaveLength(MAX_REFLECTIONS_PER_REQUEST)
 
     handle.reset()
     tool('channel_send', ok())
-    expect(delivered).toHaveLength(MAX_RETROSPECTS_PER_REQUEST + 1)
+    expect(delivered).toHaveLength(MAX_REFLECTIONS_PER_REQUEST + 1)
   })
 
   test('the flag is read at each tool result, so turning it on applies mid-session', () => {
     let enabled = false
-    const { tool, delivered } = attached({ retrospect: () => enabled })
+    const { tool, delivered } = attached({ reflectionInAction: () => enabled })
 
     tool('post_github_review', ok())
     expect(delivered).toHaveLength(0)
@@ -231,8 +231,8 @@ describe('attachRetrospect: budget and flag', () => {
   })
 })
 
-describe('attachRetrospect: obsessiveTodo enforcement', () => {
-  const obsessive = { retrospect: () => false, obsessiveTodo: () => true }
+describe('attachReflection: obsessiveTodo enforcement', () => {
+  const obsessive = { reflectionInAction: () => false, obsessiveTodo: () => true }
   const work = (tool: (name: string, result: unknown, isError?: boolean) => void, calls: number) => {
     for (let call = 0; call < calls; call++) tool('read', ok())
   }
@@ -303,7 +303,7 @@ describe('attachRetrospect: obsessiveTodo enforcement', () => {
     expect(delivered).toHaveLength(0)
   })
 
-  test('closes items at delivery without the retrospect flag, before the turn ends', () => {
+  test('closes items at delivery without the reflectionInAction flag, before the turn ends', () => {
     const { tool, delivered } = attached(obsessive)
 
     tool('post_github_review', ok())
@@ -312,7 +312,7 @@ describe('attachRetrospect: obsessiveTodo enforcement', () => {
     expect(delivered[0]).toContain('before you end the turn')
   })
 
-  test('repeated failures stay a retrospect-only trigger', () => {
+  test('repeated failures stay a reflectionInAction-only trigger', () => {
     const { tool, delivered, store, clock } = attached(obsessive)
 
     clock.value = 2000
@@ -326,7 +326,7 @@ describe('attachRetrospect: obsessiveTodo enforcement', () => {
   test('without either flag the todo store is never read', () => {
     let reads = 0
     const { tool, delivered } = attached({
-      retrospect: () => false,
+      reflectionInAction: () => false,
       obsessiveTodo: () => false,
       readTodos: () => {
         reads++
@@ -344,7 +344,7 @@ describe('attachRetrospect: obsessiveTodo enforcement', () => {
   })
 
   test('without either flag nothing fires', () => {
-    const { tool, delivered } = attached({ retrospect: () => false, obsessiveTodo: () => false, todos: [] })
+    const { tool, delivered } = attached({ reflectionInAction: () => false, obsessiveTodo: () => false, todos: [] })
 
     work(tool, NO_OUTCOME_WORK_CALLS)
     tool('channel_send', ok())
@@ -353,9 +353,9 @@ describe('attachRetrospect: obsessiveTodo enforcement', () => {
   })
 })
 
-describe('attachRetrospect with a real agent loop', () => {
+describe('attachReflection with a real agent loop', () => {
   test('the reminder reaches the model before its next call', async () => {
-    const faux = fauxProvider({ provider: 'retrospect-local-test' })
+    const faux = fauxProvider({ provider: 'reflection-local-test' })
     const models = createModels()
     models.setProvider(faux.provider)
     const ghTool: AgentTool = {
@@ -380,8 +380,8 @@ describe('attachRetrospect with a real agent loop', () => {
       initialState: { model: faux.getModel(), tools: [ghTool] },
       streamFn: models.streamSimple.bind(models),
     })
-    const handle = attachRetrospect(agent, {
-      retrospect: () => true,
+    const handle = attachReflection(agent, {
+      reflectionInAction: () => true,
       obsessiveTodo: () => false,
       readTodos: () => ({ todos: [], updatedAt: null }),
       runningWork: () => [],
@@ -395,7 +395,7 @@ describe('attachRetrospect with a real agent loop', () => {
     expect(seenByModel[0]).toContain('The same failure happened twice')
   })
   test('a terminal reply in a batch keeps every reminder that batch queued out of the next model call', async () => {
-    const faux = fauxProvider({ provider: 'retrospect-terminal-local-test' })
+    const faux = fauxProvider({ provider: 'reflection-terminal-local-test' })
     const models = createModels()
     models.setProvider(faux.provider)
     const channelTool = (name: string, details: Record<string, unknown>): AgentTool => ({
@@ -423,8 +423,8 @@ describe('attachRetrospect with a real agent loop', () => {
       },
       streamFn: models.streamSimple.bind(models),
     })
-    const handle = attachRetrospect(agent, {
-      retrospect: () => true,
+    const handle = attachReflection(agent, {
+      reflectionInAction: () => true,
       obsessiveTodo: () => false,
       readTodos: () => ({ todos: OPEN, updatedAt: 0 }),
       runningWork: () => [],

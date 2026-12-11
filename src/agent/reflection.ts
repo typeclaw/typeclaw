@@ -1,6 +1,6 @@
 import type { Todo, TodoList } from './todo/store'
 
-// Retrospect in action: at action boundaries the
+// Reflection in action: at action boundaries the
 // runtime pauses the agent with what it and its team did in this request (past),
 // what is happening now (present), and asks what happens if it keeps going and
 // which other options it has (future). The runtime fills in past and present
@@ -8,11 +8,11 @@ import type { Todo, TodoList } from './todo/store'
 // the model only answers the future and acts on it.
 //
 // Triggers, each at most once per request:
-//   - delivery (`experimental.retrospect` or `obsessiveTodo`): a review, message,
+//   - delivery (`experimental.reflectionInAction` or `obsessiveTodo`): a review, message,
 //     or skip_response lands while todos are still open. Agents that post their
 //     result and end the turn leave items open; the moment of delivery is when
 //     closing them costs one call instead of a turn.
-//   - repeated failure (`experimental.retrospect`): the same tool fails the same
+//   - repeated failure (`experimental.reflectionInAction`): the same tool fails the same
 //     way twice. The loop guard keys on identical arguments, so a model rewording
 //     a refused command is invisible to it; this keys on the error instead.
 //   - no outcome (`experimental.obsessiveTodo`): the third work call of a request
@@ -26,7 +26,7 @@ import type { Todo, TodoList } from './todo/store'
 // a queued reminder would surface in the next request. Everything is synchronous
 // for the same reason, including the todo read.
 
-export const MAX_RETROSPECTS_PER_REQUEST = 2
+export const MAX_REFLECTIONS_PER_REQUEST = 2
 export const NO_OUTCOME_WORK_CALLS = 3
 
 const DELIVERY_TOOLS = new Set(['post_github_review', 'channel_send', 'channel_reply', 'skip_response'])
@@ -35,13 +35,13 @@ const MAX_LISTED_TODOS = 5
 const MAX_TODO_CHARS = 100
 const MAX_SIGNATURE_CHARS = 120
 
-export type RetrospectEvents = {
+export type ReflectionEvents = {
   subscribe: (listener: (event: unknown) => void) => () => void
 }
 
-export type RetrospectOptions = {
+export type ReflectionOptions = {
   // Read at every tool result, so a config reload applies to running sessions.
-  retrospect: () => boolean
+  reflectionInAction: () => boolean
   obsessiveTodo: () => boolean
   // The current list from the todo store, or null when the session has no todo
   // scope. Read from the store rather than tracked from tool events, so writes
@@ -53,7 +53,7 @@ export type RetrospectOptions = {
   deliver: (text: string) => void
 }
 
-export type RetrospectHandle = {
+export type ReflectionHandle = {
   reset: () => void
   dispose: () => void
 }
@@ -76,7 +76,7 @@ type Trigger = { kind: 'delivery' } | { kind: 'repeated-failure'; signature: str
 
 type ToolEnd = { toolName: string; result: unknown; isError: boolean }
 
-export function attachRetrospect(events: RetrospectEvents, options: RetrospectOptions): RetrospectHandle {
+export function attachReflection(events: ReflectionEvents, options: ReflectionOptions): ReflectionHandle {
   const now = options.now ?? Date.now
   let ledger = emptyLedger(now())
   let queued: string[] = []
@@ -94,12 +94,12 @@ export function attachRetrospect(events: RetrospectEvents, options: RetrospectOp
     const end: ToolEnd = { toolName: event.toolName, result: event.result, isError: event.isError === true }
     if (endsRun(end)) batchEndsRun = true
     const candidates = record(end)
-    if (candidates.length === 0 || ledger.fired >= MAX_RETROSPECTS_PER_REQUEST) return
-    const retrospect = options.retrospect()
+    if (candidates.length === 0 || ledger.fired >= MAX_REFLECTIONS_PER_REQUEST) return
+    const reflectionInAction = options.reflectionInAction()
     const obsessiveTodo = options.obsessiveTodo()
     const enabled = candidates.filter((candidate) => {
-      if (candidate.kind === 'delivery') return (retrospect || obsessiveTodo) && !ledger.firedDelivery
-      if (candidate.kind === 'repeated-failure') return retrospect && !ledger.firedFailure
+      if (candidate.kind === 'delivery') return (reflectionInAction || obsessiveTodo) && !ledger.firedDelivery
+      if (candidate.kind === 'repeated-failure') return reflectionInAction && !ledger.firedFailure
       return obsessiveTodo && !ledger.firedNoOutcome
     })
     if (enabled.length === 0) return
@@ -121,7 +121,7 @@ export function attachRetrospect(events: RetrospectEvents, options: RetrospectOp
     else if (trigger.kind === 'repeated-failure') ledger.firedFailure = true
     else ledger.firedNoOutcome = true
     ledger.fired += 1
-    queued.push(renderRetrospect(trigger, ledger, { openTodos: open, running: options.runningWork() }, obsessiveTodo))
+    queued.push(renderReflection(trigger, ledger, { openTodos: open, running: options.runningWork() }, obsessiveTodo))
   })
 
   // This path only adds a reminder, often after a message has already landed,
@@ -167,7 +167,7 @@ export function attachRetrospect(events: RetrospectEvents, options: RetrospectOp
   }
 }
 
-export function renderRetrospect(
+export function renderReflection(
   trigger: Trigger,
   ledger: Pick<Ledger, 'toolCalls' | 'delivered' | 'subagentResults' | 'handoffs' | 'failures'>,
   present: { openTodos: readonly Todo[]; running: readonly string[] },
