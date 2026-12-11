@@ -98,6 +98,17 @@ Continuation exists for a turn that **stops silently** with work left. A channel
 
 The router counts delivered output per session (`deliveredOutputs`: successful sends plus formal reviews), marks it at each successful `todo_write` and at the start of the logical turn, and compares at idle, inside the serialized decision chain (`recordTurnHandBack`). Recording at idle rather than when the outcome is written matters: reply recovery can deliver a turn's final prose after its last assistant message ends. A terminal `channel_reply` always hands back, so terminal-reply provenance no longer leads to a nudge; it still keeps that runtime-owned abort from arming the user-abort block. TUI turns are unaffected: they record no deliveries.
 
+### Retrospect in action
+
+Continuation acts after a turn stops. With `experimental.retrospect` on, `attachRetrospect` (`src/agent/retrospect.ts`) also acts inside the turn, at two action boundaries in channel and TUI sessions:
+
+- **Delivery with open items.** A `post_github_review`, `channel_send`, `skip_response`, or `channel_reply` with `continue_after_reply: true` succeeds while todo items are still open. Agents that post their result and end the turn leave items open; this is the moment closing them costs one call instead of a later turn. A terminal `channel_reply` does not count: it ends the run, so a reminder would surface in the next request.
+- **Repeated failure.** The same tool fails twice for the same reason: the first error line, or the `details.error` of a structured `ok: false` result (digits normalized). The loop guard keys on identical arguments, so a model rewording a refused command is invisible to it; this keys on the error.
+
+Each fires at most once per request, two reminders per request in total; the ledger resets where the loop guard does, on a real user request (`resetLoopGuard`). The reminder states the past (tool calls, deliveries, subagent results read, handoffs, and repeated failures in this request) and the present (open todos and still-running subagents or background bash) from runtime records, then asks the future: what happens if the agent keeps going this way, and what other options it and its team have. It ends by asking for an action, usually a `todo_write`.
+
+Reminders are queued while a tool batch runs and handed to pi's steering queue at `turn_end`, which pi emits before it polls that queue for the next model call. A batch with a terminal `channel_reply` drops them, since the run ends there and a queued reminder would surface in the next request. Everything is synchronous for the same reason: open todos are read from the todo store at the moment a trigger fires (so writes made through codemode count), running work comes from the live subagent registry, and the reminder goes straight onto the agent's steering queue. The flag is read at each tool result, so a reload applies to running sessions.
+
 ### Failed turns do not auto-continue
 
 When the last recorded outcome is `stopReason: 'error'` — the turn's final assistant message failed, whether from the provider or from the runtime while preparing the request — the idle path skips with `turn-not-safe`. Injecting a continuation would send the same conversation straight back into the request that just failed, and each failed nudge would spend an auto-turn on nothing. `length` stays continuation-eligible and `stop` is unchanged; only the final failure blocks.
