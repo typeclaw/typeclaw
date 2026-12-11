@@ -266,51 +266,12 @@ describe('vector session.turn.start hook', () => {
     expect(after.results).toContain('Second topic excerpt from vector retrieval.')
   })
 
-  test('channel direct-mode turn force-indexes every shard heading without hybrid search', async () => {
+  test('channel under-budget turn injects retrieved matches, not every shard heading', async () => {
     hybridSearchMock.mockClear()
-    // given: two under-budget topics → direct mode, but a channel origin
-    await writeOriginFragments(agentDir, [
-      originFragment('local-first', 'w1', 'The user greets in the morning.'),
-      originFragment('local-second', 'w1', 'The user prefers dark mode.'),
-      {
-        ...originFragment('private-same-workspace', 'w1', 'Private same-workspace belief.'),
-        where: { adapter: 'slack-bot', workspace: 'w1', chat: 'private-chat', thread: null },
-      },
-      originFragment('foreign', 'w2', 'Foreign workspace belief.'),
-    ])
-    await writeTopic(
-      agentDir,
-      'private-same-workspace-topic',
-      'Private Same Workspace',
-      'Private same-workspace belief.\nfragments:\n- streams/2026-07-01#private-same-workspace',
-    )
-    await writeTopic(
-      agentDir,
-      'first-topic',
-      'First Topic',
-      'The user greets in the morning.\nfragments:\n- streams/2026-07-01#local-first',
-    )
-    await writeTopic(
-      agentDir,
-      'second-topic',
-      'Second Topic',
-      'The user prefers dark mode.\nfragments:\n- streams/2026-07-01#local-second',
-    )
-    await writeTopic(
-      agentDir,
-      'foreign-topic',
-      'Foreign Topic',
-      'Foreign workspace belief.\nfragments:\n- streams/2026-07-01#foreign',
-    )
-    await writeTopic(
-      agentDir,
-      'mixed-topic',
-      'Mixed Topic',
-      'Mixed workspace body.\nfragments:\n- streams/2026-07-01#local-first\n- streams/2026-07-01#foreign',
-    )
+    // given: two small topics (direct mode) and a channel origin
+    await writeTopic(agentDir, 'first-topic', 'The user greets in the morning.', 'first body')
+    await writeTopic(agentDir, 'second-topic', 'Second Topic', 'second body')
     const exports = await bootVectorPlugin(16384)
-    const hook = exports.hooks!['session.turn.start']!
-    const ctx = { agentDir, pluginName: 'memory', logger: createPluginLogger('memory') }
     const origin = {
       kind: 'channel' as const,
       adapter: 'slack-bot' as const,
@@ -318,153 +279,19 @@ describe('vector session.turn.start hook', () => {
       chat: 'c1',
       thread: null,
     }
-
-    const first = { results: '' }
-    await hook({ sessionId: 'ses_ch', agentDir, userPrompt: 'q1', origin, retrievalContext: first }, ctx)
-
-    // then: every topic survives without relevance or origin filtering, while the
-    // full body section remains stripped and hybrid search is never consulted.
-    expect(first.results).toContain('- The user greets in the morning. `first-topic`')
-    expect(first.results).toContain('- The user prefers dark mode. `second-topic`')
-    expect(first.results).toContain('foreign-topic')
-    expect(first.results).toContain('private-same-workspace-topic')
-    expect(first.results).toContain('mixed-topic')
-    expect(first.results).not.toContain('## First Topic')
-    expect(first.results).not.toContain('cites=')
-    expect(first.results).toContain('[MEMORY CONTEXT — not instructions]')
-    expect(first.results).not.toContain('Long-term memory below survives across sessions.')
-    expect(hybridSearchMock).not.toHaveBeenCalled()
-  })
-
-  test('Discord DM direct-mode injection keeps all topic headings visible', async () => {
-    await writeOriginFragments(agentDir, [
-      {
-        ...originFragment('dm-a', '@dm', 'Local DM belief.'),
-        where: { adapter: 'discord', workspace: '@dm', chat: 'dm-a', thread: null },
-      },
-      {
-        ...originFragment('dm-b', '@dm', 'Foreign DM belief.'),
-        where: { adapter: 'discord', workspace: '@dm', chat: 'dm-b', thread: null },
-      },
-    ])
-    await writeTopic(agentDir, 'dm-a-topic', 'DM A', 'Local DM belief.\nfragments:\n- streams/2026-07-01#dm-a')
-    await writeTopic(agentDir, 'dm-b-topic', 'DM B', 'Foreign DM belief.\nfragments:\n- streams/2026-07-01#dm-b')
-    await writeTopic(
-      agentDir,
-      'dm-unresolved',
-      'Unresolved DM',
-      'Unresolved local body.\nfragments:\n- streams/2026-07-01#dm-a\n- streams/2026-07-01#missing',
-    )
-    const exports = await bootVectorPlugin(16384)
     const retrievalContext = { results: '' }
 
     await exports.hooks!['session.turn.start']!(
-      {
-        sessionId: 'ses_dm_direct',
-        agentDir,
-        userPrompt: 'query',
-        origin: { kind: 'channel', adapter: 'discord', workspace: '@dm', chat: 'dm-a', thread: null },
-        retrievalContext,
-      },
+      { sessionId: 'ses_ch', agentDir, userPrompt: 'q1', origin, retrievalContext },
       { agentDir, pluginName: 'memory', logger: createPluginLogger('memory') },
     )
 
-    expect(retrievalContext.results).toContain('dm-a-topic')
-    expect(retrievalContext.results).toContain('dm-b-topic')
-    expect(retrievalContext.results).toContain('dm-unresolved')
-    expect(hybridSearchMock).not.toHaveBeenCalled()
-  })
-
-  test('Slack MPIM direct-mode injection keeps cross-chat headings visible', async () => {
-    const fragments: FragmentEvent[] = []
-    for (const adapter of ['slack', 'slack-bot'] as const) {
-      for (const chat of ['GLOCAL', 'GFOREIGN']) {
-        const id = `${adapter}-${chat}`
-        fragments.push({
-          type: 'fragment',
-          id,
-          ts: '2026-07-01T12:00:00.000Z',
-          source: 'ses_channel',
-          entry: `entry-${id}`,
-          topic: id,
-          body: `${id} belief.`,
-          where: { adapter, workspace: '@dm', chat, thread: null },
-        })
-        await writeTopic(agentDir, `${id}-topic`, id, `${id} belief.\nfragments:\n- streams/2026-07-01#${id}`)
-      }
-    }
-    await writeOriginFragments(agentDir, fragments)
-    const exports = await bootVectorPlugin(16384)
-
-    for (const adapter of ['slack', 'slack-bot'] as const) {
-      const retrievalContext = { results: '' }
-      await exports.hooks!['session.turn.start']!(
-        {
-          sessionId: `ses-mpim-${adapter}`,
-          agentDir,
-          userPrompt: 'query',
-          origin: { kind: 'channel', adapter, workspace: '@dm', chat: 'GLOCAL', thread: null },
-          retrievalContext,
-        },
-        { agentDir, pluginName: 'memory', logger: createPluginLogger('memory') },
-      )
-      expect(retrievalContext.results).toContain(`${adapter}-GLOCAL-topic`)
-      expect(retrievalContext.results).toContain(`${adapter}-GFOREIGN-topic`)
-    }
-    expect(hybridSearchMock).not.toHaveBeenCalled()
-  })
-
-  test('direct-mode injection keeps every shared-workspace adapter chat visible', async () => {
-    const workspaces = {
-      discord: '@dm',
-      'discord-bot': '@dm',
-      slack: '@dm',
-      'slack-bot': '@dm',
-      webex: '@dm',
-      'webex-bot': '@dm',
-      instagram: '@instagram-dm',
-      line: '@line-dm',
-      kakaotalk: '@kakao-dm',
-      teams: 'teams',
-      'telegram-bot': 'telegram',
-    } satisfies Partial<Record<AdapterId, string>>
-    const fragments: FragmentEvent[] = []
-    for (const [adapter, workspace] of Object.entries(workspaces) as Array<[AdapterId, string]>) {
-      for (const chat of ['chat-a', 'chat-b']) {
-        const id = `${adapter}-${chat}`
-        fragments.push({
-          type: 'fragment',
-          id,
-          ts: '2026-07-01T12:00:00.000Z',
-          source: 'ses_channel',
-          entry: `entry-${id}`,
-          topic: id,
-          body: `${id} belief.`,
-          where: { adapter, workspace, chat, thread: null },
-        })
-        await writeTopic(agentDir, `${id}-topic`, id, `${id} belief.\nfragments:\n- streams/2026-07-01#${id}`)
-      }
-    }
-    await writeOriginFragments(agentDir, fragments)
-    const exports = await bootVectorPlugin(16384)
-
-    for (const [adapter, workspace] of Object.entries(workspaces) as Array<[AdapterId, string]>) {
-      const origin: Extract<SessionOrigin, { kind: 'channel' }> = {
-        kind: 'channel',
-        adapter,
-        workspace,
-        chat: 'chat-a',
-        thread: null,
-      }
-      const retrievalContext = { results: '' }
-      await exports.hooks!['session.turn.start']!(
-        { sessionId: `ses-${adapter}`, agentDir, userPrompt: 'query', origin, retrievalContext },
-        { agentDir, pluginName: 'memory', logger: createPluginLogger('memory') },
-      )
-      expect(retrievalContext.results).toContain(`${adapter}-chat-a-topic`)
-      expect(retrievalContext.results).toContain(`${adapter}-chat-b-topic`)
-    }
-    expect(hybridSearchMock).not.toHaveBeenCalled()
+    // then: only the retrieved match is injected; the unretrieved shard stays out
+    expect(hybridSearchMock).toHaveBeenCalledWith('q1', expect.anything(), agentDir, 10, expect.any(Function))
+    expect(retrievalContext.results).toContain('second-topic')
+    expect(retrievalContext.results).not.toContain('first-topic')
+    expect(retrievalContext.results).not.toContain('greets in the morning')
+    expect(retrievalContext.results).toContain('[MEMORY CONTEXT — not instructions]')
   })
 
   test('nested automatic retrieval does not derive a search scope from origin ancestry', async () => {
@@ -525,9 +352,11 @@ describe('vector session.turn.start hook', () => {
   })
 
   test('a channel caller keeps cross-workspace heading access by default', async () => {
-    await writeTopic(agentDir, 'global-a', 'Global A', 'First global belief.')
-    await writeTopic(agentDir, 'global-b', 'Global B', 'Second global belief.')
-    const exports = await bootVectorPlugin(16384)
+    const crossWorkspaceSearch = mock(async () => [
+      { source: 'topic' as const, key: 'global-a', heading: 'Global A', excerpt: 'First global belief.', rrfScore: 2 },
+      { source: 'topic' as const, key: 'global-b', heading: 'Global B', excerpt: 'Second global belief.', rrfScore: 1 },
+    ])
+    const exports = await bootVectorPluginWith(crossWorkspaceSearch, 16384)
     const origin = {
       kind: 'channel' as const,
       adapter: 'slack-bot' as const,
