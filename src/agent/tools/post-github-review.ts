@@ -9,6 +9,7 @@ import {
   type ReviewVerdict,
 } from '@/channels/github-review-turn-ledger'
 import { createSharedReviewVerdictGuard, type ReviewVerdictGuard } from '@/channels/github-review-verdict-coordinator'
+import { hasReviewerRun } from '@/channels/github-reviewer-runs'
 import type { ChannelRouter } from '@/channels/router'
 import type { ReviewFinding, SubmitReviewRequest } from '@/channels/types'
 
@@ -35,6 +36,9 @@ export function createPostGithubReviewTool(options: {
   sessionId: string
   logger?: ChannelToolLogger
   verdictGuard?: ReviewVerdictGuard
+  // True when this session can spawn the `reviewer` subagent; only then is a
+  // reviewer run on the reviewed head required before posting.
+  canSpawnReviewer?: () => boolean
 }) {
   const { router, origin, sessionId, logger = consoleChannelLogger } = options
   const verdictGuard = options.verdictGuard ?? createSharedReviewVerdictGuard()
@@ -71,6 +75,12 @@ export function createPostGithubReviewTool(options: {
       if (origin.adapter !== 'github') return denied(logger, 'post_github_review is only supported on github sessions.')
       const prNumber = parsePrNumber(origin.chat)
       if (prNumber === null) return denied(logger, `invalid GitHub review target: ${origin.chat}`)
+      if (options.canSpawnReviewer?.() === true) {
+        if (params.head_sha === undefined) return denied(logger, REVIEWED_HEAD_REQUIRED_REASON)
+        if (!hasReviewerRun({ repo: origin.workspace, pullRequest: prNumber, headSha: params.head_sha })) {
+          return denied(logger, reviewerRunRequiredReason(params.head_sha))
+        }
+      }
       const verdict = decisiveVerdict(params.event)
       const coordinationCallId = `${sessionId}:${toolCallId}`
       if (verdict !== null) {
@@ -275,6 +285,17 @@ function markdownCodeSpan(value: string): string {
   const delimiter = '`'.repeat(longestRun + 1)
   const padded = value.startsWith('`') || value.endsWith('`') ? ` ${value} ` : value
   return `${delimiter}${padded}${delimiter}`
+}
+
+const REVIEWED_HEAD_REQUIRED_REASON =
+  'Set `head_sha` to the full commit SHA the `reviewer` subagent reviewed (its `review_identity.head_sha`).'
+
+function reviewerRunRequiredReason(headSha: string): string {
+  return (
+    `No reviewer run covers head ${headSha}. Spawn the \`reviewer\` subagent with \`review_identity\` set to this ` +
+    'pull request and its current head, then post the verdict its `<review>` block returns with `head_sha` set ' +
+    'to that head. Do not post a review from your own reading of the diff.'
+  )
 }
 
 function parsePrNumber(chat: string): number | null {
