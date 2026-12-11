@@ -1,20 +1,20 @@
 import type { Todo, TodoList } from './todo/store'
 
-// Reflection in action: at action boundaries the
-// runtime pauses the agent with what it and its team did in this request (past),
-// what is happening now (present), and asks what happens if it keeps going and
-// which other options it has (future). The runtime fills in past and present
-// from its own evidence so a model that lost track still sees the real state;
-// the model only answers the future and acts on it.
+// Reflection in action (Schön): a practitioner reflects while the action can
+// still change the outcome, prompted by a surprise, and answers with an
+// on-the-spot experiment. Here the runtime supplies the surprise and the facts
+// (what was asked, what the agent said and did, what is open or running) from
+// its own records, because models judge their own "done" poorly; the model
+// checks one question against them and takes one concrete step.
 //
 // Triggers, each at most once per request:
-//   - delivery (`experimental.reflectionInAction` or `obsessiveTodo`): a review, message,
-//     or skip_response lands while todos are still open. Agents that post their
-//     result and end the turn leave items open; the moment of delivery is when
-//     closing them costs one call instead of a turn.
-//   - repeated failure (`experimental.reflectionInAction`): the same tool fails the same
-//     way twice. The loop guard keys on identical arguments, so a model rewording
-//     a refused command is invisible to it; this keys on the error instead.
+//   - repeated failure (`experimental.reflectionInAction`): the same tool fails
+//     the same way twice. The loop guard keys on identical arguments, so a model
+//     rewording a refused command is invisible to it; this keys on the error.
+//   - delivery (`experimental.reflectionInAction` or `obsessiveTodo`): a review,
+//     message, skip_response, or reply that keeps the turn going lands while
+//     todos are still open, so items whose outcome already holds get closed
+//     before the turn ends.
 //   - no outcome (`experimental.obsessiveTodo`): the third work call of a request
 //     with no todo written since the request began. The policy asks for the todo
 //     before work starts, but some models follow it only half the time; agents
@@ -35,6 +35,7 @@ const MAX_LISTED_TODOS = 5
 const MAX_TODO_CHARS = 100
 const MAX_SIGNATURE_CHARS = 120
 const MAX_REQUEST_CHARS = 200
+const MAX_SAID_CHARS = 150
 
 export type ReflectionEvents = {
   subscribe: (listener: (event: unknown) => void) => () => void
@@ -78,32 +79,52 @@ type Ledger = {
 
 type Trigger = { kind: 'delivery' } | { kind: 'repeated-failure'; signature: string } | { kind: 'no-outcome' }
 
-type ToolEnd = { toolName: string; result: unknown; isError: boolean }
+type ToolEnd = { toolName: string; toolCallId?: string; result: unknown; isError: boolean }
 
 export function attachReflection(events: ReflectionEvents, options: ReflectionOptions): ReflectionHandle {
   const now = options.now ?? Date.now
   let ledger = emptyLedger(now(), '')
   let queued: string[] = []
   let batchEndsRun = false
+  // What each delivery said, keyed by tool call; the end event carries no args.
+  const said = new Map<string, string>()
 
   const unsubscribe = events.subscribe((raw) => {
-    const event = raw as { type?: unknown; toolName?: unknown; result?: unknown; isError?: unknown }
+    const event = raw as {
+      type?: unknown
+      toolName?: unknown
+      toolCallId?: unknown
+      args?: unknown
+      result?: unknown
+      isError?: unknown
+    }
     if (event.type === 'turn_end') {
       if (!batchEndsRun) for (const text of queued) options.deliver(text)
       queued = []
       batchEndsRun = false
       return
     }
-    if (event.type !== 'tool_execution_end' || typeof event.toolName !== 'string') return
-    const end: ToolEnd = { toolName: event.toolName, result: event.result, isError: event.isError === true }
+    if (typeof event.toolName !== 'string') return
+    if (event.type === 'tool_execution_start') {
+      const text = deliveredText(event.toolName, event.args)
+      if (text !== null && typeof event.toolCallId === 'string') said.set(event.toolCallId, text)
+      return
+    }
+    if (event.type !== 'tool_execution_end') return
+    const end: ToolEnd = {
+      toolName: event.toolName,
+      toolCallId: typeof event.toolCallId === 'string' ? event.toolCallId : undefined,
+      result: event.result,
+      isError: event.isError === true,
+    }
     if (endsRun(end)) batchEndsRun = true
     const candidates = record(end)
     if (candidates.length === 0 || ledger.fired >= MAX_REFLECTIONS_PER_REQUEST) return
     const reflectionInAction = options.reflectionInAction()
     const obsessiveTodo = options.obsessiveTodo()
     const enabled = candidates.filter((candidate) => {
-      if (candidate.kind === 'delivery') return (reflectionInAction || obsessiveTodo) && !ledger.firedDelivery
       if (candidate.kind === 'repeated-failure') return reflectionInAction && !ledger.firedFailure
+      if (candidate.kind === 'delivery') return (reflectionInAction || obsessiveTodo) && !ledger.firedDelivery
       return obsessiveTodo && !ledger.firedNoOutcome
     })
     if (enabled.length === 0) return
@@ -125,7 +146,7 @@ export function attachReflection(events: ReflectionEvents, options: ReflectionOp
     else if (trigger.kind === 'repeated-failure') ledger.firedFailure = true
     else ledger.firedNoOutcome = true
     ledger.fired += 1
-    queued.push(renderReflection(trigger, ledger, { openTodos: open, running: options.runningWork() }, obsessiveTodo))
+    queued.push(renderReflection(trigger, ledger, { openTodos: open, running: options.runningWork() }))
   })
 
   // This path only adds a reminder, often after a message has already landed,
@@ -145,6 +166,8 @@ export function attachReflection(events: ReflectionEvents, options: ReflectionOp
     if (!TODO_TOOLS.has(end.toolName)) ledger.toolCalls += 1
     const isWork = !TODO_TOOLS.has(end.toolName) && !DELIVERY_TOOLS.has(end.toolName) && !end.toolName.startsWith('__')
     if (isWork) ledger.workCalls += 1
+    const text = end.toolCallId === undefined ? undefined : said.get(end.toolCallId)
+    if (end.toolCallId !== undefined) said.delete(end.toolCallId)
     const failure = failureReason(end)
     if (failure !== null) {
       const signature = truncate(`${end.toolName}: ${failure.replace(/\d+/g, '#')}`, MAX_SIGNATURE_CHARS)
@@ -155,8 +178,8 @@ export function attachReflection(events: ReflectionEvents, options: ReflectionOp
       if (end.toolName === 'subagent_output') ledger.subagentResults += 1
       if (end.toolName === 'channel_handoff') ledger.handoffs += 1
       if (DELIVERY_TOOLS.has(end.toolName)) {
-        ledger.delivered.push(deliveryLabel(end))
-        candidates.push({ kind: 'delivery' })
+        ledger.delivered.push(text === undefined ? deliveryLabel(end) : `${deliveryLabel(end)} "${text}"`)
+        if (end.toolName !== 'channel_reply' || !endsRun(end)) candidates.push({ kind: 'delivery' })
       }
     }
     if (isWork && ledger.workCalls >= NO_OUTCOME_WORK_CALLS) candidates.push({ kind: 'no-outcome' })
@@ -166,6 +189,7 @@ export function attachReflection(events: ReflectionEvents, options: ReflectionOp
   return {
     reset: (request) => {
       ledger = emptyLedger(now(), request === undefined ? '' : excerpt(request, MAX_REQUEST_CHARS))
+      said.clear()
     },
     dispose: unsubscribe,
   }
@@ -175,25 +199,11 @@ export function renderReflection(
   trigger: Trigger,
   ledger: Pick<Ledger, 'request' | 'toolCalls' | 'delivered' | 'subagentResults' | 'handoffs' | 'failures'>,
   present: { openTodos: readonly Todo[]; running: readonly string[] },
-  obsessiveTodo = false,
 ): string {
-  const moment =
-    trigger.kind === 'delivery'
-      ? 'You just delivered output while todo items are still open.'
-      : trigger.kind === 'repeated-failure'
-        ? `The same failure happened twice: \`${trigger.signature}\`.`
-        : 'You are working on this request without writing a todo for it.'
-  const action =
-    trigger.kind === 'no-outcome'
-      ? present.openTodos.length > 0
-        ? 'Act on it now: if no open item already covers this request, record the outcome the requester wants with todo_write, then keep working. Do not post this reflection.'
-        : 'Act on it now: record the outcome the requester wants with todo_write, then keep working. Do not post this reflection.'
-      : trigger.kind === 'delivery' && obsessiveTodo
-        ? 'Act on it now: with todo_write, complete or cancel every item whose outcome already holds before you end the turn, and keep the rest open only for work that truly remains. Do not post this reflection.'
-        : 'Decide, then act on it: record the decision with todo_write (complete or cancel items whose outcome already holds, add the changed plan), change your approach, or keep working. Do not post this reflection.'
-  const past = [
-    `${ledger.toolCalls} tool call(s) in this request.`,
-    ledger.delivered.length > 0 ? `Delivered: ${ledger.delivered.join(', ')}.` : 'Nothing delivered yet.',
+  const { moment, check, move } = framing(trigger, present.openTodos.length > 0)
+  const done = [
+    `${ledger.toolCalls} tool call(s).`,
+    ledger.delivered.length > 0 ? `Delivered: ${ledger.delivered.join('; ')}.` : 'Nothing delivered yet.',
     ...(ledger.subagentResults > 0 ? [`Read ${ledger.subagentResults} subagent result(s).`] : []),
     ...(ledger.handoffs > 0 ? [`Handed off ${ledger.handoffs} time(s).`] : []),
     ...[...ledger.failures]
@@ -205,22 +215,52 @@ export function renderReflection(
     .map((todo) => `[${todo.status}] ${truncate(todo.content, MAX_TODO_CHARS)}`)
   const more =
     present.openTodos.length > MAX_LISTED_TODOS ? `; +${present.openTodos.length - MAX_LISTED_TODOS} more` : ''
-  const presentLines = [
-    todoLines.length > 0 ? `Open todos: ${todoLines.join('; ')}${more}.` : 'Open todos: none.',
-    present.running.length > 0
-      ? `Still running: ${present.running.join(', ')}.`
-      : 'Nothing you or your subagents started is still running.',
-  ].join(' ')
+  const open = todoLines.length > 0 ? `${todoLines.join('; ')}${more}` : 'none'
+  const running = present.running.length > 0 ? present.running.join(', ') : 'nothing'
   return [
     '<system-reminder>',
-    `Retrospect. ${moment}`,
+    `Reflect. ${moment}`,
     ...(ledger.request.length > 0 ? [`Asked: "${ledger.request}"`] : []),
-    `Past (what you and your team did in this request): ${past}`,
-    `Present (what you and your team are doing now): ${presentLines}`,
-    'Future: if you keep going this way, what happens? What other options do you and your team have?',
-    action,
+    `This request: ${done}`,
+    `Open: ${open}. Running: ${running}.`,
+    `Check: ${check}`,
+    ...move,
+    'Keep this check to yourself and carry on.',
     '</system-reminder>',
   ].join('\n')
+}
+
+function framing(trigger: Trigger, hasOpen: boolean): { moment: string; check: string; move: string[] } {
+  switch (trigger.kind) {
+    case 'repeated-failure':
+      return {
+        moment: `\`${trigger.signature}\` failed twice the same way.`,
+        check: 'what would have to be different for the next attempt to work?',
+        move: ['Move: change the approach, or ask for what is missing. Do not retry it unchanged.'],
+      }
+    case 'delivery':
+      return {
+        moment: 'You delivered output while todo items are still open.',
+        check: 'does what you delivered make an open item true for the requester?',
+        move: [
+          'Move, per item:',
+          '- It does: complete it with todo_write before you end the turn.',
+          '- It does not: keep it open and take the next step now, or name what blocks it in your reply.',
+        ],
+      }
+    case 'no-outcome':
+      return {
+        moment: 'You are working on this request without a todo for it.',
+        check: hasOpen
+          ? 'does an open item already name the outcome this request wants?'
+          : 'what outcome does the requester want from this request?',
+        move: [
+          hasOpen
+            ? 'Move: if none does, record that outcome with todo_write; then keep working.'
+            : 'Move: record that outcome with todo_write, then keep working.',
+        ],
+      }
+  }
 }
 
 function emptyLedger(startedAt: number, request: string): Ledger {
@@ -242,6 +282,13 @@ function emptyLedger(startedAt: number, request: string): Ledger {
 
 function openTodos(todos: readonly Todo[]): Todo[] {
   return todos.filter((todo) => todo.status !== 'completed' && todo.status !== 'cancelled')
+}
+
+function deliveredText(toolName: string, args: unknown): string | null {
+  if (!DELIVERY_TOOLS.has(toolName) || typeof args !== 'object' || args === null) return null
+  const { text, body } = args as { text?: unknown; body?: unknown }
+  const value = typeof text === 'string' ? text : typeof body === 'string' ? body : null
+  return value === null || value.trim().length === 0 ? null : excerpt(value, MAX_SAID_CHARS)
 }
 
 function details(end: ToolEnd): { ok?: unknown; error?: unknown; continue_after_reply?: unknown; state?: unknown } {
