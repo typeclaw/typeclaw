@@ -766,7 +766,7 @@ export async function createSessionWithDispose(options: CreateSessionOptions = {
   const retrospect =
     retrospectOrigin?.kind === 'channel' || retrospectOrigin?.kind === 'tui'
       ? attachRetrospect(session, {
-          retrospect: () => getConfig().experimental.retrospect,
+          retrospect: () => getConfig().experimental.reflectionInAction,
           obsessiveTodo: () => getConfig().experimental.obsessiveTodo,
           readTodos: () => {
             const scope = resolveTodoScope(getOrigin() ?? retrospectOrigin)

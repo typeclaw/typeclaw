@@ -1020,16 +1020,16 @@ export const configSchema = z
     // that stop before their result is delivered. Read per session, so a
     // reload applies to sessions created afterwards. `aggressiveMemory` lets
     // the memory plugin build memory from channel messages the agent observed
-    // but never answered; the plugin wires its hooks at boot. `retrospect`
-    // pauses the agent at action boundaries (a delivery while todos are still
-    // open, the same tool failure twice) with what it and its team did, what is
-    // happening now, and what happens if it keeps going; read at each tool
+    // but never answered; the plugin wires its hooks at boot.
+    // `reflectionInAction` (formerly `retrospect`) pauses the agent at a
+    // surprise (the same tool failure twice) with what was asked, what it did,
+    // and what is open, and asks for one concrete next step; read at each tool
     // result, so a reload applies to running sessions too.
     experimental: z
       .strictObject({
         obsessiveTodo: z.boolean().default(false),
         aggressiveMemory: z.boolean().default(false),
-        retrospect: z.boolean().default(false),
+        reflectionInAction: z.boolean().default(false),
       })
       .prefault({}),
   })
@@ -1326,7 +1326,7 @@ export const FIELD_EFFECTS: Record<string, FieldEffect> = {
   compaction: 'applied',
   'experimental.obsessiveTodo': 'applied',
   'experimental.aggressiveMemory': 'restart-required',
-  'experimental.retrospect': 'applied',
+  'experimental.reflectionInAction': 'applied',
 }
 
 // Stable JSON for value comparison. Fields are small JSON-shaped objects, so
@@ -1525,6 +1525,7 @@ export type MigrationStep =
   | { kind: 'drop-github-seeded-event-allowlist' }
   | { kind: 'drop-memory-vector-config' }
   | { kind: 'rename-eval-to-codemode' }
+  | { kind: 'rename-experimental-retrospect' }
 
 export type MigrationResult = { json: unknown; changed: boolean; applied: MigrationStep[] }
 
@@ -1550,6 +1551,11 @@ export function migrateLegacyConfigShape(json: unknown): MigrationResult {
   if (Object.prototype.hasOwnProperty.call(obj, 'eval')) {
     renameEvalToCodemode(next)
     applied.push({ kind: 'rename-eval-to-codemode' })
+  }
+
+  if (isPlainObject(obj.experimental) && Object.prototype.hasOwnProperty.call(obj.experimental, 'retrospect')) {
+    renameRetrospectToReflectionInAction(next)
+    applied.push({ kind: 'rename-experimental-retrospect' })
   }
 
   return { json: applied.length > 0 ? next : json, changed: applied.length > 0, applied }
@@ -1602,6 +1608,18 @@ function renameEvalToCodemode(next: Record<string, unknown>): void {
   delete next.eval
 }
 
+// `experimental.retrospect` was renamed to `experimental.reflectionInAction`.
+// An explicit new key wins; the old key is dropped either way so the strict
+// `experimental` schema does not reject it.
+function renameRetrospectToReflectionInAction(next: Record<string, unknown>): void {
+  const experimental = { ...(next.experimental as Record<string, unknown>) }
+  if (!Object.prototype.hasOwnProperty.call(experimental, 'reflectionInAction')) {
+    experimental.reflectionInAction = experimental.retrospect
+  }
+  delete experimental.retrospect
+  next.experimental = experimental
+}
+
 function withLegacyEvalAsCodemode(json: unknown): unknown {
   if (!isPlainObject(json) || !Object.prototype.hasOwnProperty.call(json, 'eval')) return json
   const next = { ...json }
@@ -1637,6 +1655,8 @@ function shortStepLabel(step: MigrationStep): string {
       return 'drop memory.vector config'
     case 'rename-eval-to-codemode':
       return 'rename eval to codemode'
+    case 'rename-experimental-retrospect':
+      return 'rename experimental.retrospect to reflectionInAction'
   }
 }
 
@@ -1648,6 +1668,8 @@ function describeStep(step: MigrationStep): string {
       return 'drop memory.vector config; vector memory is always on'
     case 'rename-eval-to-codemode':
       return 'rename the eval block to codemode; the tool was renamed'
+    case 'rename-experimental-retrospect':
+      return 'rename experimental.retrospect to experimental.reflectionInAction; the feature was renamed'
   }
 }
 
