@@ -1,16 +1,22 @@
 import { describe, expect, test } from 'bun:test'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 import { Agent, type AgentTool } from '@earendil-works/pi-agent-core'
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from '@earendil-works/pi-ai'
 import { Type } from 'typebox'
 
+import { createCodemodeDispatch } from '../codemode/dispatch'
 import {
   attachReflection,
   MAX_REFLECTIONS_PER_REQUEST,
   NO_OUTCOME_WORK_CALLS,
   type ReflectionOptions,
 } from './reflection'
-import type { Todo, TodoList } from './todo/store'
+import { resolveTodoScope } from './todo/scope'
+import { readTodoListSync, writeTodos, type Todo, type TodoList } from './todo/store'
+import { createTodoTools } from './tools/todo'
 
 const OPEN: Todo[] = [{ content: 'PR #12 리뷰 제출', status: 'in_progress' }]
 
@@ -275,6 +281,171 @@ describe('attachReflection: repeated failure (reflectionInAction)', () => {
     expect(delivered).toHaveLength(2)
     expect(delivered[1]).toContain('[in_progress] PR #12 리뷰 제출')
   })
+})
+
+describe('attachReflection: completion check (reflectionInAction)', () => {
+  const closed = (content: string): Todo => ({ content, status: 'completed' })
+
+  test('fires when an item turns completed during the request, with what was asked and said', () => {
+    const { tool, delivered, store, handle } = attached(onlyReflection)
+
+    handle.reset('감사하면 끝임?')
+    tool('channel_send', ok({ ok: true, delivered: '미술관에 감사 메일 보냈어' }))
+    store.list = { todos: [closed('PR #12 리뷰 제출')], updatedAt: 2000 }
+    tool('todo_write', ok())
+
+    expect(delivered).toHaveLength(1)
+    expect(delivered[0]).toContain('"PR #12 리뷰 제출"')
+    expect(delivered[0]).toContain('Asked: "감사하면 끝임?"')
+    expect(delivered[0]).toContain('channel_send "미술관에 감사 메일 보냈어"')
+  })
+
+  test('an item opened and closed within the same request counts', () => {
+    const { tool, delivered, store, handle } = attached({ ...onlyReflection, todos: [] })
+
+    handle.reset('메일 확인해줘')
+    store.list = { todos: [{ content: '메일 확인', status: 'in_progress' }], updatedAt: 2000 }
+    tool('todo_write', ok())
+    store.list = { todos: [], updatedAt: 3000 }
+    tool('todo_write', ok())
+
+    expect(delivered).toHaveLength(1)
+    expect(delivered[0]).toContain('"메일 확인"')
+  })
+
+  test('items already completed when the request began do not count', () => {
+    const { tool, delivered, handle } = attached({ ...onlyReflection, todos: [closed('Old work')] })
+
+    handle.reset('next request')
+    tool('read', ok())
+    tool('todo_write', ok())
+
+    expect(delivered).toHaveLength(0)
+  })
+
+  test('a completion written outside tool events is seen at the next tool result', () => {
+    const { tool, delivered, store, handle } = attached(onlyReflection)
+
+    handle.reset('ship it')
+    store.list = { todos: [closed('PR #12 리뷰 제출')], updatedAt: 2000 }
+    tool('eval', ok())
+
+    expect(delivered).toHaveLength(1)
+    expect(delivered[0]).toContain('"PR #12 리뷰 제출"')
+  })
+
+  test('fires once per request', () => {
+    const { tool, delivered, store, handle } = attached(onlyReflection)
+
+    handle.reset('two things')
+    store.list = { todos: [closed('PR #12 리뷰 제출'), { content: 'Deploy', status: 'pending' }], updatedAt: 2000 }
+    tool('todo_write', ok())
+    store.list = { todos: [closed('PR #12 리뷰 제출'), closed('Deploy')], updatedAt: 3000 }
+    tool('todo_write', ok())
+
+    expect(delivered).toHaveLength(1)
+  })
+
+  test('obsessiveTodo alone does not check completions, and the store is not read at reset', () => {
+    let reads = 0
+    const store: { list: TodoList } = { list: { todos: OPEN, updatedAt: 0 } }
+    const { tool, delivered, handle } = attached({
+      ...onlyObsessive,
+      readTodos: () => {
+        reads++
+        return store.list
+      },
+    })
+
+    handle.reset('ship it')
+    expect(reads).toBe(0)
+    store.list = { todos: [closed('PR #12 리뷰 제출')], updatedAt: 2000 }
+    tool('todo_write', ok())
+
+    expect(delivered).toHaveLength(0)
+  })
+
+  test('a session without a todo scope never fires it', () => {
+    const { tool, delivered, handle } = attached({ ...onlyReflection, todos: null })
+
+    handle.reset('ship it')
+    tool('todo_write', ok())
+
+    expect(delivered).toHaveLength(0)
+  })
+})
+
+describe('attachReflection: completion check with the real todo writer', () => {
+  const origin = { kind: 'tui', sessionId: 'ses_x' } as const
+  const scope = resolveTodoScope(origin)!
+
+  async function withAgentDir(run: (agentDir: string) => Promise<void>) {
+    const agentDir = await mkdtemp(join(tmpdir(), 'typeclaw-reflection-'))
+    try {
+      await run(agentDir)
+    } finally {
+      await rm(agentDir, { recursive: true, force: true })
+    }
+  }
+
+  test('todo_write completing the last item clears the list, and the closure is still seen', () =>
+    withAgentDir(async (agentDir) => {
+      const [write] = createTodoTools({ agentDir, getOrigin: () => origin })
+      const { tool, delivered, handle } = attached({
+        ...onlyReflection,
+        readTodos: () => readTodoListSync(agentDir, scope),
+      })
+      const todoWrite = async (todos: Todo[]) => {
+        const result = await write!.execute('call', { todos }, undefined, undefined, {} as never)
+        tool('todo_write', result)
+      }
+
+      handle.reset('PR #12 리뷰해줘')
+      await todoWrite([{ content: 'PR #12 리뷰 제출', status: 'in_progress' }])
+      await todoWrite([{ content: 'PR #12 리뷰 제출', status: 'completed' }])
+
+      expect(readTodoListSync(agentDir, scope).todos).toEqual([])
+      expect(delivered).toHaveLength(1)
+      expect(delivered[0]).toContain('"PR #12 리뷰 제출"')
+    }))
+
+  test('closing the last item through codemode on the third work call reminds about the closure, not a missing todo', () =>
+    withAgentDir(async (agentDir) => {
+      const tools = createTodoTools({ agentDir, getOrigin: () => origin })
+      const dispatch = createCodemodeDispatch({ tools, getActiveNames: () => ['todo_write'], context: {} as never })
+      const { tool, delivered, handle } = attached({ readTodos: () => readTodoListSync(agentDir, scope) })
+
+      await writeTodos(agentDir, scope, [{ content: 'Deploy', status: 'in_progress' }])
+      handle.reset('ship it')
+      tool('read', ok())
+      tool('read', ok())
+      await dispatch(
+        { name: 'todo_write', args: { todos: [{ content: 'Deploy', status: 'completed' }] }, callId: 'cell-1' },
+        new AbortController().signal,
+      )
+      tool('codemode', ok())
+
+      expect(readTodoListSync(agentDir, scope).todos).toEqual([])
+      expect(delivered).toHaveLength(1)
+      expect(delivered[0]).toContain('You closed "Deploy"')
+      expect(delivered[0]).not.toContain('without a todo')
+    }))
+
+  test('a codemode write through the same writer is seen at the next tool result', () =>
+    withAgentDir(async (agentDir) => {
+      const { tool, delivered, handle } = attached({
+        ...onlyReflection,
+        readTodos: () => readTodoListSync(agentDir, scope),
+      })
+
+      await writeTodos(agentDir, scope, [{ content: 'Deploy', status: 'in_progress' }])
+      handle.reset('ship it')
+      await writeTodos(agentDir, scope, [])
+      tool('eval', ok())
+
+      expect(delivered).toHaveLength(1)
+      expect(delivered[0]).toContain('"Deploy"')
+    }))
 })
 
 describe('attachReflection: budget and flags', () => {

@@ -12,6 +12,13 @@ import { defuseRuntimeMarkers } from './tools/runtime-notice'
 //   - repeated failure (`experimental.reflectionInAction`): the same tool fails
 //     the same way twice. The loop guard keys on identical arguments, so a model
 //     rewording a refused command is invisible to it; this keys on the error.
+//   - completion (`experimental.reflectionInAction`): an item seen open during the
+//     request is no longer open. Claiming done is where agents overclaim, and the
+//     policy closes items before the final reply, so this is the last point a
+//     reminder can still change that reply. Tracked as open items disappearing
+//     rather than completed rows appearing, because todo_write clears a list
+//     whose last item it completes; read from the store, so codemode writes
+//     count.
 //   - delivery (`experimental.obsessiveTodo`): a review, message, or
 //     skip_response lands while todos are still open, so items whose outcome
 //     already holds get closed before the turn ends. A channel_reply does not
@@ -71,6 +78,11 @@ export type ReflectionHandle = {
 
 type Ledger = {
   request: string
+  // Items seen open so far in this request (key to content), or null when the
+  // completion check is off or the session has no todo scope.
+  openSeen: Map<string, string> | null
+  // Items that were open in this request and no longer are.
+  closed: Map<string, string>
   toolCalls: number
   workCalls: number
   startedAt: number
@@ -81,16 +93,21 @@ type Ledger = {
   fired: number
   firedDelivery: boolean
   firedFailure: boolean
+  firedCompletion: boolean
   firedNoOutcome: boolean
 }
 
-type Trigger = { kind: 'delivery' } | { kind: 'repeated-failure'; signature: string } | { kind: 'no-outcome' }
+type Trigger =
+  | { kind: 'delivery' }
+  | { kind: 'repeated-failure'; signature: string }
+  | { kind: 'completion'; items: string[] }
+  | { kind: 'no-outcome' }
 
 type ToolEnd = { toolName: string; result: unknown; isError: boolean }
 
 export function attachReflection(events: ReflectionEvents, options: ReflectionOptions): ReflectionHandle {
   const now = options.now ?? Date.now
-  let ledger = emptyLedger(now(), '')
+  let ledger = emptyLedger(now(), '', null)
   let queued: string[] = []
   let batchEndsRun = false
 
@@ -106,31 +123,45 @@ export function attachReflection(events: ReflectionEvents, options: ReflectionOp
     const end: ToolEnd = { toolName: event.toolName, result: event.result, isError: event.isError === true }
     if (endsRun(end)) batchEndsRun = true
     const candidates = record(end)
-    if (candidates.length === 0 || ledger.fired >= MAX_REFLECTIONS_PER_REQUEST) return
     const reflectionInAction = options.reflectionInAction()
+    let list: TodoList | null | undefined
+    const readList = (): TodoList | null => (list === undefined ? (list = readTodosOrNull()) : list)
+    if (reflectionInAction && ledger.openSeen !== null) {
+      const closedNow = trackClosed(ledger, readList())
+      if (closedNow.length > 0) {
+        // A closed item is an outcome this request recorded, even when the
+        // writer cleared the list it was on, and it outranks the other checks.
+        ledger.firedNoOutcome = true
+        if (!ledger.firedCompletion) candidates.unshift({ kind: 'completion', items: closedNow })
+      }
+    }
+    if (candidates.length === 0 || ledger.fired >= MAX_REFLECTIONS_PER_REQUEST) return
     const obsessiveTodo = options.obsessiveTodo()
     const enabled = candidates.filter((candidate) => {
       if (candidate.kind === 'repeated-failure') return reflectionInAction && !ledger.firedFailure
+      if (candidate.kind === 'completion') return reflectionInAction
       if (candidate.kind === 'delivery') return obsessiveTodo && !ledger.firedDelivery
       return obsessiveTodo && !ledger.firedNoOutcome
     })
     if (enabled.length === 0) return
-    const list = readTodosOrNull()
-    const open = openTodos(list?.todos ?? [])
+    const open = openTodos(readList()?.todos ?? [])
     const trigger = enabled.find((candidate) => {
       if (candidate.kind === 'delivery') return open.length > 0
       if (candidate.kind === 'repeated-failure') return true
+      if (candidate.kind === 'completion') return true
       // A clear also stamps the store, so only a list with items counts as an
       // outcome written this request; once seen, later calls skip the read.
-      if (list?.updatedAt != null && list.updatedAt >= ledger.startedAt && list.todos.length > 0) {
+      const current = readList()
+      if (current?.updatedAt != null && current.updatedAt >= ledger.startedAt && current.todos.length > 0) {
         ledger.firedNoOutcome = true
         return false
       }
-      return list !== null
+      return current !== null
     })
     if (trigger === undefined) return
     if (trigger.kind === 'delivery') ledger.firedDelivery = true
     else if (trigger.kind === 'repeated-failure') ledger.firedFailure = true
+    else if (trigger.kind === 'completion') ledger.firedCompletion = true
     else ledger.firedNoOutcome = true
     ledger.fired += 1
     queued.push(renderReflection(trigger, ledger, { openTodos: open, running: options.runningWork() }))
@@ -174,7 +205,11 @@ export function attachReflection(events: ReflectionEvents, options: ReflectionOp
 
   return {
     reset: (request) => {
-      ledger = emptyLedger(now(), request === undefined ? '' : excerpt(request, MAX_REQUEST_CHARS))
+      ledger = emptyLedger(
+        now(),
+        request === undefined ? '' : excerpt(request, MAX_REQUEST_CHARS),
+        options.reflectionInAction() ? openItems(readTodosOrNull()) : null,
+      )
     },
     dispose: unsubscribe,
   }
@@ -223,6 +258,20 @@ function framing(trigger: Trigger, hasOpen: boolean): { moment: string; check: s
         check: 'what would have to be different for the next attempt to work?',
         move: ['Move: change the approach, or ask for what is missing. Do not retry it unchanged.'],
       }
+    case 'completion': {
+      const items = trigger.items.map((item) => `"${excerpt(item, MAX_TODO_CHARS)}"`).join(', ')
+      return {
+        moment: `You closed ${items}.`,
+        check: 'does what happened make it true for the requester, or only for you?',
+        move: [
+          'Move:',
+          '- It does: carry on with your reply.',
+          '- It does not: reopen it with todo_write and take the next step now.',
+          '- Something you cannot clear blocks it: reopen it and name the blocker in your reply.',
+          '- You cancelled it because the requester called it off: carry on; do not reopen it.',
+        ],
+      }
+    }
     case 'delivery':
       return {
         moment: 'You delivered output while todo items are still open.',
@@ -248,9 +297,11 @@ function framing(trigger: Trigger, hasOpen: boolean): { moment: string; check: s
   }
 }
 
-function emptyLedger(startedAt: number, request: string): Ledger {
+function emptyLedger(startedAt: number, request: string, openSeen: Map<string, string> | null): Ledger {
   return {
     request,
+    openSeen,
+    closed: new Map(),
     toolCalls: 0,
     workCalls: 0,
     startedAt,
@@ -261,8 +312,34 @@ function emptyLedger(startedAt: number, request: string): Ledger {
     fired: 0,
     firedDelivery: false,
     firedFailure: false,
+    firedCompletion: false,
     firedNoOutcome: false,
   }
+}
+
+function todoKey(todo: Todo): string {
+  return todo.id ?? todo.content
+}
+
+function openItems(list: TodoList | null): Map<string, string> | null {
+  if (list === null) return null
+  return new Map(openTodos(list.todos).map((todo) => [todoKey(todo), todo.content]))
+}
+
+// Moves items that were open and no longer are into `closed`, adds newly
+// open ones to `openSeen`, and returns the contents closed since the last read.
+function trackClosed(ledger: Ledger, list: TodoList | null): string[] {
+  const openNow = openItems(list)
+  if (ledger.openSeen === null || openNow === null) return []
+  const closedNow: string[] = []
+  for (const [key, content] of ledger.openSeen) {
+    if (openNow.has(key)) continue
+    ledger.openSeen.delete(key)
+    ledger.closed.set(key, content)
+    closedNow.push(content)
+  }
+  for (const [key, content] of openNow) ledger.openSeen.set(key, content)
+  return closedNow
 }
 
 function openTodos(todos: readonly Todo[]): Todo[] {
