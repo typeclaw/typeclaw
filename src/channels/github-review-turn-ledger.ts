@@ -7,6 +7,7 @@
 // turn start, so a claim must be backed by an action in the SAME turn.
 
 import type { BackgroundObligationRef } from './background-obligations'
+import { clearUnpostedReviewerVerdicts } from './github-reviewer-runs'
 import type { InboundRef } from './inbound-journal'
 
 export type ReviewResultCoverage = {
@@ -164,6 +165,7 @@ export async function recordReview(
 }
 
 export async function recordVerifiedDismissal(args: VerifiedDismissal): Promise<void> {
+  clearUnpostedReviewerVerdicts({ repo: args.workspace, pullRequest: args.prNumber })
   if (reviewObserver !== null) {
     try {
       reviewObserver({
@@ -194,6 +196,7 @@ export async function recordReviewOutput(
     state: ReviewOutputState
   } & ReviewResultCoverage,
 ): Promise<void> {
+  clearUnpostedReviewerVerdicts({ repo: args.workspace, pullRequest: args.prNumber })
   if (reviewOutputObserver === null) return
   try {
     await reviewOutputObserver(args)

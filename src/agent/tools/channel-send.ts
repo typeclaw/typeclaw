@@ -2,7 +2,7 @@ import { defineTool } from '@earendil-works/pi-coding-agent'
 import { Type } from 'typebox'
 
 import type { BackgroundObligationRef } from '@/channels/background-obligations'
-import { checkFalseReceipt } from '@/channels/github-false-receipt'
+import { checkFalseReceipt, checkUnpostedReviewerVerdict } from '@/channels/github-false-receipt'
 import { evaluateRereviewGuard } from '@/channels/github-rereview-guard'
 import { recordResolvedThread } from '@/channels/github-review-turn-ledger'
 import type { InboundRef } from '@/channels/inbound-journal'
@@ -242,6 +242,21 @@ export function createChannelSendTool({
         }
       }
       const falseReceiptNotice = falseReceipt.kind === 'warn' ? falseReceipt.notice : null
+
+      const unpostedVerdict = checkUnpostedReviewerVerdict({
+        sessionId,
+        adapter,
+        workspace,
+        chat,
+        continueAfterReply: false,
+      })
+      if (unpostedVerdict !== null) {
+        logger.warn(formatChannelToolFailure('channel_send', unpostedVerdict))
+        return {
+          content: [{ type: 'text' as const, text: `channel_send denied: ${unpostedVerdict}` }],
+          details: { ok: false, error: unpostedVerdict },
+        }
+      }
 
       // Re-review stranding guard (mirrors channel_reply): block a thread
       // close-out / verdict ack while the bot still holds its own

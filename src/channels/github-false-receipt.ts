@@ -1,5 +1,6 @@
 import { classifyReviewClaim } from './github-review-claim'
 import { hasResolvedThread, hasReview } from './github-review-turn-ledger'
+import { takeUnpostedReviewerVerdict, type UnpostedReviewerVerdict } from './github-reviewer-runs'
 
 // Decides whether a github PR reply is a false receipt: prose that CLAIMS a
 // formal verdict / thread close-out the agent never actually performed this turn.
@@ -64,6 +65,39 @@ function prNumberFromChat(chat: string): number | null {
   if (m === null) return null
   const n = Number(m[1])
   return Number.isSafeInteger(n) && n > 0 ? n : null
+}
+
+// A decisive reviewer verdict this session has not posted is owed as a formal
+// review whatever a terminal reply says; a comment carries no review state.
+// Only the reply tools call this: they hand the refusal back to the agent, so
+// consuming the one-shot verdict here always reaches the model.
+export function checkUnpostedReviewerVerdict(input: {
+  sessionId: string
+  adapter: string
+  workspace: string
+  chat: string
+  continueAfterReply: boolean
+}): string | null {
+  if (input.adapter !== 'github' || input.continueAfterReply) return null
+  const prNumber = prNumberFromChat(input.chat)
+  if (prNumber === null) return null
+  const unposted = takeUnpostedReviewerVerdict({
+    sessionId: input.sessionId,
+    repo: input.workspace,
+    pullRequest: prNumber,
+  })
+  return unposted === undefined ? null : unpostedVerdictReason(unposted)
+}
+
+function unpostedVerdictReason({ verdict, headSha }: UnpostedReviewerVerdict): string {
+  const event = verdict === 'approve' ? 'APPROVE' : 'REQUEST_CHANGES'
+  return (
+    `The \`reviewer\` subagent returned \`${verdict}\` for head ${headSha} of this PR and no formal review has landed since. ` +
+    'A comment carries no review state, so the PR would stay awaiting review. ' +
+    `Post the verdict with \`post_github_review\` (event: ${event}, head_sha: ${headSha}) first` +
+    (verdict === 'approve' ? ', or as COMMENT when PR approval is disabled for this agent' : '') +
+    '. If `post_github_review` refuses it, send this reply again and say why the verdict could not be posted.'
+  )
 }
 
 const APPROVE_REASON =

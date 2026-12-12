@@ -3,7 +3,7 @@ import { Type } from 'typebox'
 
 import type { BackgroundObligationRef } from '@/channels/background-obligations'
 import { checkCompletionClaim } from '@/channels/completion-claim'
-import { checkFalseReceipt } from '@/channels/github-false-receipt'
+import { checkFalseReceipt, checkUnpostedReviewerVerdict } from '@/channels/github-false-receipt'
 import { evaluateRereviewGuard } from '@/channels/github-rereview-guard'
 import type { InboundRef } from '@/channels/inbound-journal'
 import {
@@ -212,6 +212,21 @@ export function createChannelReplyTool({
         }
       }
       const falseReceiptNotice = falseReceipt.kind === 'warn' ? falseReceipt.notice : null
+
+      const unpostedVerdict = checkUnpostedReviewerVerdict({
+        sessionId,
+        adapter: origin.adapter,
+        workspace: origin.workspace,
+        chat: origin.chat,
+        continueAfterReply: keepTurnAlive,
+      })
+      if (unpostedVerdict !== null) {
+        logger.warn(formatChannelToolFailure('channel_reply', unpostedVerdict))
+        return {
+          content: [{ type: 'text' as const, text: `channel_reply denied: ${unpostedVerdict}` }],
+          details: { ok: false, error: unpostedVerdict },
+        }
+      }
 
       const completionClaim = checkCompletionClaim({
         text,
