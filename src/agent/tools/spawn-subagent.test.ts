@@ -16,7 +16,11 @@ import {
   promoteGithubReviewRound,
   registerGithubReviewRound,
 } from '@/channels/github-review-verdict-coordinator'
-import { __resetReviewerRunsForTest, hasReviewerRun } from '@/channels/github-reviewer-runs'
+import {
+  __resetReviewerRunsForTest,
+  hasReviewerRun,
+  takeUnpostedReviewerVerdict,
+} from '@/channels/github-reviewer-runs'
 import type { PermissionService } from '@/permissions'
 import { createStream } from '@/stream'
 
@@ -2284,6 +2288,23 @@ describe('spawn_subagent reviewer runs', () => {
 
     expect(hasReviewerRun({ repo: 'acme/widgets', pullRequest: 42, headSha: 'a'.repeat(40) })).toBe(true)
     expect(hasReviewerRun({ repo: 'acme/widgets', pullRequest: 42, headSha: 'c'.repeat(40) })).toBe(false)
+  })
+
+  test.each([
+    ['approve', { verdict: 'approve', headSha: 'a'.repeat(40) }],
+    ['request-changes', { verdict: 'request-changes', headSha: 'a'.repeat(40) }],
+    ['comment', undefined],
+  ] as const)('a reviewer verdict of %s leaves %p owed to the spawning session', async (verdict, owed) => {
+    await runReviewerToCompletion(
+      emittingSession(() => ({
+        type: 'message_end',
+        message: { content: `<review><summary>ok</summary><verdict>${verdict}</verdict></review>` },
+      })),
+    )
+
+    expect(takeUnpostedReviewerVerdict({ sessionId: 'ses_parent', repo: 'acme/widgets', pullRequest: 42 })).toEqual(
+      owed,
+    )
   })
 
   test('a real verdict counts when a finding quotes other verdict markup', async () => {

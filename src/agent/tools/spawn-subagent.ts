@@ -5,7 +5,7 @@ import { Type } from 'typebox'
 
 import { githubReviewerWorkKey } from '@/channels/github-repo'
 import { githubReviewChecks, type ReviewerSettlement } from '@/channels/github-review-check'
-import { recordReviewerRun } from '@/channels/github-reviewer-runs'
+import { recordReviewerRun, recordUnpostedReviewerVerdict } from '@/channels/github-reviewer-runs'
 import type { ChannelRouter } from '@/channels/router'
 import type { PermissionService } from '@/permissions'
 import type { Stream } from '@/stream'
@@ -470,12 +470,18 @@ export function createSpawnSubagentTool(options: CreateSpawnSubagentToolOptions)
           void (async () => {
             const cancelAccepted = abortAttempt !== undefined && (await abortAttempt)
             const settlement = reviewerSettlement(c, won, cancelAccepted, liveRegistry, taskId)
-            if (settlement.kind === 'ok' && reviewerReachedVerdict(c.finalMessage)) {
+            const verdict = settlement.kind === 'ok' ? reviewerVerdict(c.finalMessage) : null
+            if (verdict !== null) {
               recordReviewerRun({
                 repo: reviewIdentity.repo,
                 pullRequest: reviewIdentity.pull_request,
                 headSha: reviewIdentity.head_sha,
               })
+              recordUnpostedReviewerVerdict(
+                { sessionId: parentSessionId, repo: reviewIdentity.repo, pullRequest: reviewIdentity.pull_request },
+                verdict,
+                reviewIdentity.head_sha,
+              )
             }
             await githubReviewChecks.reviewerSettled(taskId, settlement)
           })()
@@ -666,9 +672,9 @@ function completionToFinalShape(
   }
 }
 
-function reviewerReachedVerdict(finalMessage: string | undefined): boolean {
+function reviewerVerdict(finalMessage: string | undefined): 'approve' | 'request-changes' | 'comment' | null {
   const verdict = [...(finalMessage ?? '').matchAll(/<verdict>([^<]*)<\/verdict>\s*<\/review>/g)].at(-1)?.[1]?.trim()
-  return verdict === 'approve' || verdict === 'request-changes' || verdict === 'comment'
+  return verdict === 'approve' || verdict === 'request-changes' || verdict === 'comment' ? verdict : null
 }
 
 const REVIEW_CANCELLED: ReviewerSettlement = { kind: 'cancelled', reason: 'the review was cancelled' }

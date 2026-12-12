@@ -53,7 +53,8 @@ export function renderPrVerdictStandDownReminder(args: { prNumber: number; verdi
     return (
       `<system-reminder>\n` +
       `The blocking review for PR #${args.prNumber} is verified as DISMISSED. Do not submit another formal verdict ` +
-      `unless fresh evidence warrants one. This does not discharge the inline review-thread obligation: send exactly ` +
+      `this turn unless fresh evidence warrants one. A later review request or a new \`reviewer\` verdict is fresh ` +
+      `evidence: post that verdict with \`post_github_review\`. This does not discharge the inline review-thread obligation: send exactly ` +
       `one participant-facing close-out, resolving with a short substantive acknowledgement if addressed or leaving ` +
       `it open with the specific technical reason it remains. Do not describe review rounds, carriers, sessions, ` +
       `verdict registration, or sticky review state.\n` +
