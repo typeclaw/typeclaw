@@ -2283,6 +2283,76 @@ describe('github-cli-auth plugin — review verdict lease is released on a tool.
     expect(second).toMatchObject({ block: true })
   })
 
+  test('a numbered gh pr review whose repo comes from the GitHub session still blocks a concurrent duplicate', async () => {
+    process.env.GH_TOKEN = 'ghs_seeded'
+    stubGithubFetch()
+    const hook = await hookFor(tokenResolver('ghs_minted'))
+    const sessionReview = (callId: string): ToolBeforeEvent => ({
+      ...githubOriginBashEvent('gh pr review 5 --approve', 'acme/widgets'),
+      callId,
+    })
+
+    // given: an allowed review whose repo the runtime injects via GH_REPO
+    const first = sessionReview('call-1')
+    expect(await hook(first, hookCtx)).toBeUndefined()
+    expect(first.args[TYPECLAW_INTERNAL_BASH_ENV]).toEqual({ GH_TOKEN: 'ghs_minted', GH_REPO: 'acme/widgets' })
+
+    // when: the same review is submitted again while the first is in flight
+    const second = await hook(sessionReview('call-2'), hookCtx)
+
+    // then: the duplicate-verdict guard recognizes the same PR and blocks it
+    expect(second).toMatchObject({ block: true })
+  })
+
+  test('a numeric --body value is not read as the PR a fallback-repo review targets', async () => {
+    process.env.GH_TOKEN = 'ghs_seeded'
+    stubGithubFetch()
+    const hook = await hookFor(tokenResolver('ghs_minted'))
+    const sessionReview = (command: string, callId: string): ToolBeforeEvent => ({
+      ...githubOriginBashEvent(command, 'acme/widgets'),
+      callId,
+    })
+
+    // given: an in-flight approval of #5 whose body is the number 12
+    expect(await hook(sessionReview('gh pr review --approve --body 12 5', 'call-1'), hookCtx)).toBeUndefined()
+
+    // when/then: a normal review of #5 conflicts with it, and one of #12 does not
+    expect(await hook(sessionReview('gh pr review 5 --approve', 'call-2'), hookCtx)).toMatchObject({ block: true })
+    expect(await hook(sessionReview('gh pr review 12 --approve', 'call-3'), hookCtx)).toBeUndefined()
+  })
+
+  test('a numbered gh pr review whose repo comes from the cwd checkout still blocks a concurrent duplicate', async () => {
+    process.env.GH_TOKEN = 'ghs_seeded'
+    stubGithubFetch()
+    const agentDir = realpathSync(mkdtempSync(join(tmpdir(), 'review-cwd-agent-')))
+    try {
+      const repoDir = join(agentDir, 'checkout')
+      mkdirSync(repoDir)
+      spawnSync('git', ['init', '-q'], { timeout: 30_000, cwd: repoDir })
+      spawnSync('git', ['remote', 'add', 'origin', 'https://github.com/acme/widgets.git'], {
+        timeout: 30_000,
+        cwd: repoDir,
+      })
+      const hook = await hookFor(tokenResolver('ghs_minted'), true, { agentDir })
+      const checkoutReview = (callId: string): ToolBeforeEvent => {
+        const event = reviewBashEvent('gh pr review 5 --approve', callId)
+        event.args.cwd = 'checkout'
+        applyBashCwd(event.args)
+        return event
+      }
+
+      // given: an allowed review whose repo comes from the checkout cwd names
+      const first = checkoutReview('call-1')
+      expect(await hook(first, hookCtx)).toBeUndefined()
+      expect(first.args[TYPECLAW_INTERNAL_BASH_ENV]).toEqual({ GH_TOKEN: 'ghs_minted', GH_REPO: 'acme/widgets' })
+
+      // when/then: a same-PR duplicate from the same checkout is blocked
+      expect(await hook(checkoutReview('call-2'), hookCtx)).toMatchObject({ block: true })
+    } finally {
+      rmSync(agentDir, { recursive: true, force: true })
+    }
+  })
+
   test('blocks a non-carrier round verdict before token minting or GitHub reads', async () => {
     process.env.GH_TOKEN = 'ghs_seeded'
     let tokenCalls = 0
