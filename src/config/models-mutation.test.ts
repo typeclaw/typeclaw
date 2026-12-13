@@ -117,6 +117,18 @@ describe('setProfile', () => {
     expect((await readModels()).fast).toBe('fireworks/accounts/fireworks/routers/kimi-k2p6-turbo')
   })
 
+  test('sets a profile on a config without models, keeping the implicit chat default', async () => {
+    // given: typeclaw.json with the classifier flag and no models block
+    await writeFile(join(root, 'typeclaw.json'), JSON.stringify({ experimental: { classifier: true } }))
+
+    // when
+    const result = setProfile(root, 'classifier', 'typesafe/jev-latest', { force: true })
+
+    // then
+    expect(result.ok).toBe(true)
+    expect(await readModels()).toEqual({ default: 'openai/gpt-5.4-nano', classifier: 'typesafe/jev-latest' })
+  })
+
   test('refuses unknown model refs', () => {
     const result = setProfile(root, 'default', 'mystery/model')
     expect(result.ok).toBe(false)
