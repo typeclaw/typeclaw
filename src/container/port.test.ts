@@ -11,6 +11,7 @@ import {
   isPortAllocatedError,
   parseDockerPortOutput,
   resolveHostPort,
+  resolveMappedHostPort,
   resolveTuiToken,
 } from './port'
 import type { DockerExec } from './shared'
@@ -222,6 +223,29 @@ describe('resolveHostPort', () => {
     await resolveHostPort({ cwd: folder, exec, retryMs: 0 })
 
     expect(calls[0]!.args[1]).toBe('shadowclaw')
+  })
+})
+
+describe('resolveMappedHostPort', () => {
+  test('returns the host port Docker maps for the running container', async () => {
+    const { exec } = fakeExec(() => ({ exitCode: 0, stdout: '0.0.0.0:51234\n', stderr: '' }))
+    const folder = join(root, 'coder')
+    await mkdir(folder)
+
+    expect(await resolveMappedHostPort({ cwd: folder, exec, retryMs: 0 })).toBe(51234)
+  })
+
+  test('returns null instead of guessing the configured port when Docker has no mapping', async () => {
+    // given: the container does not exist yet, while another agent may hold the default port
+    const { exec } = fakeExec(() => ({ exitCode: 1, stdout: '', stderr: 'No such container' }))
+    const folder = join(root, 'coder')
+    await mkdir(folder)
+
+    // when
+    const port = await resolveMappedHostPort({ cwd: folder, exec, retryMs: 0 })
+
+    // then
+    expect(port).toBeNull()
   })
 })
 

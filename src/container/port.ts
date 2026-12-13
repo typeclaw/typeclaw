@@ -86,6 +86,18 @@ export type ResolveHostPortOptions = {
 // pre-fix container that doesn't expose CONTAINER_PORT internally), we fall
 // back to the config's `port` field as a best-effort guess.
 export async function resolveHostPort(options: ResolveHostPortOptions): Promise<number> {
+  const port = await resolveMappedHostPort(options)
+  if (port !== null) return port
+  if (options.fallbackPort !== undefined) return options.fallbackPort
+  return loadConfigSync(options.cwd).port
+}
+
+// Docker's mapping only, or null. The hostd portbroker dials this: a guessed
+// configured port can belong to another agent's container while this one is
+// still building, and that container's token rejection reads as fatal auth.
+export async function resolveMappedHostPort(
+  options: Omit<ResolveHostPortOptions, 'fallbackPort'>,
+): Promise<number | null> {
   const exec = options.exec ?? defaultDockerExec
   const containerName = containerNameFromCwd(options.cwd)
   const retryMs = options.retryMs ?? 1500
@@ -95,12 +107,9 @@ export async function resolveHostPort(options: ResolveHostPortOptions): Promise<
   while (true) {
     const port = await queryDockerHostPort(exec, containerName)
     if (port !== null) return port
-    if (Date.now() >= deadline) break
+    if (Date.now() >= deadline) return null
     await sleep(intervalMs)
   }
-
-  if (options.fallbackPort !== undefined) return options.fallbackPort
-  return loadConfigSync(options.cwd).port
 }
 
 export async function resolveTuiToken(options: { cwd: string; exec?: DockerExec }): Promise<string | null> {
