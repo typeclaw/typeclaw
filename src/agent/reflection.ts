@@ -318,12 +318,13 @@ function framing(trigger: Trigger, hasOpen: boolean): { moment: string; check: s
       const items = quoteItems(trigger.items)
       return {
         moment: `You closed ${items}.`,
-        check: 'does what happened make it true for the requester, or only for you?',
+        check:
+          'is the outcome this item names true in the world now (published, sent, posted, fixed), or does only the reply that delivers it remain? Partial progress, a hand-off, or waiting on someone else does not make it true.',
         move: [
           'Move:',
-          '- It does: carry on with your reply.',
-          '- It does not: reopen it with todo_write and take the next step now.',
-          '- Something you cannot clear blocks it: reopen it and name the blocker in your reply.',
+          '- It is true, or only the reply that delivers it remains: carry on with that reply.',
+          '- It is not, and you can take the next step: reopen it with todo_write and take that step now.',
+          '- It is not, and only someone else can move it: reopen it with todo_write, naming what it waits on, then reply.',
           '- You cancelled it because the requester called it off: carry on; do not reopen it.',
         ],
       }
