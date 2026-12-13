@@ -477,6 +477,34 @@ describe('attachReflection: feedback check on the next request (reflectionInActi
     expect(feedback).toContain('channel_reply "감사 메일 보냈어"')
   })
 
+  test('quotes the delivery before a skip_response, which says nothing', () => {
+    const { tool, store, handle } = attached(onlyReflection)
+
+    handle.reset('PR #12 리뷰해줘')
+    tool('post_github_review', ok({ ok: true, state: 'CHANGES_REQUESTED' }))
+    store.list = { todos: [closed('PR #12 리뷰 제출')], updatedAt: 2000 }
+    tool('todo_write', ok())
+    tool('skip_response', ok())
+
+    const feedback = handle.reset('다시 봐줘')
+
+    expect(feedback).toContain('You last delivered: post_github_review (CHANGES_REQUESTED).')
+  })
+
+  test('names no delivery when the request only skipped', () => {
+    const { tool, store, handle } = attached(onlyReflection)
+
+    handle.reset('first')
+    store.list = { todos: [closed('PR #12 리뷰 제출')], updatedAt: 2000 }
+    tool('todo_write', ok())
+    tool('skip_response', ok())
+
+    const feedback = handle.reset('second')
+
+    expect(feedback).toContain('"PR #12 리뷰 제출"')
+    expect(feedback).not.toContain('You last delivered')
+  })
+
   test('in the TUI the final plain-text answer counts as what was said', () => {
     const listeners: Array<(event: unknown) => void> = []
     const store: { list: TodoList } = { list: { todos: [{ content: 'Deploy', status: 'in_progress' }], updatedAt: 0 } }

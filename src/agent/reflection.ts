@@ -23,8 +23,9 @@ import { defuseRuntimeMarkers } from './tools/runtime-notice'
 // Feedback (`experimental.reflectionInAction`): the requester's next message is
 // the feedback on what was closed since their last one ("you only thanked
 // them?"). When items were closed, `reset` returns a check for the next
-// request's prompt: what was closed, what the agent last said, and whether this
-// message says it is not done yet. It rides the user prompt, so it costs no
+// request's prompt: what was closed, what the agent last said (a skip_response
+// says nothing, so the delivery before it is quoted), and whether this message
+// says it is not done yet. It rides the user prompt, so it costs no
 // extra call and does not count against the per-request budget.
 //   - delivery (`experimental.obsessiveTodo`): a review or message lands while
 //     todos are still open, so items whose outcome already holds get closed
@@ -232,7 +233,8 @@ export function attachReflection(events: ReflectionEvents, options: ReflectionOp
       ledger = emptyLedger(now(), request === undefined ? '' : excerpt(request, MAX_REQUEST_CHARS), openItems(list))
       if (resetOptions?.feedback === false || ledger.openSeen === null) return null
       const closed = [...previous.closed.values()]
-      return closed.length === 0 ? null : renderFeedback(closed, previous.delivered.at(-1))
+      const lastSaid = previous.delivered.findLast((delivery) => delivery !== 'skip_response')
+      return closed.length === 0 ? null : renderFeedback(closed, lastSaid)
     },
     dispose: unsubscribe,
   }
