@@ -1,3 +1,4 @@
+import { splitBashCwdPrefix } from '@/agent/bash-cwd'
 import { MAX_SUBAGENT_DEPTH, type SessionOrigin } from '@/agent/session-origin'
 import { getConfig } from '@/config'
 import { readCronJobRunStats } from '@/cron/run-stats'
@@ -109,9 +110,10 @@ type PushGrantOutcome = { kind: 'allow' } | { kind: 'deny'; reason: string } | {
 async function evaluatePushGrant(
   event: ToolBeforeEvent,
   ctx: Pick<PluginContext, 'agentDir' | 'github'>,
+  body: string | undefined,
 ): Promise<PushGrantOutcome> {
   const command = event.args.command
-  if (typeof command !== 'string' || !isPushOnlyGitExfilMatch(command)) return { kind: 'not-configured' }
+  if (typeof command !== 'string' || !isPushOnlyGitExfilMatch(body ?? command)) return { kind: 'not-configured' }
   const github = getConfig().channels?.github
   if (github === undefined || github.repos.length === 0) return { kind: 'not-configured' }
   if (!ctx.github.hasAppTokenResolver()) {
@@ -288,6 +290,14 @@ export default definePlugin({
               )
           if (gitRemotesConfigResult) return gitRemotesConfigResult
 
+          // Inspect the command, not shell-like words in a quoted directory.
+          // Keep the original event for Git's checkout-dependent grant and execution.
+          const cwd =
+            event.tool === 'bash' && typeof event.args.command === 'string'
+              ? splitBashCwdPrefix(event.args.command)
+              : null
+          const args = cwd === null ? event.args : { ...event.args, command: cwd.rest }
+
           // Taint-recording runs FIRST, independently of the gitExfil guard.
           // The gitRemoteTainted defense depends on it. We pass through
           // `permittedBypass` for actors who can skip gitExfil (via either the
@@ -296,7 +306,7 @@ export default definePlugin({
           // command will actually run, so its remote change must be remembered.
           recordGitRemoteTaintIfAny({
             tool: event.tool,
-            args: event.args,
+            args,
             sessionId: event.sessionId,
             permittedBypass: canBypass(GUARD_GIT_EXFIL_SEVERITY, SECURITY_PERMISSIONS.bypassGitExfil),
           })
@@ -307,7 +317,7 @@ export default definePlugin({
           )
             ? undefined
             : withPermissionHint(
-                checkGitRemoteTaintedGuard({ tool: event.tool, args: event.args, sessionId: event.sessionId }),
+                checkGitRemoteTaintedGuard({ tool: event.tool, args, sessionId: event.sessionId }),
                 SECURITY_PERMISSIONS.bypassGitRemoteTainted,
                 GUARD_GIT_REMOTE_TAINTED_SEVERITY,
               )
@@ -317,7 +327,7 @@ export default definePlugin({
             canBypass(GUARD_SECRET_EXFIL_BASH_SEVERITY, SECURITY_PERMISSIONS.bypassSecretExfilBash)
               ? undefined
               : withPermissionHint(
-                  checkSecretExfilBashGuard({ tool: event.tool, args: event.args }),
+                  checkSecretExfilBashGuard({ tool: event.tool, args }),
                   SECURITY_PERMISSIONS.bypassSecretExfilBash,
                   GUARD_SECRET_EXFIL_BASH_SEVERITY,
                 ),
@@ -327,12 +337,12 @@ export default definePlugin({
           const gitExfilResult = canBypass(GUARD_GIT_EXFIL_SEVERITY, SECURITY_PERMISSIONS.bypassGitExfil)
             ? undefined
             : withPermissionHint(
-                checkGitExfilGuard({ tool: event.tool, args: event.args, sessionId: event.sessionId }),
+                checkGitExfilGuard({ tool: event.tool, args, sessionId: event.sessionId }),
                 SECURITY_PERMISSIONS.bypassGitExfil,
                 GUARD_GIT_EXFIL_SEVERITY,
               )
           if (gitExfilResult) {
-            const pushGrant = await evaluatePushGrant(event, ctx)
+            const pushGrant = await evaluatePushGrant(event, ctx, cwd?.rest)
             if (pushGrant.kind !== 'allow') return withPushGrantHint(gitExfilResult, pushGrant)
           }
 
@@ -393,7 +403,7 @@ export default definePlugin({
           )
             ? undefined
             : withPermissionHint(
-                checkSystemPromptLeakGuard({ tool: event.tool, args: event.args }),
+                checkSystemPromptLeakGuard({ tool: event.tool, args }),
                 SECURITY_PERMISSIONS.bypassSystemPromptLeak,
                 GUARD_SYSTEM_PROMPT_LEAK_SEVERITY,
               )
@@ -405,7 +415,7 @@ export default definePlugin({
           )
             ? undefined
             : withPermissionHint(
-                checkOutboundSecretGuard({ tool: event.tool, args: event.args }),
+                checkOutboundSecretGuard({ tool: event.tool, args }),
                 SECURITY_PERMISSIONS.bypassOutboundSecret,
                 GUARD_OUTBOUND_SECRET_SEVERITY,
               )

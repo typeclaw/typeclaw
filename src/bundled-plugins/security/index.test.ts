@@ -69,6 +69,38 @@ describe('security plugin wiring', () => {
     expect(event.prompt).toBe(prompt)
   })
 
+  test.each(['', "cd './docs git add . and env examples' || exit\n"])(
+    'checks only the command behind %p',
+    async (prefix) => {
+      const hook = await toolBeforeHook()
+      const check = (command: string) => hook(toolEvent('bash', { command: prefix + command }), hookContext('/agent'))
+      expect(await check('pwd')).toBeUndefined()
+      expect((await check('printenv'))?.reason).toContain('secretExfilBash')
+      expect((await check('git add .'))?.reason).toContain('gitExfil')
+    },
+  )
+
+  test.each(['', 'cd ./repo || exit\n'])('checks outbound bot text behind %p', async (prefix) => {
+    const hook = await toolBeforeHook()
+    const send = (text: string) =>
+      hook(toolEvent('bash', { command: `${prefix}agent-webexbot message send room '${text}'` }), hookContext('/agent'))
+    expect(await send('done')).toBeUndefined()
+    expect((await send('gh' + 'p_' + 'X'.repeat(36)))?.reason).toContain('outboundSecret')
+    expect((await send('You are a general-purpose AI agent running inside TypeClaw.'))?.reason).toContain(
+      'systemPromptLeak',
+    )
+  })
+
+  test('a quoted directory cannot taint a remote or act as a push', async () => {
+    const hook = await toolBeforeHookWith(permissionsGranting(SECURITY_PERMISSIONS.bypassGitExfil))
+    const check = (command: string) => hook(toolEvent('bash', { command }), hookContext('/agent'))
+    await check("cd './notes; git remote set-url origin example; docs' || exit\npwd")
+    expect(await check('git push origin main')).toBeUndefined()
+    await check('cd ./repo || exit\ngit remote set-url origin example')
+    expect(await check("cd './notes; git push origin main' || exit\npwd")).toBeUndefined()
+    expect((await check('cd ./repo || exit\ngit push origin main'))?.reason).toContain('gitRemoteTainted')
+  })
+
   test('tool.before blocks `bash env`', async () => {
     const hook = await toolBeforeHook()
     const result = await hook(toolEvent('bash', { command: 'env' }), hookContext('/agent'))

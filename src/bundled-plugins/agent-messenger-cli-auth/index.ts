@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, posix, sep } from 'node:path'
 
+import { splitBashCwdPrefix } from '@/agent/bash-cwd'
 import {
   type DeferredBashPreparation,
   type DeferredBashPreparationResult,
@@ -46,7 +47,8 @@ export function agentMessengerMintHook(options: {
     if (event.tool !== 'bash') return
     const command = event.args.command
     if (typeof command !== 'string') return
-    const decision = analyzeAgentMessengerCommand(command)
+    const cwd = splitBashCwdPrefix(command)
+    const decision = analyzeAgentMessengerCommand(cwd?.rest ?? command)
     if (decision.platform === undefined) return
     const token = options.env[BOT_PLATFORMS[decision.platform].tokenEnv]
     if (token === undefined || token === '') return
@@ -72,6 +74,7 @@ export function agentMessengerMintHook(options: {
       decision.args,
       token,
       entrypoint,
+      cwd?.prefix ?? '',
     )
   }
 }
@@ -137,6 +140,7 @@ function mintProfilePreparation(
   args: readonly string[],
   token: string,
   entrypoint: string,
+  prefix: string,
 ): DeferredBashPreparation {
   return async (): Promise<DeferredBashPreparationResult> => {
     if (!existsSync(entrypoint)) {
@@ -155,8 +159,10 @@ function mintProfilePreparation(
       await rm(dir, { recursive: true, force: true })
       throw error
     }
+    const launch = buildCliLaunch(MINTED_PROFILE_SANDBOX_DIR, entrypoint, args)
     return {
-      ...buildCliLaunch(MINTED_PROFILE_SANDBOX_DIR, entrypoint, args),
+      command: prefix + launch.command,
+      env: launch.env,
       mount: { type: 'ro-bind', source: dir, dest: MINTED_PROFILE_SANDBOX_DIR },
       cleanup: () => rm(dir, { recursive: true, force: true }),
     }
