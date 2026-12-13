@@ -321,6 +321,58 @@ describe('attachReflection: completion check (reflectionInAction)', () => {
     expect(delivered[0]).toContain('"메일 확인"')
   })
 
+  test('quotes the request the item was opened in, not the message that arrived since', () => {
+    const { tool, delivered, store, handle } = attached({ ...onlyReflection, todos: [] })
+
+    handle.reset('새 글 발행해줘')
+    store.list = { todos: [{ content: '새 글 발행', status: 'in_progress' }], updatedAt: 2000 }
+    tool('todo_write', ok())
+    handle.reset('원고 다시 제출할게', { feedback: false })
+    store.list = { todos: [], updatedAt: 3000 }
+    tool('todo_write', ok())
+
+    expect(delivered).toHaveLength(1)
+    expect(delivered[0]).toContain('Asked: "새 글 발행해줘"')
+    expect(delivered[0]).not.toContain('원고 다시 제출할게')
+  })
+
+  test('items closed together keep the request each was opened in', () => {
+    const { tool, delivered, store, handle } = attached({ ...onlyReflection, todos: [] })
+
+    handle.reset('PR #12 리뷰해줘')
+    store.list = { todos: [{ content: 'PR #12 리뷰 제출', status: 'in_progress' }], updatedAt: 2000 }
+    tool('todo_write', ok())
+    handle.reset('릴리스 노트 올려줘')
+    store.list = {
+      todos: [
+        { content: 'PR #12 리뷰 제출', status: 'in_progress' },
+        { content: '릴리스 노트 게시', status: 'in_progress' },
+      ],
+      updatedAt: 3000,
+    }
+    tool('todo_write', ok())
+    store.list = { todos: [], updatedAt: 4000 }
+    tool('todo_write', ok())
+
+    expect(delivered).toHaveLength(1)
+    expect(delivered[0]).toContain('Asked for "PR #12 리뷰 제출": "PR #12 리뷰해줘"')
+    expect(delivered[0]).toContain('Asked for "릴리스 노트 게시": "릴리스 노트 올려줘"')
+  })
+
+  test('an item already open when the ledger started takes the current request, not the first one seen', () => {
+    const { tool, delivered, store, handle } = attached(onlyReflection)
+
+    handle.reset('Thanks')
+    tool('read', ok())
+    handle.reset('PR #12 아직이야?')
+    store.list = { todos: [], updatedAt: 2000 }
+    tool('todo_write', ok())
+
+    expect(delivered).toHaveLength(1)
+    expect(delivered[0]).toContain('Asked: "PR #12 아직이야?"')
+    expect(delivered[0]).not.toContain('Thanks')
+  })
+
   test('items already completed when the request began do not count', () => {
     const { tool, delivered, handle } = attached({ ...onlyReflection, todos: [closed('Old work')] })
 
