@@ -19675,6 +19675,96 @@ describe('ChannelRouter continue_after_reply:true empty-stop recovery (phrase-in
     emptyStopAfterToolWork(session, id)
   }
 
+  test.each([true, false])('disengage leaves the current todo list paused (ack: %s)', async (ack) => {
+    const dir = await tempDir()
+    const { router, sessions } = makeRouter(dir)
+    const scope = resolveTodoScope({ kind: 'channel', ...KEY, participants: [] })!
+    router.registerOutbound('discord-bot', async () => ({ ok: true }))
+    await router.route(inbound({ text: ack ? '조용히 해' : 'Stop replying' }))
+    const session = sessions[0]!
+    session.onPrompt = async () => {
+      session.onPrompt = () => session.setAssistantText('NO_REPLY')
+      await writeTodos(dir, scope, [{ content: 'Check the draft', status: 'in_progress' }])
+      if (ack) {
+        await router.send({ ...KEY, text: '알겠어.' })
+        await session.agent.afterToolCall!(continueReplyContext('알겠어.'))
+      }
+      router.clearSticky(KEY)
+      emptyStopAfterToolWork(session)
+      session.emit({ type: 'message_end', message: assistantMessage('') })
+    }
+    await router.__testing!.flushDebounce(KEY)
+    expect(session.prompts).toHaveLength(1)
+    await router.route(inbound({ externalMessageId: 'next', text: 'hello', isBotMention: true }))
+    await router.__testing!.flushDebounce(KEY)
+    expect(session.prompts).toHaveLength(2)
+  })
+
+  test('a silent disengage discards a staged fallback and its question signal', async () => {
+    const { router, sessions } = makeRouter(await tempDir())
+    const sent: string[] = []
+    router.registerOutbound('discord-bot', async (msg) => {
+      sent.push(msg.text ?? '')
+      return { ok: true }
+    })
+    await router.route(inbound({ text: 'Why did the deployment fail on the staging cluster?' }))
+    const session = sessions[0]!
+    let attempts = 0
+    session.onPrompt = async () => {
+      attempts++
+      if (attempts <= 1 + MAX_WILLINGNESS_NUDGES) {
+        await continueReplyThenStrand(session, router, `Checking ${attempts}`, String(attempts))
+        if (attempts === 1 + MAX_WILLINGNESS_NUDGES) {
+          router.__testing!.injectContinuationReminder(KEY, 'continue your work')
+        }
+        return
+      }
+      router.clearSticky(KEY)
+      session.setAssistantText('NO_REPLY')
+    }
+    await router.__testing!.flushDebounce(KEY)
+    expect(attempts).toBe(2 + MAX_WILLINGNESS_NUDGES)
+    expect(sent).toHaveLength(1 + MAX_WILLINGNESS_NUDGES)
+    session.thinkingLevels.length = 0
+    session.onPrompt = () => session.setAssistantText('NO_REPLY')
+    await router.route(inbound({ text: 'How do I actually fix it properly now?' }))
+    await router.__testing!.flushDebounce(KEY)
+    expect(session.thinkingLevels).not.toContain('xhigh')
+  })
+
+  test('a cancellation wake editing one todo does not resume the other after disengage', async () => {
+    const dir = await tempDir()
+    const scope = resolveTodoScope({ kind: 'channel', ...KEY, participants: [] })!
+    const { router, sessions } = makeRouter(dir)
+    await router.route(inbound({ text: 'Stop replying' }))
+    const session = sessions[0]!
+    const pending = { content: 'Check the draft', status: 'pending' } as const
+    session.onPrompt = async () => {
+      await writeTodos(dir, scope, [{ content: 'Review', status: 'in_progress' }, pending])
+      router.clearSticky(KEY)
+      session.setAssistantText('NO_REPLY')
+      session.emit({ type: 'message_end', message: assistantMessage('NO_REPLY') })
+    }
+    await router.__testing!.flushDebounce(KEY)
+    session.onPrompt = async () => {
+      session.onPrompt = () => session.setAssistantText('NO_REPLY')
+      await writeTodos(dir, scope, [{ content: 'Review', status: 'cancelled' }, pending])
+      session.setAssistantText('NO_REPLY')
+      session.emit({ type: 'message_end', message: assistantMessage('NO_REPLY') })
+    }
+    await router.injectSubagentCompletionReminder({
+      parentSessionId: 'ses_fake_1',
+      taskId: 'bg_review',
+      subagent: 'reviewer',
+      ok: false,
+      error: 'cancelled: user requested silence',
+      durationMs: 1,
+    })
+    await router.__testing!.flushDebounce(KEY)
+    expect(session.prompts[1]).toContain('cancelled: user requested silence')
+    expect(session.prompts).toHaveLength(2)
+  })
+
   test('recovers a continue_after_reply:true ack whose phrasing is OUTSIDE the willingness table', async () => {
     const dir = await tempDir()
     const logs: string[] = []
