@@ -25,8 +25,11 @@ import { withConfigFileLockSync } from './config-file-lock'
 import {
   DEFAULT_MODEL_REF,
   KNOWN_PROVIDERS,
+  isChatModelRef,
+  isKnownClassifierRef,
   isKnownModelRef,
   isModelRef,
+  listKnownClassifierRefs,
   listKnownModelRefs,
   type KnownModelRef,
   type ModelRef,
@@ -35,7 +38,9 @@ import {
 
 const CONFIG_FILE = 'typeclaw.json'
 
-const knownModelRefs = listKnownModelRefs() as [KnownModelRef, ...KnownModelRef[]]
+// Chat and classifier refs together, for editor autocomplete; which profile
+// may hold which type is checked per profile by `refineProfileModelTypes`.
+const knownModelRefs = [...listKnownModelRefs(), ...listKnownClassifierRefs()] as [string, ...string[]]
 
 // T9 keypad: T=8, Y=9, P=7, E=3
 const DEFAULT_PORT = 8973
@@ -874,11 +879,40 @@ const PROFILE_THINKING_LEVEL_DEFAULTS = {
   deep: 'high',
 } satisfies Partial<Record<string, ThinkingLevel>>
 
+// The profile that holds classifier models (pi-ai `type: "classifier"`, used
+// only through `ModelRuntime.classify()`). Every other profile holds chat
+// models. A ref such as `openai/gpt-6-luna` names a classifier here and a chat
+// model anywhere else.
+export const CLASSIFIER_PROFILE = 'classifier'
+
+function refineProfileModelTypes(models: Record<string, ProfileEntry>, ctx: z.RefinementCtx): void {
+  for (const [profile, entry] of Object.entries(models)) {
+    for (const ref of entry.refs) {
+      if (profile === CLASSIFIER_PROFILE && !isKnownClassifierRef(ref)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [profile],
+          message: `"${ref}" is not a classifier model; models.classifier accepts ${listKnownClassifierRefs().join(', ')}`,
+        })
+      }
+      if (profile !== CLASSIFIER_PROFILE && !isChatModelRef(ref)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [profile],
+          message: `"${ref}" is a classifier model; use it only in models.classifier`,
+        })
+      }
+    }
+  }
+}
+
 export const modelsSchema = z
   .record(z.string().min(1), profileEntrySchema)
   .refine((m) => 'default' in m, { message: 'models.default is required' })
   // Fill only when unset, so an explicit level (including `off`) always wins.
   .transform((models): Models => withProfileThinkingDefaults(models) as Models)
+  // After the transform, so it only sees entries that parsed.
+  .superRefine(refineProfileModelTypes)
 
 function withProfileThinkingDefaults(models: Record<string, ProfileEntry>): Record<string, ProfileEntry> {
   let next: Record<string, ProfileEntry> | undefined
@@ -925,7 +959,8 @@ const modelOverrideSchema = z
     models: z
       .record(z.string().min(1), profileEntrySchema)
       .refine((m) => Object.keys(m).length > 0, { message: 'models must define at least one profile' })
-      .transform(withProfileThinkingDefaults),
+      .transform(withProfileThinkingDefaults)
+      .superRefine(refineProfileModelTypes),
   })
   .strict()
 
@@ -1026,12 +1061,14 @@ export const configSchema = z
     // what was asked, what it did, and what is open, and asks for one concrete
     // next step; it also checks the requester's next message against what the
     // previous request closed. Read at each tool result, so a reload applies to
-    // running sessions too.
+    // running sessions too. `classifier` makes the `models.classifier` profile
+    // available to classifier use cases; see `classifierStatus`.
     experimental: z
       .strictObject({
         obsessiveTodo: z.boolean().default(false),
         aggressiveMemory: z.boolean().default(false),
         reflectionInAction: z.boolean().default(false),
+        classifier: z.boolean().default(false),
       })
       .prefault({}),
   })
@@ -1163,7 +1200,8 @@ export type ResolvedProfile = {
 
 export function resolveProfile(models: Models, name: string | undefined): ResolvedProfile {
   const requested = name ?? 'default'
-  const entry = models[requested]
+  // Sessions are chat; the classifier profile never backs one.
+  const entry = requested === CLASSIFIER_PROFILE ? undefined : models[requested]
   if (entry !== undefined) {
     return {
       ref: entry.refs[0]!,
@@ -1329,6 +1367,19 @@ export const FIELD_EFFECTS: Record<string, FieldEffect> = {
   'experimental.obsessiveTodo': 'applied',
   'experimental.aggressiveMemory': 'restart-required',
   'experimental.reflectionInAction': 'applied',
+  'experimental.classifier': 'applied',
+}
+
+// Whether classifier use cases may run, and on which chain. Only the flag and a
+// `models.classifier` profile together enable it; a provider key alone never
+// does. `unset` is the operator mistake worth a warning: the flag is on but
+// there is no model to run.
+export type ClassifierStatus = { kind: 'disabled' } | { kind: 'unset' } | { kind: 'enabled'; refs: ModelRef[] }
+
+export function classifierStatus(cfg: Pick<Config, 'experimental'>, models: Models): ClassifierStatus {
+  if (!cfg.experimental.classifier) return { kind: 'disabled' }
+  const entry = models[CLASSIFIER_PROFILE]
+  return entry === undefined ? { kind: 'unset' } : { kind: 'enabled', refs: entry.refs }
 }
 
 // Stable JSON for value comparison. Fields are small JSON-shaped objects, so
