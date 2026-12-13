@@ -836,6 +836,7 @@ type QueuedInbound = {
 }
 
 type ObservedInbound = {
+  externalMessageId?: string
   text: string
   referenceContext?: InboundReferenceContext
   attachments?: readonly InboundAttachment[]
@@ -859,7 +860,8 @@ type ObservedInbound = {
   source: 'prefetch' | 'observed'
 }
 
-type TimedAttachment = { ts: number; attachment: InboundAttachment; current?: boolean }
+type TimedAttachment = { ts: number; messageIds: readonly string[]; attachment: InboundAttachment; current?: boolean }
+type AttachmentLookup = ChannelKey & { id: number; messageId?: string; ref?: string }
 
 type ChannelAgentSession = AgentSession & {
   getAbortReason?: () => string | undefined
@@ -1896,7 +1898,7 @@ export type ChannelRouter = {
   registerReviewSubmitter: (adapter: ChannelKey['adapter'], submitter: ReviewSubmitter) => void
   unregisterReviewSubmitter: (adapter: ChannelKey['adapter'], submitter: ReviewSubmitter) => void
   submitReview: (req: SubmitReviewRequest) => Promise<SubmitReviewResult>
-  lookupInboundAttachment: (args: ChannelKey & { id: number; ref?: string }) => InboundAttachment | null
+  lookupInboundAttachment: (args: AttachmentLookup) => InboundAttachment | null
   listInboundAttachmentIds: (args: ChannelKey) => readonly number[]
   // Stash refs from a channel_history fetch so prior-turn attachments stay
   // resolvable by their placeholder id. Called by the channel_history tool
@@ -3955,6 +3957,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     for (const item of seeded) {
       if (item.kind === 'message') {
         observed.push({
+          externalMessageId: item.message.externalMessageId,
           text: item.message.text,
           ...(item.message.referenceContext !== undefined ? { referenceContext: item.message.referenceContext } : {}),
           authorId: item.message.authorId,
@@ -7528,6 +7531,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
 
   const observe = (live: LiveSession, event: InboundMessage): void => {
     live.contextBuffer.push({
+      externalMessageId: event.externalMessageId,
       text: event.text,
       ...(event.referenceContext !== undefined ? { referenceContext: event.referenceContext } : {}),
       ...(event.attachments !== undefined && event.attachments.length > 0 ? { attachments: event.attachments } : {}),
@@ -8294,29 +8298,31 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     )
   }
 
-  const lookupInboundAttachment = (args: ChannelKey & { id: number; ref?: string }): InboundAttachment | null => {
+  const lookupInboundAttachment = (args: AttachmentLookup): InboundAttachment | null => {
     const live = liveSessions.get(channelKeyId(args))
     if (live === undefined) return null
-    const matches = (attachment: InboundAttachment) =>
-      attachment.id === args.id && (args.ref === undefined || attachment.ref === args.ref)
+    const matches = ({ attachment, messageIds }: TimedAttachment) =>
+      attachment.id === args.id &&
+      (args.messageId === undefined || messageIds.includes(args.messageId)) &&
+      (args.ref === undefined || attachment.ref === args.ref)
     // An actual attachment on the in-flight request wins. Observed scrollback
     // in that same prompt is NOT the current request's attachment.
     for (let i = live.currentTurnAttachments.length - 1; i >= 0; i--) {
       const entry = live.currentTurnAttachments[i]!
-      if (entry.current && matches(entry.attachment)) return entry.attachment
+      if (entry.current && matches(entry)) return entry.attachment
     }
     let newest: TimedAttachment | undefined
     for (const entries of [live.currentTurnAttachments, live.historyTimedAttachments]) {
       for (const entry of entries) {
-        if (matches(entry.attachment) && (newest === undefined || entry.ts >= newest.ts)) newest = entry
+        if (matches(entry) && (newest === undefined || entry.ts >= newest.ts)) newest = entry
       }
     }
     // Future arrivals must never retarget a tool call from an in-flight turn.
     if (!live.draining) {
       for (const item of [...live.contextBuffer, ...live.promptQueue]) {
         for (const attachment of item.attachments ?? []) {
-          if (matches(attachment) && (newest === undefined || item.ts >= newest.ts))
-            newest = { ts: item.ts, attachment }
+          const entry = { ts: item.ts, messageIds: messageIdsOf(item.externalMessageId), attachment }
+          if (matches(entry) && (newest === undefined || entry.ts >= newest.ts)) newest = entry
         }
       }
     }
@@ -8340,16 +8346,26 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     const live = liveSessions.get(channelKeyId(key))
     if (live === undefined) return
     const incoming: TimedAttachment[] = messages.flatMap((message) =>
-      (message.attachments ?? []).map((attachment) => ({ ts: message.ts, attachment })),
+      (message.attachments ?? []).map((attachment) => ({
+        ts: message.ts,
+        messageIds: messageIdsOf(message.externalMessageId),
+        attachment,
+      })),
     )
     if (incoming.length === 0) return
-    // Keep each distinct ref, not only the latest message-local number: an
-    // explicit file_id must still select an older file from this conversation.
+    // Reposts can share a ref, and Slack file_id can select a specific ref. A
+    // repost keeps one slot under the cap and stays selectable by every message
+    // that carried it.
     const byRef = new Map<string, TimedAttachment>()
     for (const entry of [...live.historyTimedAttachments, ...incoming]) {
-      const key = `${entry.attachment.id}:${entry.attachment.ref}`
+      const key = JSON.stringify([entry.attachment.id, entry.attachment.ref])
       const existing = byRef.get(key)
-      if (existing === undefined || entry.ts >= existing.ts) byRef.set(key, entry)
+      if (existing === undefined) {
+        byRef.set(key, entry)
+        continue
+      }
+      const messageIds = [...new Set([...existing.messageIds, ...entry.messageIds])]
+      byRef.set(key, { ...(entry.ts >= existing.ts ? entry : existing), messageIds })
     }
     const sorted = Array.from(byRef.values()).sort((a, b) => a.ts - b.ts)
     const kept =
@@ -11316,11 +11332,15 @@ function collectTurnAttachments(
   batch: readonly QueuedInbound[],
 ): readonly TimedAttachment[] {
   const out: TimedAttachment[] = []
-  for (const item of observed) for (const attachment of item.attachments ?? []) out.push({ ts: item.ts, attachment })
   const current = batch.at(-1)
-  for (const item of batch)
-    for (const attachment of item.attachments ?? []) out.push({ ts: item.ts, attachment, current: item === current })
+  for (const item of [...observed, ...batch])
+    for (const attachment of item.attachments ?? [])
+      out.push({ ts: item.ts, messageIds: messageIdsOf(item.externalMessageId), attachment, current: item === current })
   return out
+}
+
+function messageIdsOf(externalMessageId: string | undefined): readonly string[] {
+  return externalMessageId === undefined || externalMessageId === '' ? [] : [externalMessageId]
 }
 
 // Strips the platform's user/group-mention markup so a bare ping can be told
@@ -11613,6 +11633,8 @@ function capObservedText(text: string, maxChars: number | undefined): string {
 
 function formatInboundPromptLines(
   inbound: {
+    externalMessageId?: string
+    attachments?: readonly InboundAttachment[]
     ts: number
     authorId: string
     authorName: string
@@ -11628,6 +11650,7 @@ function formatInboundPromptLines(
   const lines = inbound.routingNote !== undefined ? [inbound.routingNote] : []
   if (inbound.patternWake === true) lines.push(ENGAGEMENT_PATTERN_NOTE)
   lines.push(...(inbound.referenceContext?.sources.map(renderQuoteAnchor) ?? []))
+  if (inbound.externalMessageId && inbound.attachments?.length) lines.push(`[message_id=${inbound.externalMessageId}]`)
   lines.push(
     formatAuthorLine(
       inbound.ts,

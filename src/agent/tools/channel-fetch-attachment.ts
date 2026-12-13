@@ -60,15 +60,18 @@ export function createChannelFetchAttachmentTool({
       '`look_at_channel_attachment` instead — it returns a description without a disk write. Inbound channel ' +
       'messages with attachments show `[<Platform> attachment #N: <kind> <metadata>]` in the text. Pass `N` as ' +
       '`attachment_id`; do not invent ids that are not present in the message. The router resolves the private ' +
-      'platform ref itself. Attachments on the CURRENT inbound message resolve directly; for one from an EARLIER ' +
-      'message, call channel_history first. On Slack, pass the exact file_id when the request names one or ' +
-      'several messages reuse #1. Returns the selected file identity, saved path, mimetype and size.',
+      'platform ref itself. Attachments on messages already shown in this turn resolve directly; for an older ' +
+      'message not shown here, call channel_history first. Numbers restart per message: pass its `message_id` when numbers repeat. ' +
+      'On Slack, pass the exact file_id when named. Returns the selected file identity, saved path, mimetype and size.',
     parameters: Type.Object({
       attachment_id: Type.Integer({
         description:
           'The number N from the inbound `[<Platform> attachment #N: ...]` placeholder. Must be present in this turn.',
         minimum: 1,
       }),
+      message_id: Type.Optional(
+        Type.String({ minLength: 1, description: 'Exact message_id from the inbound message or channel_history.' }),
+      ),
       file_id: Type.Optional(
         Type.String({ pattern: '^F[A-Z0-9]+$', description: 'Exact Slack file ID from the request or history.' }),
       ),
@@ -90,6 +93,7 @@ export function createChannelFetchAttachmentTool({
         chat: origin.chat,
         thread: origin.thread,
         id: params.attachment_id,
+        ...(params.message_id !== undefined ? { messageId: params.message_id } : {}),
         ...(params.file_id !== undefined ? { ref: params.file_id } : {}),
       })
       if (found === null) {
