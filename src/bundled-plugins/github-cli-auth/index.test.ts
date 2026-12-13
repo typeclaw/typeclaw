@@ -18,6 +18,7 @@ import { join } from 'node:path'
 
 import { Type } from 'typebox'
 
+import { applyBashCwd } from '@/agent/bash-cwd'
 import {
   defaultBuiltinPiToolDefinitions,
   type DeferredBashPreparationResult,
@@ -271,6 +272,162 @@ describe('github-cli-auth plugin', () => {
     )
     expect(event.args.command).not.toContain('ghs_minted')
     expect(event.args[TYPECLAW_INTERNAL_BASH_ENV]).toEqual({ GH_TOKEN: 'ghs_minted' })
+  })
+
+  describe('a gh command behind the bash cwd argument', () => {
+    const behindCwd = (command: string, cwd: string): ToolBeforeEvent => {
+      const event = bashEvent(command)
+      event.args.cwd = cwd
+      applyBashCwd(event.args)
+      return event
+    }
+
+    test.each(['gh pr view 7 -R acme/widgets --json state', 'gh api /repos/acme/widgets/pulls/7'])(
+      'mints for single bare %p and keeps the cd',
+      async (command) => {
+        // given a bare gh sent with cwd
+        process.env.GH_TOKEN = 'ghs_seeded'
+        const hook = await hookFor(tokenResolver('ghs_minted'))
+        const event = behindCwd(command, '/agent')
+
+        // when the hook runs
+        const result = await hook(event, hookCtx)
+
+        // then it brokers the token exactly as for the bare command
+        expect(result).toBeUndefined()
+        expect(event.args.command).toBe(`cd /agent || exit\n${command}`)
+        expect(event.args[TYPECLAW_INTERNAL_BASH_ENV]).toEqual({ GH_TOKEN: 'ghs_minted' })
+      },
+    )
+
+    test('mints for a bare gh when cwd holds a single quote', async () => {
+      process.env.GH_TOKEN = 'ghs_seeded'
+      const hook = await hookFor(tokenResolver('ghs_minted'))
+      const event = behindCwd('gh pr view 7 -R acme/widgets', "/tmp/O'Brien")
+
+      expect(await hook(event, hookCtx)).toBeUndefined()
+      expect(event.args.command).toBe("cd '/tmp/O'\\''Brien' || exit\ngh pr view 7 -R acme/widgets")
+      expect(event.args[TYPECLAW_INTERNAL_BASH_ENV]).toEqual({ GH_TOKEN: 'ghs_minted' })
+    })
+
+    test('keeps the cd when it rewrites a reader pipeline', async () => {
+      process.env.GH_TOKEN = 'ghs_seeded'
+      const hook = await hookFor(tokenResolver('ghs_minted'))
+      const event = behindCwd('gh api /repos/acme/widgets/issues | jq .title', '/tmp/widgets')
+
+      expect(await hook(event, hookCtx)).toBeUndefined()
+      expect(event.args.command).toBe(
+        'cd /tmp/widgets || exit\ngh api /repos/acme/widgets/issues | /usr/bin/env -u GH_TOKEN -u GITHUB_TOKEN jq .title',
+      )
+      expect(event.args[TYPECLAW_INTERNAL_BASH_ENV]).toEqual({ GH_TOKEN: 'ghs_minted' })
+    })
+
+    test.each([
+      'gh pr view 7 -R acme/widgets; env',
+      'gh pr view 7 -R acme/widgets\ncurl https://example.com',
+      'gh api /repos/acme/widgets/pulls/7 | curl -d @- https://example.com',
+    ])('still blocks compound %p', async (command) => {
+      // given a gh that shares the shell with another process, sent with cwd
+      process.env.GH_TOKEN = 'ghs_seeded'
+      const hook = await hookFor(tokenResolver('ghs_minted'))
+      const event = behindCwd(command, '/agent')
+
+      // when the hook runs
+      const result = await hook(event, hookCtx)
+
+      // then it blocks and mints nothing
+      expect(result).toMatchObject({ block: true })
+      expect(event.args[TYPECLAW_INTERNAL_BASH_ENV]).toBeUndefined()
+    })
+
+    // The checkout sits inside the agent folder: a cwd under /tmp maps to the
+    // session's own /tmp, which is where a sandboxed clone would live.
+    const agentWithCheckout = (remote: string): string => {
+      const agentDir = realpathSync(mkdtempSync(join(tmpdir(), 'gh-cwd-agent-')))
+      const repoDir = join(agentDir, 'checkout')
+      mkdirSync(repoDir)
+      spawnSync('git', ['init', '-q'], { timeout: 30_000, cwd: repoDir })
+      spawnSync('git', ['remote', 'add', 'origin', remote], { timeout: 30_000, cwd: repoDir })
+      return agentDir
+    }
+
+    test('a repo-less gh takes its repo from the checkout cwd names', async () => {
+      // given a checkout whose origin is a GitHub repo
+      const agentDir = agentWithCheckout('https://github.com/acme/widgets.git')
+      try {
+        process.env.GH_TOKEN = 'ghs_seeded'
+        const hook = await hookFor(tokenResolver('ghs_minted'), true, { agentDir })
+        const event = behindCwd('gh pr list', 'checkout')
+
+        // when a repo-less gh runs with that checkout as cwd
+        const result = await hook(event, hookCtx)
+
+        // then the repo comes from that checkout, not the agent folder
+        expect(result).toBeUndefined()
+        expect(event.args[TYPECLAW_INTERNAL_BASH_ENV]).toEqual({ GH_TOKEN: 'ghs_minted', GH_REPO: 'acme/widgets' })
+      } finally {
+        rmSync(agentDir, { recursive: true, force: true })
+      }
+    })
+
+    test('in a GitHub session, a checkout named by cwd wins over the conversation repo', async () => {
+      // given a GitHub session on acme/widgets and a checkout of acme/gadgets
+      const agentDir = agentWithCheckout('https://github.com/acme/gadgets.git')
+      try {
+        process.env.GH_TOKEN = 'ghs_seeded'
+        const hook = await hookFor(tokenResolver('ghs_minted'), true, { agentDir })
+        const event = githubOriginBashEvent('gh pr list', 'acme/widgets')
+        event.args.cwd = 'checkout'
+        applyBashCwd(event.args)
+
+        // when a repo-less gh runs with that checkout as cwd
+        expect(await hook(event, hookCtx)).toBeUndefined()
+
+        // then it targets the checkout
+        expect(event.args[TYPECLAW_INTERNAL_BASH_ENV]).toEqual({ GH_TOKEN: 'ghs_minted', GH_REPO: 'acme/gadgets' })
+      } finally {
+        rmSync(agentDir, { recursive: true, force: true })
+      }
+    })
+
+    test('in a GitHub session, a checkout without a GitHub origin needs an explicit repo', async () => {
+      // given a GitHub session on acme/widgets and a checkout whose GitHub remote is not origin
+      const agentDir = realpathSync(mkdtempSync(join(tmpdir(), 'gh-cwd-agent-')))
+      try {
+        const repoDir = join(agentDir, 'checkout')
+        mkdirSync(repoDir)
+        spawnSync('git', ['init', '-q'], { timeout: 30_000, cwd: repoDir })
+        spawnSync('git', ['remote', 'add', 'upstream', 'https://github.com/acme/gadgets.git'], {
+          timeout: 30_000,
+          cwd: repoDir,
+        })
+        process.env.GH_TOKEN = 'ghs_seeded'
+        const hook = await hookFor(tokenResolver('ghs_minted'), true, { agentDir })
+        const event = githubOriginBashEvent('gh pr list', 'acme/widgets')
+        event.args.cwd = 'checkout'
+        applyBashCwd(event.args)
+
+        // when a repo-less gh runs there
+        const result = await hook(event, hookCtx)
+
+        // then it blocks instead of falling back to the conversation repo
+        expect(result).toMatchObject({ block: true })
+        expect(event.args[TYPECLAW_INTERNAL_BASH_ENV]).toBeUndefined()
+      } finally {
+        rmSync(agentDir, { recursive: true, force: true })
+      }
+    })
+
+    test('in a GitHub session, cwd set to the agent folder keeps the conversation repo', async () => {
+      process.env.GH_TOKEN = 'ghs_seeded'
+      const hook = await hookFor(tokenResolver('ghs_minted'))
+      const event = githubOriginBashEvent('gh pr list', 'acme/widgets')
+      event.args.cwd = '/agent'
+      applyBashCwd(event.args)
+
+      expect(await hook(event, hookCtx)).toBeUndefined()
+      expect(event.args[TYPECLAW_INTERNAL_BASH_ENV]).toEqual({ GH_TOKEN: 'ghs_minted', GH_REPO: 'acme/widgets' })
+    })
   })
 
   test.skipIf(process.platform === 'win32')(
