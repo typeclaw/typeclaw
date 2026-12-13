@@ -1500,7 +1500,8 @@ type LiveSession = {
   // matches the live `turnSeq`, the grant is suppressed so disengage stays
   // binding for the rest of the turn — the same "commit to it within the turn"
   // shape as the skip lock. `null` when no disengage has been recorded.
-  // Compared by `turnSeq` so a stale value can't leak across turns.
+  // Only todo hand-back spans reminder turns: a cancelled child can rewrite
+  // the list before the next inbound. A fresh batch clears the stamp.
   disengagedTurn: number | null
   // Stamped with the current `turnSeq` when validateChannelTurn posts the
   // empty-turn fallback (retry exhaustion). Read by the cross-turn signal commit
@@ -4688,7 +4689,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
   const queueCompletionCheck = (live: LiveSession): void => {
     if (!live.completionCheckArmed) return
     live.completionCheckArmed = false
-    if (live.destroyed || live.userStoppedTurnSeq === live.turnSeq) return
+    if (live.destroyed || live.userStoppedTurnSeq === live.turnSeq || live.disengagedTurn === live.turnSeq) return
     // Newer input or another wake runs first: a user batch drops queued retries,
     // and a completion among them re-arms. Skipping here keeps the budget unspent.
     if (hasOrdinaryContinuation(live)) return
@@ -4703,6 +4704,19 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
       logger.warn(`[channels] ${live.keyId}: skipping todo continuation after failed outcome write`)
     } else if (live.userStoppedTurnSeq === live.turnSeq) {
       logger.info(`[channels] ${live.keyId}: skipping todo continuation after user stop`)
+    } else if (live.disengagedTurn !== null) {
+      // A cancellation wake can arrive before idle. Hand back this list even
+      // with a child pending, so its reminder cannot revive the same work.
+      live.todoOutcomeWrite = live.todoOutcomeWrite.then(async () => {
+        try {
+          await recordTurnHandBack({ agentDir: options.agentDir, origin: buildLiveOrigin(live) })
+          return true
+        } catch (err) {
+          logger.warn(`[channels] ${live.keyId}: todo hand-back failed: ${describeError(err)}`)
+          return false
+        }
+      })
+      await live.todoOutcomeWrite
     } else if (isAwaitingBackgroundChild(live, 'todo-continuation', -Infinity)) {
       // The pending todo is often the follow-up for a child an EARLIER turn
       // spawned; that child's completion reminder resumes the work.
@@ -6310,6 +6324,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
           live.abortReasonThisTurn = null
           live.pendingTerminalReplyStop = null
           live.userStoppedTurnSeq = null
+          live.disengagedTurn = null
           live.nextPromptMaxTokens = undefined
           // Cleared with the retry budgets (NOT beside resetReviewTurn below) so a
           // review landed earlier in this logical turn keeps suppressing the
@@ -6429,7 +6444,6 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
             ? live.turnSeq
             : null
         live.skipLockedSendTurn = null
-        live.disengagedTurn = null
         live.emptyTurnFallbackTurn = null
         live.continueReplyTurn = null
         live.policyDeniedToolSendsThisTurn.clear()
@@ -8939,6 +8953,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
       live.skippedTurn = null
       logger.info(`[channels] ${live.keyId} skip_contested_by_send recovering reply`)
     }
+    if (live.disengagedTurn === live.turnSeq) return
     const stageEmptyTurnFallback = (cause: string): void => {
       logger.warn(`[channels] ${live.keyId} empty_turn_fallback_staged cause=${cause}`)
       live.stagedFallbackCause = { cause, sendCountAtStage: live.successfulChannelSends }
@@ -10946,6 +10961,14 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     const live = liveSessions.get(keyId)
     if (live && !live.destroyed) {
       live.disengagedTurn = live.turnSeq
+      live.stagedFallbackCause = null
+      live.pendingUserTurnSignal = null
+      live.lastQuestionSignal = null
+      // An acknowledgement keeps the turn alive to call channel_disengage,
+      // not to promise a second reply.
+      live.continueReplyTurn = null
+      live.promisedWorkOutstandingThisLogicalTurn = false
+      live.statusOutputOutstandingThisLogicalTurn = false
       reactOnDisengage(live)
     }
     logger.info(`[channels] ${keyId} sticky cleared count=${cleared}`)

@@ -76,6 +76,8 @@ Sticky credit normally drains on its own — consumed on the next inbound, expir
 
 The same-turn re-grant is the subtle part. The agent's natural pattern is to **ack and disengage** ("ok, backing off"), but that ack is itself a `channel_reply` whose success path would re-grant the credit `clearSticky` just dropped. To keep disengage binding, `clearSticky` stamps `live.disengagedTurn = turnSeq`, and `send()` **skips** `grantStickyForReplyTargets` while `disengagedTurn === turnSeq`. The suppression is scoped to that one turn (matched by `turnSeq`, reset at turn start), so the next turn re-grants as usual. This mirrors the `skip_response` send-lock shape: a turn-local flag that makes "I'm stepping back" survive a same-turn reply.
 
+Disengagement ends the acknowledgment's promise to continue and discards any staged fallback. The router hands back the current todo list without completing or deleting it. A cancellation wake can update that list without restarting work. Normal continuation can resume after a fresh inbound and a new todo write.
+
 ## Session discovery and cross-adapter handoff
 
 **Watch wakes.** A synthetic `watch` event opens or resumes the target session, but journal admission queues a system reminder rather than a human message. The watch requester is not added as a participant, quote target or last speaker. Watch replies, including retries, grant no sticky credit. A later child completion uses its obligation’s stored principal, not the watch requester.
