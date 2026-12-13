@@ -54,6 +54,7 @@ Inbound Telegram messages with photos or documents show a ref-free attachment to
 
 - To download the attachment, call `channel_fetch_attachment` with `attachment_id: N`.
 - To view an image, call `look_at_channel_attachment` with `attachment_id: N`.
+- Numbers restart per message. When several messages show `#1`, pass the desired message's `message_id` alongside `attachment_id: 1` to either tool.
 - If no attachment token appears in the inbound, no attachment was sent. Do not invent attachment ids — the tool will reject ids that do not appear in the current turn.
 
 ## When the user says "your formatting looks broken"
