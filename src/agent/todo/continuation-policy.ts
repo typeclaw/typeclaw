@@ -190,6 +190,11 @@ function isFiniteNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value)
 }
 
+export function matchesHandBack(state: ContinuationState, todos: readonly Todo[], updatedAt: number | null): boolean {
+  const held = state.handedBackList
+  return held !== undefined && held.updatedAt === updatedAt && held.incompleteHash === hashIncomplete(todos)
+}
+
 // Canonical hash of the INCOMPLETE todos only. Normalization (sort by id or
 // normalized text, collapse whitespace, include status) makes the hash stable
 // under reordering and cosmetic edits so it is a usable stagnation heuristic.
@@ -282,11 +287,7 @@ export function decideContinuation(args: {
     return { kind: 'skip', reason: 'turn-not-safe' }
   }
 
-  if (
-    state.handedBackList !== undefined &&
-    state.handedBackList.updatedAt === listUpdatedAt &&
-    state.handedBackList.incompleteHash === hashIncomplete(todos)
-  ) {
+  if (matchesHandBack(state, todos, listUpdatedAt)) {
     return { kind: 'skip', reason: 'delivered-after-todo-write' }
   }
 

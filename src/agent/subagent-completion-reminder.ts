@@ -45,14 +45,10 @@ const CANCELLED_CHANNEL_NUDGE =
   'handle the rest of the turn as usual.'
 
 const CHANNEL_REPLY_NUDGE =
-  'This reminder is a system message, not a user inbound — but you are in a channel session, ' +
-  'so end your turn via `channel_reply` (or `channel_send`) to surface the result. ' +
-  'Plain-text output is invisible here. If you spawned this subagent to answer a user, ' +
-  'this is the turn where that promised reply lands — fetch the result via `subagent_output` ' +
-  'and send it. If the result is genuinely empty or duplicates something you already replied ' +
-  'with in this conversation, call `skip_response({ reason: "..." })` instead so the operator ' +
-  'can see why the post-completion turn was silent. `NO_REPLY` is the legacy fallback only when ' +
-  '`skip_response` is unavailable.'
+  'This system reminder is not a user request. If the user paused or cancelled this task, ' +
+  'do not resume it or post its result. For an active request, fetch the result via `subagent_output` ' +
+  'and deliver the promised answer via `channel_reply` or `channel_send`; plain text is invisible. ' +
+  'If nothing new is owed, call `skip_response` (`NO_REPLY` only if unavailable).'
 
 // Conditional carve-out for github channel sessions. The base nudge above
 // steers EVERY completion to `channel_reply`, which on github is a plain PR
@@ -62,7 +58,7 @@ const CHANNEL_REPLY_NUDGE =
 // completion, so the carve-out is phrased conditionally ("if this was a PR
 // review") to redirect only the review case without misleading the rest.
 const GITHUB_REVIEW_NUDGE =
-  'If this was a PR review, the verdict is a formal review, not a `channel_reply`: ' +
+  'If this was a PR review and the request is still active, the verdict is a formal review, not a `channel_reply`: ' +
   'post it via `gh api -X POST /repos/owner/repo/pulls/<N>/reviews` (APPROVE/REQUEST_CHANGES/COMMENT) ' +
   'and end the turn with `skip_response`. A `channel_reply` that merely says "Approved" posts a ' +
   'comment and leaves the PR awaiting review.'
@@ -98,7 +94,7 @@ export function renderSubagentCompletionReminder(args: CompletionReminderArgs): 
   return (
     `<system-reminder>\n` +
     `Subagent \`${args.subagent}\` (${args.taskId}) FAILED after ${durationStr}: ${err}. ` +
-    `${recoveryHint}If this work was tracked in your todo list, ` +
+    `${recoveryHint}If the request is still active and this work was tracked in your todo list, ` +
     `keep the item pending (or add a recovery item) via todo_write so it is not ` +
     `dropped.${channelTail}\n` +
     `</system-reminder>`
