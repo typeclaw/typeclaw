@@ -66,6 +66,8 @@ Every inbound that survives the `channel.respond` permission gate is tagged with
 5. **Solo-human fallback**: if the channel currently holds at most one distinct **human** participant and the author isn't a bot, engage. Reverts to strict the moment a second human posts. This makes a one-human dev channel work without an `@mention` on every line.
 6. **Default**: `observe`.
 
+When a final `channel_reply` to a single human speaker ends in a question, that speaker gets at least an hour to answer in the same conversation. Their next plain follow-up restores the normal sliding window. This only wakes the agent; it never implies approval. Progress replies, multi-recipient turns and disabled stickiness retain their normal behavior.
+
 ## Clearing stickiness (`channel_disengage`)
 
 Sticky credit normally drains on its own — consumed on the next inbound, expired on TTL (default 15 min), or lost on a container restart. There is no other natural exit, and because every reply **re-grants** a fresh credit (`grantStickyForReplyTargets`), a bot in a busy multi-bot room can stay engaged turn after turn even after a participant tells it to stop.

@@ -324,6 +324,7 @@ export function createChannelReplyTool({
         {
           ...(outboundOrigin ? { origin: outboundOrigin } : {}),
           ...(sessionId !== '' ? { authorSessionId: sessionId } : {}),
+          ...(!keepTurnAlive ? { terminalReply: true } : {}),
         },
       )
 
