@@ -70,13 +70,15 @@ When a final `channel_reply` to a single human speaker ends in a question, that 
 
 ## Clearing stickiness (`channel_disengage`)
 
+Pausing a task is not leaving the conversation. The agent requests cancellation of that task's running subagents before acknowledging with a final reply. Cancellation is cooperative: a result can still arrive, but the agent is instructed to hold it until the user resumes. The speaker can follow up without a mention. The agent disengages when asked to stop replying or when leaving a redundant loop.
+
 Sticky credit normally drains on its own — consumed on the next inbound, expired on TTL (default 15 min), or lost on a container restart. There is no other natural exit, and because every reply **re-grants** a fresh credit (`grantStickyForReplyTargets`), a bot in a busy multi-bot room can stay engaged turn after turn even after a participant tells it to stop.
 
 `channel_disengage` is the runtime escape hatch. It calls `ChannelRouter.clearSticky(key)`, which drops every credit for the channel key via `StickyLedger.clear` and returns the bot to strict rules #1/#3 engagement (mention / reply / dm / alias) for that conversation. It sends no message, is scoped to the one channel key, and is in-memory only — a later reply re-grants normally, so it is a "drop in, then resume" action, not a permanent mute.
 
 The same-turn re-grant is the subtle part. The agent's natural pattern is to **ack and disengage** ("ok, backing off"), but that ack is itself a `channel_reply` whose success path would re-grant the credit `clearSticky` just dropped. To keep disengage binding, `clearSticky` stamps `live.disengagedTurn = turnSeq`, and `send()` **skips** `grantStickyForReplyTargets` while `disengagedTurn === turnSeq`. The suppression is scoped to that one turn (matched by `turnSeq`, reset at turn start), so the next turn re-grants as usual. This mirrors the `skip_response` send-lock shape: a turn-local flag that makes "I'm stepping back" survive a same-turn reply.
 
-Disengagement ends the acknowledgment's promise to continue and discards any staged fallback. The router hands back the current todo list without completing or deleting it. A cancellation wake can update that list without restarting work. Normal continuation can resume after a fresh inbound and a new todo write.
+Disengagement ends the acknowledgment's promise to continue and discards any staged fallback. The router hands back the current todo list without completing or deleting it. A cancellation wake can update that list without restarting work. After a final reply, a silent child completion that only updates todos also preserves the hand-back. Normal continuation can resume after a fresh inbound and a new todo write.
 
 ## Session discovery and cross-adapter handoff
 
@@ -134,7 +136,7 @@ The router invalidates and warms the membership cache when a previously-unseen a
 
 The buffer is consumed by four readers:
 
-- **Next engaged turn.** `drain()` splices the entire buffer alongside the prompt batch into `composeTurnPrompt`, which renders it under `## Recent context (not addressed to you, for awareness only)` — distinct from `## Current message(s) (addressed to you)`. So when the bot finally engages, it catches up on everything it silently watched.
+- **Next engaged turn.** `drain()` splices the entire buffer alongside the prompt batch into `composeTurnPrompt`, which renders it under `## Recent context (for awareness only)` — distinct from `## Current message(s) (addressed to you)`. So when the bot finally engages, it catches up on everything it silently watched.
 - **Attachment resolution.** `lookupInboundAttachment` searches the turn's snapshot of queued and observed messages plus files registered by `channel_history`. Numbers restart per message. When several messages show `#1`, pass the desired message's `message_id` alongside `attachment_id: 1` to `channel_fetch_attachment` or `look_at_channel_attachment`. An unknown pair never falls back to another message. Without a selector, the current message wins, then the newest match.
 - **Quote anchoring.** A tool send refreshes its quote candidate against `contextBuffer` to detect channel chatter that landed between the inbound and the reply (`refreshQuoteCandidate`). See [channel-adapters](/docs/reference/channel-adapters) for the user-visible blockquote behavior.
 - **`botInThread`.** `hasBotParticipated` scans the buffer for a bot-authored message to decide the `replyToOtherMessageId` suppressor.

@@ -156,6 +156,7 @@ describe('renderSubagentCompletionReminder', () => {
     // just review turns, so an imperative carve-out would misdirect a
     // non-review completion into the review API.
     expect(text).toMatch(/if this was a pr review/i)
+    expect(text).toContain('and the request is still active')
     expect(text).toContain('/reviews')
     expect(text).toMatch(/formal review/i)
     expect(text).toMatch(/not a (plain )?`?channel_reply`?/i)

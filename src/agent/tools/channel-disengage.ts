@@ -34,7 +34,7 @@ export function createChannelDisengageTool({ router, origin }: CreateChannelDise
     name: 'channel_disengage',
     label: 'Channel Disengage',
     description:
-      'Drop auto-engagement here when a human or peer bot asks you to stop in any language, or you notice a redundant loop. Acknowledging alone renews engagement. If acknowledging, call `channel_reply` with `continue_after_reply: true` first, then disengage. ' +
+      'Drop auto-engagement here when asked to stop replying or to leave a redundant loop. Never for a pause in work. If acknowledging, call `channel_reply` with `continue_after_reply: true` first, then disengage. ' +
       'Sends nothing and affects only this conversation. Re-engage only on an explicit mention, reply, or DM. Use `skip_response` to stay silent this turn too.',
     parameters: Type.Object({}),
 

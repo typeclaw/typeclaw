@@ -1,7 +1,7 @@
 import type { SessionOrigin } from '@/agent/session-origin'
 
 import { type ContinuationInjectResult, maybeInjectContinuation } from './continuation'
-import { hashIncomplete, type TurnOutcome } from './continuation-policy'
+import { hashIncomplete, matchesHandBack, type TurnOutcome } from './continuation-policy'
 import {
   armRestartKickSuppression,
   clearAbortSuppression,
@@ -92,19 +92,24 @@ export async function recordTurnHandBack(args: { agentDir: string; origin: Sessi
 
 // Reset the continuation episode at the start of a REAL user turn. Injected
 // continuation turns pass isRealUserTurn=false so the episode budget keeps
-// counting down. No-op for scopeless origins.
+// counting down. A channel wake can check whether the current list was handed
+// back before a child edits it, using the state already read here.
 export async function recordTurnStart(args: {
   agentDir: string
   origin: SessionOrigin
   isRealUserTurn: boolean
   clearWatchHandBack?: boolean
-}): Promise<void> {
+  checkHandBack?: boolean
+}): Promise<boolean> {
   const scope = resolveTodoScope(args.origin)
-  if (scope === null) return
+  if (scope === null) return false
   const state = await readContinuationState(args.agentDir, scope)
   const next = onTurnStart(state, args.isRealUserTurn)
   if (args.isRealUserTurn && args.clearWatchHandBack) delete next.watchHandedBackTodos
   if (next !== state) await writeContinuationState(args.agentDir, scope, next)
+  if (!args.checkHandBack || args.isRealUserTurn || !next.handedBackList) return false
+  const { todos, updatedAt } = await readTodoList(args.agentDir, scope)
+  return matchesHandBack(next, todos, updatedAt)
 }
 
 export async function recordWatchTodoHandBack(args: {

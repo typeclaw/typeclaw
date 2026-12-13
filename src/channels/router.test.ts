@@ -3136,7 +3136,8 @@ describe('ChannelRouter engagement and prompt composition', () => {
     await router.route(inbound({ text: 'hey bot' }))
     await router.__testing!.flushDebounce(KEY)
     const prompt = sessions[0]!.prompts[0]!
-    expect(prompt).toContain('Recent context (not addressed to you, for awareness only)')
+    expect(prompt).toContain('Recent context (for awareness only)')
+    expect(prompt).not.toContain('not addressed to you')
     expect(prompt).toContain('bob <@bob>: unrelated')
     expect(prompt).toContain('Current message')
     expect(prompt).toContain('alice <@alice>: hey bot')
@@ -17213,6 +17214,84 @@ describe('ChannelRouter injectSubagentCompletionReminder', () => {
     ])
     expect(sent.slice(sentBefore)).toEqual(['The operator could not finish.'])
   })
+
+  test.each(['running', 'queued', 'failed', 'cancelled siblings'])(
+    'a paused task stays quiet through a %s child and accepts a plain resume',
+    async (state) => {
+      const dir = await tempDir()
+      const scope = resolveTodoScope({ kind: 'channel', ...KEY, participants: [] })!
+      let running = false
+      const { router, sessions } = makeRouter(dir, {
+        newestRunningChildSubagentStartedAt: () => (running ? Date.now() : null),
+      })
+      const sent: string[] = []
+      router.registerOutbound(KEY.adapter, async (msg) => {
+        sent.push(msg.text!)
+        return { ok: true }
+      })
+      await router.route(inbound({ authorId: 'bob', text: 'hello' }))
+      await router.__testing!.flushDebounce(KEY)
+      const session = sessions[0]!
+      const siblings = state === 'cancelled siblings'
+      const complete = (taskId = 'bg_late') =>
+        router.injectSubagentCompletionReminder({
+          parentSessionId: 'ses_fake_1',
+          subagent: 'operator',
+          taskId,
+          ok: state !== 'failed' && !siblings,
+          ...(siblings ? { cancelled: true, error: 'cancelled' } : {}),
+          ...(state === 'failed' ? { error: 'worker failed' } : {}),
+          durationMs: 1,
+        })
+      const draft = { content: 'Review draft', status: 'in_progress' } as const
+      await writeTodos(dir, scope, siblings ? [draft, { content: 'Check sources', status: 'pending' }] : [draft])
+      running = true
+      session.onPrompt = async () => {
+        await router.send({ ...KEY, text: 'Paused.' })
+        session.emit({ type: 'message_end', message: assistantMessage('') })
+        session.onPrompt = async (prompt) => {
+          if (state === 'failed' && prompt.includes('bg_late')) {
+            await writeTodos(dir, scope, [{ content: 'Recover draft', status: 'pending' }])
+          }
+          if (siblings && prompt.includes('bg_late')) {
+            await writeTodos(dir, scope, [draft, { content: 'Check sources', status: 'cancelled' }])
+          }
+          session.setAssistantText('NO_REPLY')
+          session.emit({ type: 'message_end', message: assistantMessage('NO_REPLY') })
+        }
+        if (state === 'queued') {
+          running = false
+          await complete()
+        }
+      }
+      await router.route(inbound({ text: '잠시만' }))
+      await router.__testing!.flushDebounce(KEY)
+      if (siblings) {
+        await complete('bg_first')
+        await router.__testing!.flushDebounce(KEY)
+        expect(session.prompts.at(-1)).toContain('bg_first')
+      }
+      if (state !== 'queued') {
+        running = false
+        await complete()
+      }
+      await router.__testing!.flushDebounce(KEY)
+      expect(session.prompts.at(-1)).toContain('bg_late')
+      expect(session.prompts.at(-1)).toContain(siblings ? 'was cancelled' : 'do not resume it or post its result')
+      expect(sent).toEqual(['Paused.'])
+      const beforeResume = session.prompts.length
+      session.onPrompt = async () => {
+        session.onPrompt = () => session.setAssistantText('NO_REPLY')
+        await writeTodos(dir, scope, [{ content: 'Finish the resumed draft', status: 'in_progress' }])
+        session.setAssistantText('NO_REPLY')
+        session.emit({ type: 'message_end', message: assistantMessage('NO_REPLY') })
+      }
+      await router.route(inbound({ text: '이어서 해줘', isBotMention: false }))
+      await router.__testing!.flushDebounce(KEY)
+      expect(session.prompts[beforeResume]).toContain('이어서 해줘')
+      expect(session.prompts[beforeResume + 1]).toContain('Incomplete todo items remain')
+    },
+  )
 
   test('a completion turn that posts nothing gets no completion check', async () => {
     // given an agent that stays silent on a completion

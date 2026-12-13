@@ -4588,16 +4588,22 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     }
   }
 
-  const recordTodoTurnStart = async (live: LiveSession, batch: readonly QueuedInbound[]): Promise<void> => {
+  const recordTodoTurnStart = async (
+    live: LiveSession,
+    batch: readonly QueuedInbound[],
+    checkHandBack: boolean,
+  ): Promise<boolean> => {
     try {
-      await recordTurnStart({
+      return await recordTurnStart({
         agentDir: options.agentDir,
         origin: buildLiveOrigin(live),
         isRealUserTurn: batch.length > 0,
+        checkHandBack,
         clearWatchHandBack: batch.some((input) => !input.authorIsBot && !input.handoff),
       })
     } catch (err) {
       logger.warn(`[channels] ${live.keyId}: todo turn-start failed: ${describeError(err)}`)
+      return false
     }
   }
 
@@ -4609,7 +4615,6 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
   // resets the budget.
   const maybeContinueTodosChannel = async (live: LiveSession, actor?: ReminderActor): Promise<void> => {
     if (live.destroyed) return
-    if (hasOrdinaryContinuation(live)) return
     // A non-carrier thread holding its close-out for the PR's pending review round
     // is woken by the round's verdict replay or release sweep. Nudging it meanwhile
     // only drew skip_response turns, repeat hand-offs to the carrier, and items
@@ -4638,6 +4643,13 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
         if (handedBackSinceLastTodoWrite(live)) {
           await recordTurnHandBack({ agentDir: options.agentDir, origin })
         }
+        // A child wake resets the delivery baseline. Record the hand-back
+        // before deferring to either an already queued wake or a running child.
+        if (isAwaitingBackgroundChild(live, 'todo-continuation', -Infinity)) {
+          logger.info(`[channels] ${live.keyId}: skipping todo continuation while background child runs`)
+          return true
+        }
+        if (hasOrdinaryContinuation(live)) return true
         const deferredTodos = await backgroundObligations.withTargetLane(live.key, async () => {
           const contents = new Set<string>()
           for (const [lineage, todos] of live.watchTodoLinks) {
@@ -4699,12 +4711,16 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     live.pendingSystemReminders.push({ ...retryReminder(live, CHANNEL_COMPLETION_CHECK_PROMPT), completionCheck: true })
   }
 
-  const runOrdinaryTodoIdle = async (live: LiveSession, actor?: ReminderActor): Promise<void> => {
+  const runOrdinaryTodoIdle = async (
+    live: LiveSession,
+    actor?: ReminderActor,
+    preserveHandBack = false,
+  ): Promise<void> => {
     if (!(await awaitLatestTodoOutcomeWrite(live))) {
       logger.warn(`[channels] ${live.keyId}: skipping todo continuation after failed outcome write`)
     } else if (live.userStoppedTurnSeq === live.turnSeq) {
       logger.info(`[channels] ${live.keyId}: skipping todo continuation after user stop`)
-    } else if (live.disengagedTurn !== null) {
+    } else if (live.disengagedTurn !== null || preserveHandBack) {
       // A cancellation wake can arrive before idle. Hand back this list even
       // with a child pending, so its reminder cannot revive the same work.
       live.todoOutcomeWrite = live.todoOutcomeWrite.then(async () => {
@@ -4717,10 +4733,6 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
         }
       })
       await live.todoOutcomeWrite
-    } else if (isAwaitingBackgroundChild(live, 'todo-continuation', -Infinity)) {
-      // The pending todo is often the follow-up for a child an EARLIER turn
-      // spawned; that child's completion reminder resumes the work.
-      logger.info(`[channels] ${live.keyId}: skipping todo continuation while background child runs`)
     } else {
       await maybeContinueTodosChannel(live, actor)
     }
@@ -6458,7 +6470,10 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
           ? (live.session.resetLoopGuard?.(retrievalQuery, { feedback: batch.some((b) => !b.authorIsBot) }) ?? null)
           : null
         await awaitLatestTodoOutcomeWrite(live)
-        await recordTodoTurnStart(live, batch)
+        // The delivery counter resets on each sibling wake. Check the actual
+        // held list before a silent completion can rewrite its todo.
+        const childOnly = wakeupTurn && reminders.every((r) => r.subagentCompletion && !r.watch)
+        const handedBackBeforeCompletion = await recordTodoTurnStart(live, batch, childOnly)
         // A fresh real-user batch opens a new logical turn. Capture its question
         // shape as PENDING (committed only once the turn completes below). The
         // drain is serial and retries are reminder-only, so a prior pending must
@@ -6794,7 +6809,11 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
           continue
         }
         queueCompletionCheck(live)
-        await runOrdinaryTodoIdle(live)
+        const bookkeepingOnly =
+          handedBackBeforeCompletion &&
+          !live.qualifyingWorkThisLogicalTurn &&
+          live.successfulChannelSends === successfulSendsBeforePrompt
+        await runOrdinaryTodoIdle(live, undefined, bookkeepingOnly)
         if (!isAwaitingBackgroundChild(live, 'staged-fallback')) {
           await resolveStagedFallback(live)
         }
@@ -11554,7 +11573,7 @@ export function composeTurnPrompt(
   // Wake-request nudge: same SYSTEM MESSAGE convention as the loop guard and
   // group nudge. The trigger is a bare ping (mention with no text of its own),
   // which the model would otherwise answer with "what do you need?" while the
-  // real request sits under "Recent context (not addressed to you)". This
+  // real request sits under "Recent context". This
   // re-licenses the model to act on that recent conversation. Placed
   // immediately BEFORE the Recent context block, and the nudge text points at
   // that section BY NAME (the "Recent context" section below) rather than by
@@ -11582,7 +11601,7 @@ export function composeTurnPrompt(
     )
   }
   if (observed.length > 0) {
-    parts.push('## Recent context (not addressed to you, for awareness only)')
+    parts.push('## Recent context (for awareness only)')
     for (const o of observed) {
       parts.push(formatInboundPromptLines(o, adapter, OBSERVED_MESSAGE_MAX_CHARS))
     }
@@ -11594,7 +11613,7 @@ export function composeTurnPrompt(
   // the dangling header as a message they're failing to see and hallucinate a
   // reply). It must NOT also be gated on observed context: a turn carrying
   // only the current message then rendered the batch line bare, or flush under
-  // the `## Recent context (not addressed to you …)` header — mislabeling the
+  // the `## Recent context` header — mislabeling the
   // one line the model is supposed to answer as context it should ignore.
   if (batch.length > 0) {
     // The `## Current message` header is a WITHIN-turn label, but it also gets
