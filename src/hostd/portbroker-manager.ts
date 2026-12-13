@@ -1,5 +1,5 @@
 import type { PortForward } from '@/config'
-import { resolveHostPort } from '@/container'
+import { resolveMappedHostPort } from '@/container'
 import { type Broker, createBroker, type BrokerOptions, type PortForwardEvent } from '@/portbroker'
 
 import type { PortbrokerCallbacks, PortbrokerStartInput } from './daemon'
@@ -115,7 +115,7 @@ export function createPortbrokerManager(opts: PortbrokerManagerOptions = {}): Po
 
 async function defaultResolveHostPort(input: { containerName: string; cwd: string }): Promise<number | null> {
   try {
-    return await resolveHostPort({ cwd: input.cwd, retryMs: 500, intervalMs: 50 })
+    return await resolveMappedHostPort({ cwd: input.cwd, retryMs: 500, intervalMs: 50 })
   } catch {
     return null
   }

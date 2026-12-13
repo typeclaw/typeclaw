@@ -17,7 +17,14 @@ export {
   type DockerAppProbes,
 } from './docker-app'
 export { buildDockerLogsCmd, logs, parseTailValue, planLogs, type LogsPlan, type LogsResult } from './logs'
-export { CONTAINER_PORT, TUI_TOKEN_LABEL, findFreePort, resolveHostPort, resolveTuiToken } from './port'
+export {
+  CONTAINER_PORT,
+  TUI_TOKEN_LABEL,
+  findFreePort,
+  resolveHostPort,
+  resolveMappedHostPort,
+  resolveTuiToken,
+} from './port'
 export {
   requireContainerRunning,
   type RequireContainerRunningOptions,
