@@ -18,19 +18,24 @@ import { defuseRuntimeMarkers } from './tools/runtime-notice'
 //     reminder can still change that reply. Tracked as open items disappearing
 //     rather than completed rows appearing, because todo_write clears a list
 //     whose last item it completes; read from the store, so codemode writes
-//     count.
+//     count. The reminder quotes the request the item was first seen open in,
+//     not the current one: in a multi-party thread the current message is often
+//     someone's acknowledgement, which says nothing about whether the item holds.
 //
 // Feedback (`experimental.reflectionInAction`): the requester's next message is
 // the feedback on what was closed since their last one ("you only thanked
 // them?"). When items were closed, `reset` returns a check for the next
-// request's prompt: what was closed, what the agent last said, and whether this
-// message says it is not done yet. It rides the user prompt, so it costs no
+// request's prompt: what was closed, what the agent last said (a skip_response
+// says nothing, so the delivery before it is quoted), and whether this message
+// says it is not done yet. It rides the user prompt, so it costs no
 // extra call and does not count against the per-request budget.
-//   - delivery (`experimental.obsessiveTodo`): a review, message, or
-//     skip_response lands while todos are still open, so items whose outcome
-//     already holds get closed before the turn ends. A channel_reply does not
-//     count: a terminal one ends the run, and one that keeps the turn going is
-//     usually an acknowledgement sent before the work it announces.
+//   - delivery (`experimental.obsessiveTodo`): a review or message lands while
+//     todos are still open, so items whose outcome already holds get closed
+//     before the turn ends. A channel_reply does not count: a terminal one ends
+//     the run, and one that keeps the turn going is usually an acknowledgement
+//     sent before the work it announces. Nor does skip_response: it ends the
+//     turn silently, and a reminder after it only buys an extra model call that
+//     answers NO_REPLY.
 //   - no outcome (`experimental.obsessiveTodo`): the third work call of a request
 //     with no todo written since the request began. The policy asks for the todo
 //     before work starts, but some models follow it only half the time; agents
@@ -95,6 +100,9 @@ type Ledger = {
   openSeen: Map<string, string> | null
   // Items that were open in this request and no longer are.
   closed: Map<string, string>
+  // The request each open item was first seen open in (key to request text),
+  // carried across requests while the item stays open.
+  origins: Map<string, string>
   toolCalls: number
   workCalls: number
   startedAt: number
@@ -112,10 +120,13 @@ type Ledger = {
 type Trigger =
   | { kind: 'delivery' }
   | { kind: 'repeated-failure'; signature: string }
-  | { kind: 'completion'; items: string[] }
+  | { kind: 'completion'; items: ClosedItem[] }
   | { kind: 'no-outcome' }
 
 type ToolEnd = { toolName: string; result: unknown; isError: boolean }
+
+// `asked` is the request the item was first seen open in, when known.
+type ClosedItem = { content: string; asked: string | undefined }
 
 export function attachReflection(events: ReflectionEvents, options: ReflectionOptions): ReflectionHandle {
   const now = options.now ?? Date.now
@@ -213,7 +224,7 @@ export function attachReflection(events: ReflectionEvents, options: ReflectionOp
       const delivery = deliveryOf(end)
       if (delivery !== null) {
         ledger.delivered.push(delivery)
-        if (end.toolName !== 'channel_reply') candidates.push({ kind: 'delivery' })
+        if (end.toolName !== 'channel_reply' && end.toolName !== 'skip_response') candidates.push({ kind: 'delivery' })
       }
     }
     if (isWork && ledger.workCalls >= NO_OUTCOME_WORK_CALLS) candidates.push({ kind: 'no-outcome' })
@@ -228,9 +239,14 @@ export function attachReflection(events: ReflectionEvents, options: ReflectionOp
       // turn) is only seen here.
       trackClosed(previous, list)
       ledger = emptyLedger(now(), request === undefined ? '' : excerpt(request, MAX_REQUEST_CHARS), openItems(list))
+      for (const key of ledger.openSeen?.keys() ?? []) {
+        const origin = previous.origins.get(key)
+        if (origin !== undefined) ledger.origins.set(key, origin)
+      }
       if (resetOptions?.feedback === false || ledger.openSeen === null) return null
       const closed = [...previous.closed.values()]
-      return closed.length === 0 ? null : renderFeedback(closed, previous.delivered.at(-1))
+      const lastSaid = previous.delivered.findLast((delivery) => delivery !== 'skip_response')
+      return closed.length === 0 ? null : renderFeedback(closed, lastSaid)
     },
     dispose: unsubscribe,
   }
@@ -242,6 +258,12 @@ export function renderReflection(
   present: { openTodos: readonly Todo[]; running: readonly string[] },
 ): string {
   const { moment, check, move } = framing(trigger, present.openTodos.length > 0)
+  const asked =
+    trigger.kind === 'completion'
+      ? askedFor(trigger.items, ledger.request)
+      : ledger.request.length > 0
+        ? [`Asked: "${ledger.request}"`]
+        : []
   const done = [
     `${ledger.toolCalls} tool call(s).`,
     ledger.delivered.length > 0 ? `Delivered: ${ledger.delivered.join('; ')}.` : 'Nothing delivered yet.',
@@ -261,7 +283,7 @@ export function renderReflection(
   return [
     '<system-reminder>',
     `Reflect. ${moment}`,
-    ...(ledger.request.length > 0 ? [`Asked: "${ledger.request}"`] : []),
+    ...asked,
     `This request: ${done}`,
     `Open: ${open}. Running: ${running}.`,
     `Check: ${check}`,
@@ -293,7 +315,7 @@ function framing(trigger: Trigger, hasOpen: boolean): { moment: string; check: s
         move: ['Move: change the approach, or ask for what is missing. Do not retry it unchanged.'],
       }
     case 'completion': {
-      const items = trigger.items.map((item) => `"${excerpt(item, MAX_TODO_CHARS)}"`).join(', ')
+      const items = quoteItems(trigger.items)
       return {
         moment: `You closed ${items}.`,
         check: 'does what happened make it true for the requester, or only for you?',
@@ -331,11 +353,29 @@ function framing(trigger: Trigger, hasOpen: boolean): { moment: string; check: s
   }
 }
 
+// One `Asked` line per request the closed items came from, so items closed
+// together but opened for different requests are each checked against their own.
+function askedFor(items: readonly ClosedItem[], current: string): string[] {
+  const groups = new Map<string, ClosedItem[]>()
+  for (const item of items) {
+    const request = item.asked ?? current
+    groups.set(request, [...(groups.get(request) ?? []), item])
+  }
+  const lines = [...groups].filter(([request]) => request.length > 0)
+  if (groups.size === 1) return lines.map(([request]) => `Asked: "${request}"`)
+  return lines.map(([request, group]) => `Asked for ${quoteItems(group)}: "${request}"`)
+}
+
+function quoteItems(items: readonly ClosedItem[]): string {
+  return items.map((item) => `"${excerpt(item.content, MAX_TODO_CHARS)}"`).join(', ')
+}
+
 function emptyLedger(startedAt: number, request: string, openSeen: Map<string, string> | null): Ledger {
   return {
     request,
     openSeen,
     closed: new Map(),
+    origins: new Map(),
     toolCalls: 0,
     workCalls: 0,
     startedAt,
@@ -361,18 +401,25 @@ function openItems(list: TodoList | null): Map<string, string> | null {
 }
 
 // Moves items that were open and no longer are into `closed`, adds newly
-// open ones to `openSeen`, and returns the contents closed since the last read.
-function trackClosed(ledger: Ledger, list: TodoList | null): string[] {
+// open ones to `openSeen` with this request as their origin, and returns the
+// items closed since the last read with the request each came from.
+function trackClosed(ledger: Ledger, list: TodoList | null): ClosedItem[] {
   const openNow = openItems(list)
   if (ledger.openSeen === null || openNow === null) return []
-  const closedNow: string[] = []
+  const closedNow: ClosedItem[] = []
   for (const [key, content] of ledger.openSeen) {
     if (openNow.has(key)) continue
     ledger.openSeen.delete(key)
     ledger.closed.set(key, content)
-    closedNow.push(content)
+    closedNow.push({ content, asked: ledger.origins.get(key) })
   }
-  for (const [key, content] of openNow) ledger.openSeen.set(key, content)
+  for (const [key, content] of openNow) {
+    // Items already open when the ledger started have no known origin; only an
+    // item newly seen open here was opened for this request.
+    const newlyOpen = !ledger.openSeen.has(key) && !ledger.origins.has(key)
+    if (newlyOpen && ledger.request.length > 0) ledger.origins.set(key, ledger.request)
+    ledger.openSeen.set(key, content)
+  }
   return closedNow
 }
 

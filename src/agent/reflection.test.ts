@@ -82,7 +82,7 @@ describe('attachReflection: delivery (obsessiveTodo)', () => {
     const { tool, delivered } = attached()
 
     tool('post_github_review', ok())
-    tool('skip_response', ok())
+    tool('channel_send', ok({ ok: true, delivered: 'Posted the summary' }))
 
     expect(delivered).toHaveLength(1)
   })
@@ -91,6 +91,14 @@ describe('attachReflection: delivery (obsessiveTodo)', () => {
     const { tool, delivered } = attached()
 
     tool('channel_reply', ok({ ok: true, continue_after_reply: true, delivered: '확인할게' }))
+
+    expect(delivered).toHaveLength(0)
+  })
+
+  test('skip_response does not fire it: it ends the turn silently', () => {
+    const { tool, delivered } = attached()
+
+    tool('skip_response', ok())
 
     expect(delivered).toHaveLength(0)
   })
@@ -112,7 +120,7 @@ describe('attachReflection: delivery (obsessiveTodo)', () => {
     expect(delivered).toHaveLength(0)
 
     store.list = { todos: [{ content: 'Deploy checked', status: 'pending' }], updatedAt: 0 }
-    tool('skip_response', ok())
+    tool('post_github_review', ok())
     expect(delivered).toHaveLength(1)
     expect(delivered[0]).toContain('[pending] Deploy checked')
   })
@@ -313,6 +321,58 @@ describe('attachReflection: completion check (reflectionInAction)', () => {
     expect(delivered[0]).toContain('"메일 확인"')
   })
 
+  test('quotes the request the item was opened in, not the message that arrived since', () => {
+    const { tool, delivered, store, handle } = attached({ ...onlyReflection, todos: [] })
+
+    handle.reset('새 글 발행해줘')
+    store.list = { todos: [{ content: '새 글 발행', status: 'in_progress' }], updatedAt: 2000 }
+    tool('todo_write', ok())
+    handle.reset('원고 다시 제출할게', { feedback: false })
+    store.list = { todos: [], updatedAt: 3000 }
+    tool('todo_write', ok())
+
+    expect(delivered).toHaveLength(1)
+    expect(delivered[0]).toContain('Asked: "새 글 발행해줘"')
+    expect(delivered[0]).not.toContain('원고 다시 제출할게')
+  })
+
+  test('items closed together keep the request each was opened in', () => {
+    const { tool, delivered, store, handle } = attached({ ...onlyReflection, todos: [] })
+
+    handle.reset('PR #12 리뷰해줘')
+    store.list = { todos: [{ content: 'PR #12 리뷰 제출', status: 'in_progress' }], updatedAt: 2000 }
+    tool('todo_write', ok())
+    handle.reset('릴리스 노트 올려줘')
+    store.list = {
+      todos: [
+        { content: 'PR #12 리뷰 제출', status: 'in_progress' },
+        { content: '릴리스 노트 게시', status: 'in_progress' },
+      ],
+      updatedAt: 3000,
+    }
+    tool('todo_write', ok())
+    store.list = { todos: [], updatedAt: 4000 }
+    tool('todo_write', ok())
+
+    expect(delivered).toHaveLength(1)
+    expect(delivered[0]).toContain('Asked for "PR #12 리뷰 제출": "PR #12 리뷰해줘"')
+    expect(delivered[0]).toContain('Asked for "릴리스 노트 게시": "릴리스 노트 올려줘"')
+  })
+
+  test('an item already open when the ledger started takes the current request, not the first one seen', () => {
+    const { tool, delivered, store, handle } = attached(onlyReflection)
+
+    handle.reset('Thanks')
+    tool('read', ok())
+    handle.reset('PR #12 아직이야?')
+    store.list = { todos: [], updatedAt: 2000 }
+    tool('todo_write', ok())
+
+    expect(delivered).toHaveLength(1)
+    expect(delivered[0]).toContain('Asked: "PR #12 아직이야?"')
+    expect(delivered[0]).not.toContain('Thanks')
+  })
+
   test('items already completed when the request began do not count', () => {
     const { tool, delivered, handle } = attached({ ...onlyReflection, todos: [closed('Old work')] })
 
@@ -467,6 +527,34 @@ describe('attachReflection: feedback check on the next request (reflectionInActi
     expect(feedback).toStartWith('<system-reminder>\nReflect.')
     expect(feedback).toContain('"미술관 메일 후속 처리"')
     expect(feedback).toContain('channel_reply "감사 메일 보냈어"')
+  })
+
+  test('quotes the delivery before a skip_response, which says nothing', () => {
+    const { tool, store, handle } = attached(onlyReflection)
+
+    handle.reset('PR #12 리뷰해줘')
+    tool('post_github_review', ok({ ok: true, state: 'CHANGES_REQUESTED' }))
+    store.list = { todos: [closed('PR #12 리뷰 제출')], updatedAt: 2000 }
+    tool('todo_write', ok())
+    tool('skip_response', ok())
+
+    const feedback = handle.reset('다시 봐줘')
+
+    expect(feedback).toContain('You last delivered: post_github_review (CHANGES_REQUESTED).')
+  })
+
+  test('names no delivery when the request only skipped', () => {
+    const { tool, store, handle } = attached(onlyReflection)
+
+    handle.reset('first')
+    store.list = { todos: [closed('PR #12 리뷰 제출')], updatedAt: 2000 }
+    tool('todo_write', ok())
+    tool('skip_response', ok())
+
+    const feedback = handle.reset('second')
+
+    expect(feedback).toContain('"PR #12 리뷰 제출"')
+    expect(feedback).not.toContain('You last delivered')
   })
 
   test('in the TUI the final plain-text answer counts as what was said', () => {
