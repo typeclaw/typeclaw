@@ -40,6 +40,7 @@ JSON Schema–validated. `typeclaw init` scaffolds a `$schema` pointer at `./nod
 | `experimental.obsessiveTodo`      | `boolean`                                                      | live (new sessions)                          | experimental: record every actionable request as a todo so continuation resumes it; default `false`                                                                        |
 | `experimental.aggressiveMemory`   | `boolean`                                                      | restart                                      | experimental: build memory from channel messages the agent observed but never answered; default `false`                                                                    |
 | `experimental.reflectionInAction` | `boolean`                                                      | live                                         | experimental: at a repeated failure or a closed todo, pause the agent with what was asked, what it did, and one check; replaces `experimental.retrospect`; default `false` |
+| `experimental.classifier`         | `boolean`                                                      | live                                         | experimental: make the `models.classifier` profile available to classifier use cases (see [classifier models](#classifier-models)); default `false`                        |
 
 Plugin-owned config blocks live at the top level under their plugin name and are validated by the plugin's own `configSchema`.
 
@@ -150,6 +151,29 @@ Two well-known profiles ship with a built-in `thinkingLevel`: **`fast` defaults 
 The object form accepts `model` (a single ref) **or** `models` (a single ref or a fallback-chain array) — exactly one — plus the optional `thinkingLevel`. Bare string/array profile values keep working unchanged (no migration needed); a profile only becomes an object when you attach a `thinkingLevel`. Live-reloadable: a change lands on the next session without a container restart.
 
 Set it from the CLI with `typeclaw model set <profile> <ref> --thinking <level>` (targets that profile), or `typeclaw model thinking <level>` for the `default` profile's level. `--thinking default` clears a profile's override.
+
+### Classifier models
+
+The `classifier` profile holds classifier models: models that answer typed questions about structured state (a choice, a score, a yes/no probability) instead of chatting. It takes the same values as any other profile, a single ref or a fallback chain, and `modelOverrides` can override it per channel.
+
+```json
+{
+  "models": {
+    "default": "openai/gpt-5.4-nano",
+    "classifier": "typesafe/jev-latest"
+  },
+  "experimental": { "classifier": true }
+}
+```
+
+| Ref                   | Provider   | Credential                                                               |
+| --------------------- | ---------- | ------------------------------------------------------------------------ |
+| `typesafe/jev-latest` | `typesafe` | `TYPESAFE_API_KEY` (`typeclaw provider add typesafe`)                    |
+| `openai/gpt-6-luna`   | `openai`   | `OPENAI_API_KEY`; OpenAI Decisions API, Platform keys only (not ChatGPT) |
+
+`models.classifier` accepts only classifier models, and every other profile rejects them. `openai/gpt-6-luna` is both a chat model and a classifier: under `models.classifier` it names the classifier, anywhere else the chat model. The `typesafe` provider has no chat models, so its refs are valid only under `models.classifier`, and it is never offered as a chat model in `typeclaw init` or `typeclaw model set`.
+
+Classifier use cases run only when `experimental.classifier` is `true` and `models.classifier` is set. A provider key alone enables nothing, and `models.classifier` without the flag does nothing. With the flag on and no `models.classifier`, the agent logs a warning at boot and `typeclaw doctor` reports `config.classifier-profile` as a warning. No bundled feature uses the classifier yet; the flag and profile are the switch future use cases read.
 
 ## `modelOverrides`
 

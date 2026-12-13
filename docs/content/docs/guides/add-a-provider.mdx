@@ -28,9 +28,10 @@ typeclaw provider add moonshot-coding --key ... # Moonshot Kimi Code subscriptio
 typeclaw provider add opengateway --key ...     # OpenGateway — one key, many vendors
 typeclaw provider add inception --key ...       # Inception (Mercury 3) pay-as-you-go
 typeclaw provider add exaone --key ...          # LG EXAONE (K-EXAONE 2.5)
+typeclaw provider add typesafe --key ...        # TypeSafe (classifier models only)
 ```
 
-The supported providers are `openai`, `openai-codex`, `anthropic`, `fireworks`, `zai`, `zai-coding`, `xai`, `minimax`, `deepseek`, `upstage`, `moonshot`, `moonshot-coding`, `opengateway`, `inception`, and `exaone`. The key (or browser login) is stored in `secrets.json`, git-ignored like the rest of your credentials.
+The supported providers are `openai`, `openai-codex`, `anthropic`, `fireworks`, `zai`, `zai-coding`, `xai`, `minimax`, `deepseek`, `upstage`, `moonshot`, `moonshot-coding`, `opengateway`, `inception`, `exaone`, and `typesafe`. `typesafe` serves only classifier models, for the `classifier` profile. The key (or browser login) is stored in `secrets.json`, git-ignored like the rest of your credentials.
 
 <Callout type="info" title="OpenGateway: one key, many vendors">
   `opengateway` is a **gateway**, not a lab: a single OpenAI-compatible endpoint that routes to OpenAI, Anthropic,
@@ -84,6 +85,7 @@ Now routine turns run on the cheap `default`, and work that asks for `deep` (lik
 - **`fast`** — cheap/low-latency work.
 - **`deep`** — hard reasoning; bundled subagents like the code `reviewer` ask for this.
 - **`vision`** — image-capable model, used when a task includes images.
+- **`classifier`** — a classifier model (`typesafe/jev-latest` or `openai/gpt-6-luna`), used only when `experimental.classifier` is on. See [classifier models](/docs/reference/typeclaw-json#classifier-models).
 
 You can also define your own named profiles. An unknown profile name falls back to `default` with a one-time warning. A profile can map to a single model or a fallback chain.
 
