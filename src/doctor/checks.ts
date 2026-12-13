@@ -4,6 +4,7 @@ import { homedir } from 'node:os'
 import { join, relative } from 'node:path'
 
 import { type Config, loadConfigSync, validateConfig } from '@/config'
+import { classifierStatus } from '@/config/config'
 import {
   checkDockerAvailable,
   containerNameFromCwd,
@@ -51,6 +52,7 @@ export function buildStaticChecks(opts: { dockerExec?: DockerExec } & FileOwners
     agentFolderGitRepo(),
     hostOnly(agentFileOwnership(opts)),
     hostOnly(configValid()),
+    classifierProfile(),
     hostOnly(apparmorSandbox()),
     hostOnly(hostdHomeWritable()),
     hostOnly(wslDriveMount()),
@@ -282,6 +284,34 @@ function configValid(): DoctorCheck {
         status: 'error',
         message: result.reason,
         fix: { description: 'Edit typeclaw.json to resolve the validation error above.' },
+      }
+    },
+  }
+}
+
+export function classifierProfile(): DoctorCheck {
+  return {
+    name: 'config.classifier-profile',
+    category: 'config',
+    description: 'experimental.classifier has a models.classifier profile to run',
+    applies: (ctx) => ctx.hasAgentFolder,
+    async run(ctx) {
+      let cfg: Config
+      try {
+        cfg = loadConfigSync(ctx.cwd)
+      } catch {
+        return { status: 'skipped', message: 'typeclaw.json does not load; see config.valid' }
+      }
+      const status = classifierStatus(cfg, cfg.models)
+      if (status.kind === 'disabled') return { status: 'skipped', message: 'experimental.classifier is off' }
+      if (status.kind === 'enabled') return { status: 'ok', message: `classifier: ${status.refs.join(' → ')}` }
+      return {
+        status: 'warning',
+        message: 'experimental.classifier is on but models.classifier is unset; classifier use cases are skipped',
+        fix: {
+          description:
+            'Set a classifier model (`typeclaw model set classifier typesafe/jev-latest` or `openai/gpt-6-luna`), or turn experimental.classifier off.',
+        },
       }
     },
   }

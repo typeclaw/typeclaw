@@ -12,6 +12,7 @@ import { buildGitignore, GITIGNORE_FILE } from '@/init/gitignore'
 import {
   buildStaticChecks,
   bunRuntime,
+  classifierProfile,
   detectWindowsBindMountIssues,
   windowsBindMount,
   windowsSecretPerms,
@@ -37,6 +38,33 @@ function deps(overrides: Partial<WslDriveMountDeps> = {}): WslDriveMountDeps {
 }
 
 const ctx: CheckContext = { cwd: tmpdir(), hasAgentFolder: false }
+
+describe('classifierProfile', () => {
+  async function run(config: unknown) {
+    const cwd = mkdtempSync(join(tmpdir(), 'typeclaw-classifier-check-'))
+    writeFileSync(join(cwd, 'typeclaw.json'), JSON.stringify(config), 'utf8')
+    return classifierProfile().run({ cwd, hasAgentFolder: true })
+  }
+
+  test('warns when the flag is on and models.classifier is unset', async () => {
+    const result = await run({ experimental: { classifier: true } })
+    expect(result.status).toBe('warning')
+    expect(result.fix).toBeDefined()
+  })
+
+  test('passes when the flag and the profile are both set', async () => {
+    const result = await run({
+      models: { default: 'openai/gpt-5.4-nano', classifier: 'typesafe/jev-latest' },
+      experimental: { classifier: true },
+    })
+    expect(result.status).toBe('ok')
+  })
+
+  test('skips when the flag is off, even with a profile set', async () => {
+    const result = await run({ models: { default: 'openai/gpt-5.4-nano', classifier: 'typesafe/jev-latest' } })
+    expect(result.status).toBe('skipped')
+  })
+})
 
 describe('bunRuntime', () => {
   test('warns with an upgrade fix when the host Bun is older than the tested version', async () => {
