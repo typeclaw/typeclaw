@@ -1,3 +1,6 @@
+import { resolve as resolvePath } from 'node:path'
+
+import { splitBashCwdPrefix } from '@/agent/bash-cwd'
 import {
   TYPECLAW_INTERNAL_BASH_ENV,
   TYPECLAW_INTERNAL_BASH_PREPARE,
@@ -254,16 +257,23 @@ export default definePlugin({
     // (2) the working tree's `origin` remote. NOT from any `-R`/path in the
     // command (that is the attacker-controllable input the parser already
     // handles). The slug is still gated by the repos[] allowlist at mint time.
-    const resolveTrustedFallbackRepo = async ({
-      origin,
-      bashCwd,
-      sessionId,
-    }: Pick<ToolBeforeEvent, 'origin' | 'bashCwd' | 'sessionId'>): Promise<string | undefined> => {
-      if (origin?.kind === 'channel' && origin.adapter === 'github' && origin.workspace !== '') {
+    // `checkoutDir` is a bash cwd naming another folder: the agent chose that
+    // checkout, so only its `origin` counts. When it has none, the command must
+    // name its repo rather than silently target the conversation's.
+    const resolveTrustedFallbackRepo = async (
+      { origin, bashCwd, sessionId }: Pick<ToolBeforeEvent, 'origin' | 'bashCwd' | 'sessionId'>,
+      checkoutDir: string | undefined,
+    ): Promise<string | undefined> => {
+      if (
+        checkoutDir === undefined &&
+        origin?.kind === 'channel' &&
+        origin.adapter === 'github' &&
+        origin.workspace !== ''
+      ) {
         return origin.workspace
       }
       const fromCwd = await resolveGhDefaultRepoFromCwd(
-        bashCwd ?? ctx.agentDir,
+        checkoutDir ?? bashCwd ?? ctx.agentDir,
         createSessionTmpGitResolvers(ctx.agentDir, sessionId),
       )
       return fromCwd ?? undefined
@@ -299,8 +309,9 @@ export default definePlugin({
     const handleGhCommand = async (params: {
       event: Pick<ToolBeforeEvent, 'callId' | 'args' | 'origin' | 'sessionId' | 'bashCwd'>
       command: string
+      cwdPrefix: { prefix: string; dir: string } | null
     }): Promise<HookResult | 'fall-through'> => {
-      const { event, command } = params
+      const { event, command, cwdPrefix } = params
       // Analyze first WITHOUT the fallback: an explicit `-R`/path repo must win,
       // and we only pay for fallback resolution (a git subprocess) when the
       // command is otherwise repo-less. A trusted fallback is then applied ONLY to
@@ -312,7 +323,9 @@ export default definePlugin({
       let fallbackRepo: string | undefined
       let fallbackRepoUsed = false
       if (decision.kind === 'block' && decision.code === 'missing-repo') {
-        fallbackRepo = await resolveTrustedFallbackRepo(event)
+        const defaultDir = resolvePath(event.bashCwd ?? ctx.agentDir)
+        const cwdDir = cwdPrefix === null ? defaultDir : resolvePath(defaultDir, cwdPrefix.dir)
+        fallbackRepo = await resolveTrustedFallbackRepo(event, cwdDir === defaultDir ? undefined : cwdDir)
         if (fallbackRepo !== undefined) {
           const withFallback = analyzeGhCommand(command, fallbackRepo)
           if (withFallback.kind === 'inject') {
@@ -454,7 +467,7 @@ export default definePlugin({
       // `rewrittenCommand`, and only after the single-bare/safe-pipeline gate in
       // analyzeGhCommand, so this never rewrites a blocked or unsafe shape.
       if (decision.kind === 'inject' && decision.rewrittenCommand !== undefined) {
-        event.args.command = decision.rewrittenCommand
+        event.args.command = (cwdPrefix?.prefix ?? '') + decision.rewrittenCommand
       }
 
       // When NO per-repo App minter is available, prefer the token the operator
@@ -699,7 +712,8 @@ export default definePlugin({
           if (typeof command !== 'string') return
 
           if (command.includes('gh')) {
-            const ghResult = await handleGhCommand({ event, command })
+            const cwdPrefix = splitBashCwdPrefix(command)
+            const ghResult = await handleGhCommand({ event, command: cwdPrefix?.rest ?? command, cwdPrefix })
             const minted = reviewCredentials.get(event.callId)
             reviewCredentials.delete(event.callId)
             const expectedAccountIdentity = capturedReviewAccountIdentity(event.callId)

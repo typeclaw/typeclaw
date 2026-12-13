@@ -19,3 +19,16 @@ export function applyBashCwd(args: Record<string, unknown>): void {
   const dir = cwd.startsWith('/') || cwd.startsWith('./') || cwd.startsWith('../') ? cwd : `./${cwd}`
   args.command = `cd ${shellQuote(dir)} || exit\n${args.command}`
 }
+
+// Inverse of applyBashCwd for guards that judge a command's own shape: `cd` is a
+// builtin, so the prefix spawns nothing that could inherit a credential. Only the
+// exact prefix shape shellQuote produces is recognized, `'\''` escapes included.
+const BASH_CWD_PREFIX_RE = /^cd ([A-Za-z0-9_./:@%+=,-]+|'(?:[^']|'\\'')*') \|\| exit\n/
+
+export function splitBashCwdPrefix(command: string): { prefix: string; dir: string; rest: string } | null {
+  const match = BASH_CWD_PREFIX_RE.exec(command)
+  if (match === null) return null
+  const quoted = match[1] as string
+  const dir = quoted.startsWith("'") ? quoted.slice(1, -1).replaceAll("'\\''", "'") : quoted
+  return { prefix: match[0], dir, rest: command.slice(match[0].length) }
+}
