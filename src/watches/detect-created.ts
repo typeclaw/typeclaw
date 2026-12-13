@@ -1,5 +1,6 @@
 import { z } from 'zod'
 
+import { splitBashCwdPrefix } from '@/agent/bash-cwd'
 import { GITHUB_API_BASE } from '@/channels/adapters/github/auth-pat'
 import { canonicalGithubRepo } from '@/channels/github-repo'
 
@@ -191,7 +192,7 @@ function apiTargets(args: readonly string[], output: string): CreatedGithubTarge
 }
 
 export function detectCreatedGithubTargets(command: string, output: string): CreatedGithubTarget[] {
-  const [gh, group, action, ...rest] = literalArgs(command)
+  const [gh, group, action, ...rest] = literalArgs(splitBashCwdPrefix(command)?.rest ?? command)
   if (gh !== 'gh') return []
   const found =
     group === 'api' && action !== undefined
