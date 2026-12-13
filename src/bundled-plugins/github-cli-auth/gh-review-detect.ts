@@ -34,6 +34,9 @@ export type GhReviewDetectInput = {
   // Contents of the file named by `--input <file>`, when the caller resolved it.
   // Kept as an injected value so this module does no I/O and stays sync+pure.
   inputFileContents?: string | null
+  // The repo the runtime injects via GH_REPO when the command names none: a
+  // `gh pr review N` without `-R` or a PR URL still lands there.
+  defaultRepo?: string
 }
 
 // `gh api` accepts the endpoint with or without a leading slash
@@ -47,7 +50,7 @@ const DISMISSAL_ENDPOINT = /(?:^|\/)repos\/([^/\s]+)\/([^/\s]+)\/pulls\/(\d+)\/r
 export function detectReviewSubmission(input: GhReviewDetectInput): DetectedReview | null {
   const fileContents = input.inputFileContents ?? null
   for (const segment of ghSegments(input.command)) {
-    const detected = detectInGhSegment(segment, fileContents)
+    const detected = detectInGhSegment(segment, fileContents, input.defaultRepo)
     if (detected !== null) return detected
   }
   return null
@@ -89,7 +92,7 @@ export function detectReviewOutput(input: GhReviewDetectInput): DetectedReviewOu
       const out = detectApiReviewOutput(args, fileContents)
       if (out !== null) return out
     } else if (sub === 'pr' && args[2] === 'review') {
-      const out = detectPrReviewOutput(args)
+      const out = detectPrReviewOutput(args, input.defaultRepo)
       if (out !== null) return out
     }
   }
@@ -108,7 +111,7 @@ function detectApiReviewOutput(args: readonly string[], fileContents: string | n
   return { workspace: `${m[1]}/${m[2]}`, prNumber, state, source: 'api' }
 }
 
-function detectPrReviewOutput(args: readonly string[]): DetectedReviewOutput | null {
+function detectPrReviewOutput(args: readonly string[], defaultRepo: string | undefined): DetectedReviewOutput | null {
   const state: ReviewOutputState | null = args.includes('--approve')
     ? 'APPROVE'
     : args.includes('--request-changes')
@@ -117,7 +120,7 @@ function detectPrReviewOutput(args: readonly string[]): DetectedReviewOutput | n
         ? 'COMMENT'
         : null
   if (state === null) return null
-  const workspace = repoFromFlag(args)
+  const workspace = repoFromFlag(args) ?? defaultRepo ?? null
   const prNumber = prNumberArg(args)
   if (workspace === null || prNumber === null) return null
   return { workspace, prNumber, state, source: 'pr-review' }
@@ -168,10 +171,14 @@ function normalizeReviewState(value: string): ReviewOutputState | null {
 }
 
 // Each segment is the argv of one `gh` invocation found anywhere in the command.
-function detectInGhSegment(args: readonly string[], fileContents: string | null): DetectedReview | null {
+function detectInGhSegment(
+  args: readonly string[],
+  fileContents: string | null,
+  defaultRepo: string | undefined,
+): DetectedReview | null {
   const sub = args[1]
   if (sub === 'api') return detectApiReview(args, fileContents)
-  if (sub === 'pr' && args[2] === 'review') return detectPrReview(args)
+  if (sub === 'pr' && args[2] === 'review') return detectPrReview(args, defaultRepo)
   return null
 }
 
@@ -184,15 +191,15 @@ export type ReviewSubmissionAttempt = { workspace: string; prNumber: number }
 // response array can contain `"state":"APPROVED"` and a pulls URL, which would
 // otherwise make the backstop credit a review that never landed this turn. A read
 // is not an attempt and returns null here.
-export function detectReviewSubmissionAttempt(command: string): ReviewSubmissionAttempt | null {
+export function detectReviewSubmissionAttempt(command: string, defaultRepo?: string): ReviewSubmissionAttempt | null {
   for (const args of ghSegments(command)) {
-    const attempt = attemptInGhSegment(args)
+    const attempt = attemptInGhSegment(args, defaultRepo)
     if (attempt !== null) return attempt
   }
   return null
 }
 
-function attemptInGhSegment(args: readonly string[]): ReviewSubmissionAttempt | null {
+function attemptInGhSegment(args: readonly string[], defaultRepo: string | undefined): ReviewSubmissionAttempt | null {
   const sub = args[1]
   if (sub === 'api') {
     if (!isPostMethod(args)) return null
@@ -205,7 +212,7 @@ function attemptInGhSegment(args: readonly string[]): ReviewSubmissionAttempt | 
     return { workspace: `${m[1]}/${m[2]}`, prNumber }
   }
   if (sub === 'pr' && args[2] === 'review') {
-    const detected = detectPrReview(args)
+    const detected = detectPrReview(args, defaultRepo)
     return detected === null ? null : { workspace: detected.workspace, prNumber: detected.prNumber }
   }
   return null
@@ -315,7 +322,7 @@ function stringFieldFromFile(contents: string | null, field: string): string | n
   }
 }
 
-function detectPrReview(args: readonly string[]): DetectedReview | null {
+function detectPrReview(args: readonly string[], defaultRepo: string | undefined): DetectedReview | null {
   const verdict =
     args.includes('--approve') || args.includes('-a')
       ? 'APPROVE'
@@ -324,7 +331,7 @@ function detectPrReview(args: readonly string[]): DetectedReview | null {
         : null
   if (verdict === null) return null
   const urlTarget = prUrlTarget(args)
-  const workspace = repoFromFlag(args) ?? urlTarget?.workspace ?? null
+  const workspace = repoFromFlag(args) ?? urlTarget?.workspace ?? defaultRepo ?? null
   const prNumber = prNumberArg(args) ?? urlTarget?.prNumber ?? null
   if (workspace === null || prNumber === null) return null
   return { workspace, prNumber, verdict, source: 'pr-review' }
@@ -352,11 +359,19 @@ function repoFromFlag(args: readonly string[]): string | null {
   return null
 }
 
+// `gh pr review` flags that take the next token as their value; that token is
+// never the PR selector (`--body 12 5` reviews #5).
+const PR_REVIEW_VALUE_FLAGS = new Set(['-b', '--body', '-F', '--body-file', '-R', '--repo'])
+
 function prNumberArg(args: readonly string[]): number | null {
   const start = args.indexOf('review') + 1
   for (let i = start; i < args.length; i++) {
     const a = args[i]
     if (a === undefined) continue
+    if (PR_REVIEW_VALUE_FLAGS.has(a)) {
+      i += 1
+      continue
+    }
     if (a.startsWith('-')) continue
     if (/^\d+$/.test(a)) {
       const n = Number(a)

@@ -386,7 +386,12 @@ export default definePlugin({
       }
       let review: NoteReviewResult
       try {
-        review = await noteReviewCommand({ callId: event.callId, command, sessionId: event.sessionId })
+        review = await noteReviewCommand({
+          callId: event.callId,
+          command,
+          sessionId: event.sessionId,
+          ...(fallbackRepoUsed && decision.kind === 'inject' ? { defaultRepo: decision.repoSlug } : {}),
+        })
       } catch (error) {
         return await blockAfterLease({ block: true, reason: `Cannot capture review coverage: ${String(error)}` })
       }

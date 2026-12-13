@@ -64,10 +64,12 @@ export async function noteReviewCommand(args: {
   callId: string
   command: string
   sessionId?: string
+  defaultRepo?: string
 }): Promise<NoteReviewResult> {
   discardReviewCommand(args.callId)
   const inputFileContents = await readInputFile(args.command)
-  const detected = detectReviewSubmission({ command: args.command, inputFileContents })
+  const { defaultRepo } = args
+  const detected = detectReviewSubmission({ command: args.command, inputFileContents, defaultRepo })
   if (detected !== null) pending.set(args.callId, detected)
   // Record submission INTENT even when the verdict could not be extracted (a
   // missed shape): only such a command may later arm the backstop, so a reviews
@@ -79,11 +81,11 @@ export async function noteReviewCommand(args: {
     // INSTEAD of a submission attempt: the backstop only ever credits a decisive
     // verdict, so arming it for a COMMENT would just leave a stale attempt entry
     // that `commitReviewIfSucceeded`'s COMMENT branch returns before clearing.
-    const output = detectReviewOutput({ command: args.command, inputFileContents })
+    const output = detectReviewOutput({ command: args.command, inputFileContents, defaultRepo })
     if (output !== null && output.state === 'COMMENT') {
       pendingCommentOutput.set(args.callId, output)
     } else {
-      const attempt = detectReviewSubmissionAttempt(args.command)
+      const attempt = detectReviewSubmissionAttempt(args.command, defaultRepo)
       if (attempt !== null) submissionAttempts.set(args.callId, attempt)
     }
   }
