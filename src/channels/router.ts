@@ -1699,6 +1699,7 @@ export type SendSource = 'tool' | 'system'
 
 export type SendOptions = TransportSendOptions & {
   source?: SendSource
+  terminalReply?: boolean
   // Apply tool-send accounting to the originating conversation while delivering
   // elsewhere. The outbound target remains unchanged; only per-turn cap/dedup,
   // output bookkeeping, and continuation state use this key.
@@ -8746,19 +8747,29 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
         // and that user's plain reply was observed until they re-pinged.
         // Self-mentions (e.g. a quoted inbound) are excluded — we credit the
         // OTHERS we addressed, not ourselves.
-        if (text !== undefined) {
+        if (msg.text !== undefined) {
           const selfId = resolveSelfIdentity(live.key)?.id
-          for (const id of extractMentionedUserIds(msg.adapter, text)) {
+          for (const id of extractMentionedUserIds(msg.adapter, msg.text)) {
             if (id !== selfId) targets.add(id)
           }
         }
         if (targets.size > 0) {
+          const speaker = live.currentTurnAuthorId
+          const awaitingAnswer =
+            opts?.terminalReply === true &&
+            targets.size === 1 &&
+            speaker !== null &&
+            targets.has(speaker) &&
+            live.participants.some((p) => p.authorId === speaker && !p.isBot) &&
+            msg.text !== undefined &&
+            getQuestionSignal(msg.text).endedWithQuestion
           grantStickyForReplyTargets(
             stickyLedger,
             stickyGrantKeyId,
             Array.from(targets),
             adapterConfig.engagement,
             now(),
+            awaitingAnswer,
           )
         }
       }

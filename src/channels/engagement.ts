@@ -16,7 +16,7 @@ export const ENGAGEMENT_PATTERN_BODY_MAX_CHARS = 4096
 export type StickyCredit = { authorId: string; expiresAt: number }
 
 // Per-key sticky credit ledger. Each key (channel tuple) carries at most one
-// active credit per author at a time (subsequent grants overwrite expiry).
+// active credit per author at a time. A send can extend but not shorten it.
 export class StickyLedger {
   private byKey = new Map<string, Map<string, number>>()
 
@@ -26,7 +26,7 @@ export class StickyLedger {
       inner = new Map()
       this.byKey.set(key, inner)
     }
-    inner.set(authorId, expiresAt)
+    inner.set(authorId, Math.max(inner.get(authorId) ?? expiresAt, expiresAt))
   }
 
   // A live credit SLIDES its window forward (`now + windowMs`) rather than
@@ -376,12 +376,13 @@ export function grantStickyForReplyTargets(
   authorIds: readonly string[],
   config: EngagementConfig,
   now: number,
+  awaitingAnswer = false,
 ): void {
   if (config.stickiness === 'off') return
   const window = config.stickiness.perReply.window
-  for (const id of authorIds) {
-    ledger.grant(key, id, now + window)
-  }
+  // consume() slides the credit back to the ordinary window on the next follow-up.
+  const ttl = awaitingAnswer ? Math.max(window, 60 * 60_000) : window
+  for (const id of authorIds) ledger.grant(key, id, now + ttl)
 }
 
 export function matchesEngagementPattern(message: InboundMessage, pattern: EngagementPattern): boolean {

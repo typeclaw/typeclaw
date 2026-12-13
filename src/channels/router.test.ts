@@ -3724,6 +3724,60 @@ describe('ChannelRouter alias engagement', () => {
 })
 
 describe('ChannelRouter sticky credits', () => {
+  test.each([
+    { text: '지금 진행할까요?', progress: false, wake: true },
+    { text: 'Ready to proceed?', progress: true, wake: false },
+    { text: 'Ready to proceed.', progress: false, wake: false },
+    { text: 'Ready to proceed?', progress: false, wake: false, group: true },
+    { text: 'Proceed?', progress: false, wake: true, digest: true },
+    { text: 'Ready.', progress: false, wake: true, rewrite: 'Proceed?' },
+    { text: 'Proceed?', progress: false, wake: false, rewrite: 'Ready.' },
+  ])(
+    'a final question extends only a single speaker’s next follow-up: %j',
+    async ({ text, progress, wake, group, digest, rewrite }) => {
+      const nowRef = { value: 1000 }
+      const { router, sessions } = makeRouter(await tempDir(), {
+        nowRef,
+        ...(rewrite ? { reviewOutbound: async () => ({ text: rewrite }) } : {}),
+      })
+      router.registerOutbound('discord-bot', async () => ({ ok: true }))
+      const reply = createChannelReplyTool({ router, origin: KEY })
+      await router.route(inbound({ authorId: 'bob', externalMessageId: 'b1', text: 'hello' }))
+      if (!group) await router.__testing!.flushDebounce(KEY)
+      await router.route(inbound({ authorId: 'alice', externalMessageId: 'a1', text: '확인해 줘' }))
+      sessions[0]!.onPrompt = async () => {
+        await reply.execute(
+          'question',
+          { text, continue_after_reply: progress },
+          undefined,
+          undefined,
+          {} as Parameters<typeof reply.execute>[4],
+        )
+      }
+      await router.__testing!.flushDebounce(KEY)
+      sessions[0]!.onPrompt = undefined
+      sessions[0]!.prompts.length = 0
+
+      const followUp = async (authorId: string, text: string) => {
+        await router.route(inbound({ authorId, text, externalMessageId: text, isBotMention: false }))
+        await router.__testing!.flushDebounce(KEY)
+      }
+      if (digest) {
+        nowRef.value += 5 * 60_000
+        expect(await router.send({ ...KEY, text: 'Daily digest' })).toMatchObject({ ok: true })
+      }
+      nowRef.value += 20 * 60_000
+      await followUp('bob', 'not my decision')
+      expect(sessions[0]!.prompts).toHaveLength(0)
+      await followUp('alice', '아니, 취소해')
+      expect(sessions[0]!.prompts).toHaveLength(wake ? 1 : 0)
+      if (wake) expect(sessions[0]!.prompts[0]).toContain('아니, 취소해')
+      nowRef.value += 2 * 60_000
+      await followUp('alice', 'unrelated')
+      expect(sessions[0]!.prompts).toHaveLength(wake ? 1 : 0)
+    },
+  )
+
   test('agent-sent reply grants sticky to the inbound author for the next message', async () => {
     const dir = await tempDir()
     const nowRef = { value: 1000 }
