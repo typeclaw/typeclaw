@@ -2,7 +2,9 @@
 // this analyzer resolves configured remotes before selecting a per-repo token.
 
 import { spawn, type ChildProcess } from 'node:child_process'
+import { posix } from 'node:path'
 
+import { splitBashCwdPrefix } from '@/agent/bash-cwd'
 import { mapVirtualTmpPath } from '@/sandbox'
 
 import { GIT_CREDENTIAL_ENV_KEYS } from './git-credential-env'
@@ -217,26 +219,37 @@ export async function analyzeGitCommand(
   command: string,
   options: { cwd: string; resolvers: GitResolvers },
 ): Promise<GitCommandDecision> {
+  const prefix = splitBashCwdPrefix(command)
+  const body = prefix?.rest ?? command
   // clone-then-inspect is the established exception: the clone head is rebuilt
   // from a tiny grammar and the tail runs only after exec strips every token var.
-  if (!containsEscapeOrComment(command)) {
-    const cloneThenInspect = analyzeCloneThenInspect(command)
-    if (cloneThenInspect !== null) return cloneThenInspect
+  if (!containsEscapeOrComment(body)) {
+    const cloneThenInspect = analyzeCloneThenInspect(body)
+    if (cloneThenInspect !== null) {
+      if (prefix && cloneThenInspect.kind === 'inject' && cloneThenInspect.rewrittenCommand) {
+        return { ...cloneThenInspect, rewrittenCommand: prefix.prefix + cloneThenInspect.rewrittenCommand }
+      }
+      return cloneThenInspect
+    }
   }
 
-  const safeCd = parseSafeCdPrefix(command, options.cwd)
+  // Bash cd is logical: collapse .. before Git follows any symlink in the path.
+  const safeCd: SafeCd =
+    prefix && isLiteralDirectory(prefix.dir)
+      ? { kind: 'safe', cwd: posix.resolve(options.cwd, prefix.dir), rest: body.trim() }
+      : parseSafeCdPrefix(command, options.cwd)
   if (safeCd.kind === 'unsafe') return { kind: 'pass-through' }
   if (safeCd.kind === 'safe') {
     const invocation = parseMintableGitInvocation(safeCd.rest, safeCd.cwd)
     if (invocation !== null) {
       const decision = await decideStandalone(invocation, options.resolvers)
+      // The logical cwd is for probing only. Bash must still try the original cd.
+      if (prefix || decision.kind !== 'inject') return decision
       if (invocation.dashCCount > 0) {
-        if (decision.kind !== 'inject') return decision
         return decision.credentialOptional === true
           ? { kind: 'pass-through' }
           : { kind: 'block', reason: COMPOSITION_REASON }
       }
-      if (decision.kind !== 'inject') return decision
       return {
         ...decision,
         rewrittenCommand: safeCd.rest.replace(

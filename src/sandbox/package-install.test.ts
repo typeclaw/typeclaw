@@ -3,6 +3,12 @@ import { describe, expect, test } from 'bun:test'
 import { commandNeedsRealProc } from './package-install'
 
 describe('commandNeedsRealProc', () => {
+  test('only the command, not quoted cwd text, can require real proc', () => {
+    const prefix = "cd './notes; bun run example' || exit\n"
+    expect(commandNeedsRealProc(prefix + 'pwd')).toBe(false)
+    expect(commandNeedsRealProc(prefix + 'bun install')).toBe(true)
+  })
+
   test('flags package installs (add / install / i)', () => {
     expect(commandNeedsRealProc('bun add @googleworkspace/cli')).toBe(true)
     expect(commandNeedsRealProc('bun install')).toBe(true)

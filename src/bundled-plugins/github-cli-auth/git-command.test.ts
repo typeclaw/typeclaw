@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -431,6 +431,63 @@ describe('analyzeGitCommand — blocks', () => {
 describe('analyzeGitCommand — cd rewrite', () => {
   const ghRemote = resolvers({ resolveRemoteUrl: async () => 'https://github.com/acme/widgets.git' })
 
+  test.skipIf(process.platform === 'win32')('resolves the same remote as Bash after a symlink and ..', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'git-logical-cwd-'))
+    try {
+      const workspace = join(root, 'workspace')
+      const archive = join(workspace, 'archive')
+      await mkdir(join(archive, 'project'), { recursive: true })
+      await symlink('archive/project', join(workspace, 'project-link'))
+      for (const [dir, repo] of [
+        [workspace, 'logical'],
+        [archive, 'physical'],
+      ] as const) {
+        await Bun.$`git init -q ${dir}`
+        await Bun.$`git -C ${dir} remote add origin https://github.com/acme/${repo}.git`
+      }
+      const prefix = 'cd ./workspace/project-link/.. || exit\n'
+      const actual = await Bun.$`bash -c ${prefix + 'git -C . remote get-url origin'}`.cwd(root).text()
+      expect(actual.trim()).toBe('https://github.com/acme/logical.git')
+      const decision = await analyzeGitCommand(prefix + 'git -C . fetch origin', {
+        cwd: root,
+        resolvers: defaultGitResolvers,
+      })
+      expect(decision).toMatchObject({ kind: 'inject', repoSlug: 'acme/logical' })
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  test('a trailing newline is not a second Git command behind cwd', async () => {
+    const fetch = 'cd ./repo || exit\ngit fetch origin\n'
+    expect(await analyze(fetch, ghRemote)).toMatchObject({ kind: 'inject', repoSlug: 'acme/widgets' })
+    expect((await analyze(fetch + 'git push', ghRemote)).kind).toBe('block')
+  })
+
+  test.each(["cd './it'\\''s here' || exit\n", 'cd ./repo || exit\n'])('resolves Git behind %p', async (prefix) => {
+    const dirs: string[] = []
+    const remote = resolvers({
+      resolveRemoteUrl: async (cwd) => {
+        dirs.push(cwd)
+        return 'https://github.com/acme/widgets.git'
+      },
+    })
+    expect((await analyze(prefix + 'git fetch origin', remote)).kind).toBe('inject')
+    expect((await analyze(prefix + 'git -C sub fetch origin', remote)).kind).toBe('inject')
+    const dir = prefix.includes('repo') ? '/agent/repo' : "/agent/it's here"
+    expect(dirs).toEqual([dir, `${dir}/sub`])
+    expect((await analyze(prefix + 'git fetch origin && echo done', remote)).kind).toBe('block')
+  })
+
+  test('cwd survives a token-stripped clone and inspect rewrite', async () => {
+    const prefix = 'cd ./repo || exit\n'
+    const result = await analyze(prefix + 'git clone https://github.com/acme/widgets.git widgets && ls widgets')
+    expect(result).toMatchObject({
+      kind: 'inject',
+      rewrittenCommand: expect.stringContaining(prefix + '/usr/bin/git clone'),
+    })
+  })
+
   test('cd repo && git push is rewritten to git -C', async () => {
     const result = await analyze('cd workspace/repo && git push origin main', ghRemote)
     expect(result).toEqual({
@@ -440,12 +497,10 @@ describe('analyzeGitCommand — cd rewrite', () => {
       rewrittenCommand: "git -C '/agent/workspace/repo' push origin main",
     })
   })
-  test('cd repo || exit on its own line is rewritten like cd repo &&', async () => {
+  test('cd repo || exit on its own line stays in the brokered command', async () => {
     const result = await analyze("cd 'workspace/repo' || exit\ngit push origin main", ghRemote)
-    expect(result).toMatchObject({
-      kind: 'inject',
-      rewrittenCommand: "git -C '/agent/workspace/repo' push origin main",
-    })
+    expect(result).toMatchObject({ kind: 'inject', repoSlug: 'acme/widgets', access: 'write' })
+    expect(result).not.toHaveProperty('rewrittenCommand')
   })
   test('cd with absolute path', async () => {
     const result = await analyze('cd /agent/workspace/repo && git push', ghRemote)

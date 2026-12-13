@@ -138,6 +138,9 @@ describe('reconcileDependencyBinWrappers', () => {
     expect(dependencyBinUnavailableHint('opensoma session list', reconciliation)).toBe(
       '[typeclaw:capability-unavailable capability=dependency-bin dependency=opensoma bin=opensoma action=install]',
     )
+    const prefix = "cd './notes; opensoma examples' || exit\n"
+    expect(dependencyBinUnavailableHint(prefix + 'missing', reconciliation)).toBeUndefined()
+    expect(dependencyBinUnavailableHint(prefix + 'opensoma session list', reconciliation)).toContain('bin=opensoma')
   })
 
   test('never generates a wrapper for the denied typeclaw binary', async () => {

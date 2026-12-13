@@ -1,3 +1,5 @@
+import { splitBashCwdPrefix } from './bash-cwd'
+
 // Per-subagent bash capability policy. This is NOT the bwrap filesystem
 // sandbox (src/sandbox/) — that is role-derived and returns early for
 // trusted/owner callers. This is a subagent-capability boundary that must hold
@@ -599,6 +601,7 @@ function classifySegment(segment: Segment): void {
 
 export function enforceReviewerReadonlyBashPolicy(command: string): void {
   if (typeof command !== 'string' || command.trim().length === 0) return
+  command = splitBashCwdPrefix(command)?.rest ?? command
   // Single-quoted text is literal to bash, so backticks or `$(` inside a quoted
   // jq filter or markdown review body are not substitutions. Double quotes stay
   // in the scan because bash still substitutes inside them.

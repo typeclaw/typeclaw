@@ -21,6 +21,12 @@ const gqlJson = JSON.stringify({
   },
 })
 
+test('attributes creation output behind cwd but not a pipeline', () => {
+  const prefix = "cd './my checkout' || exit\n"
+  expect(detectCreatedGithubTargets(prefix + 'gh pr create', pr)).toEqual([prTarget])
+  expect(detectCreatedGithubTargets(prefix + 'gh pr create | cat', pr)).toEqual([])
+})
+
 test.each([
   ['gh pr create --title "새 PR" --body "본문"', `${pr}\n${pr}`, [prTarget]],
   ['gh issue create --title "새 이슈"', 'https://github.com/ACME/Widgets/issues/13\n', [issueTarget]],

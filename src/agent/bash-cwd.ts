@@ -1,4 +1,4 @@
-import { shellQuote } from '@/sandbox'
+import { shellQuote } from '@/sandbox/quote'
 
 export const CWD_DESCRIPTION =
   'Every call starts in the agent folder; set `cwd` to run in another directory instead of prefixing `cd`.'

@@ -16,6 +16,14 @@ function allows(command: string): boolean {
   }
 }
 
+test('cwd permits reviewer reads but not writes or additional shell commands', () => {
+  for (const prefix of ['', "cd './review repo' || exit\n"]) {
+    expect(allows(`${prefix}git status`)).toBe(true)
+    expect(allows(`${prefix}git add .`)).toBe(false)
+    expect(allows(`${prefix}pwd; rm file`)).toBe(false)
+  }
+})
+
 describe('reviewer read-only bash policy — allowed read-only workflows', () => {
   test.each([
     'gh pr view 42 --repo o/r --json title,body,headRefOid',

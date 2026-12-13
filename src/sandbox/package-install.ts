@@ -1,3 +1,5 @@
+import { splitBashCwdPrefix } from '@/agent/bash-cwd'
+
 // The bun subcommands whose work (or whose spawned child) reads the kernel-backed
 // /proc/self/{fd,maps} magic symlinks: package installs (add/install/i), the
 // package runners (x/create), and `run` (which can exec a package bin). Under the
@@ -23,7 +25,8 @@ const SHELL_COMMAND_SEPARATOR = /(?:&&|\|\||[;|&\n()])+/
 // never widens the sandbox surface, so erring toward catching more only improves
 // the error message. It is not an authorization boundary.
 export function commandNeedsRealProc(command: string): boolean {
-  return command.split(SHELL_COMMAND_SEPARATOR).some((segment) => segmentInvokesRealProcBun(segment.trim()))
+  const body = splitBashCwdPrefix(command)?.rest ?? command
+  return body.split(SHELL_COMMAND_SEPARATOR).some((segment) => segmentInvokesRealProcBun(segment.trim()))
 }
 
 function segmentInvokesRealProcBun(segment: string): boolean {

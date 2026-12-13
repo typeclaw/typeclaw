@@ -145,29 +145,33 @@ function githubOriginBashEvent(command: string, workspace: string): ToolBeforeEv
 
 const tokenResolver = (token: string) => async (): Promise<GithubTokenResolveResult> => ({ kind: 'token', token })
 
-test('review preflight rejects rotated minted actor and admits the original actor', async () => {
-  delete process.env.GH_TOKEN
-  delete process.env.GITHUB_TOKEN
-  setReviewCoverageCapture(async () => ({
-    expectedAccountIdentity: 'github:1',
-    inboundCoverage: [{ inputId: 'request-A', generation: 2 }],
-    backgroundCoverage: [],
-  }))
-  try {
-    let actor = 'github:2'
-    const before = await hookFor(async () => ({ kind: 'token', token: 'ghs_selected', accountIdentity: actor }))
-    const rejected = await before(bashEvent('gh api /repos/acme/widgets/pulls/5/reviews -f event=COMMENT'), hookCtx)
-    expect(rejected).toMatchObject({
-      block: true,
-      reason: expect.stringContaining('original GitHub review account identity changed'),
-    })
-    actor = 'github:1'
-    const allowed = await before(bashEvent('gh api /repos/acme/widgets/pulls/5/reviews -f event=COMMENT'), hookCtx)
-    expect(allowed).toBeUndefined()
-  } finally {
-    __resetReviewObserverForTest()
-  }
-})
+test.each(['', "cd './it'\\''s here' || exit\n"])(
+  'review preflight rejects rotated actors and admits the original behind %p',
+  async (prefix) => {
+    delete process.env.GH_TOKEN
+    delete process.env.GITHUB_TOKEN
+    setReviewCoverageCapture(async () => ({
+      expectedAccountIdentity: 'github:1',
+      inboundCoverage: [{ inputId: 'request-A', generation: 2 }],
+      backgroundCoverage: [],
+    }))
+    try {
+      let actor = 'github:2'
+      const before = await hookFor(async () => ({ kind: 'token', token: 'ghs_selected', accountIdentity: actor }))
+      const command = prefix + 'gh api /repos/acme/widgets/pulls/5/reviews -f event=COMMENT'
+      const rejected = await before(bashEvent(command), hookCtx)
+      expect(rejected).toMatchObject({
+        block: true,
+        reason: expect.stringContaining('original GitHub review account identity changed'),
+      })
+      actor = 'github:1'
+      const allowed = await before(bashEvent(command), hookCtx)
+      expect(allowed).toBeUndefined()
+    } finally {
+      __resetReviewObserverForTest()
+    }
+  },
+)
 const unavailableResolver = async (): Promise<GithubTokenResolveResult> => ({
   kind: 'unavailable',
   reason: 'adapter down',
@@ -948,6 +952,15 @@ describe('github-cli-auth plugin', () => {
     expect(result.content).toHaveLength(1)
   })
 
+  test('App auth: git in cwd alone cannot trigger a login hint on failure', async () => {
+    const { before, after } = await hooksFor(tokenResolver('ghs_minted'))
+    const event = bashEvent('cd ./git || exit\ncat logs')
+    const result = { content: [{ type: 'text' as const, text: GIT_LOGIN_FAILURE }], details: { exitCode: 1 } }
+    expect(await before(event, hookCtx)).toBeUndefined()
+    await after({ tool: 'bash', sessionId: 's', callId: 'c', result }, hookCtx)
+    expect(result.content).toHaveLength(1)
+  })
+
   test('App auth: a tokenless git remote step whose failure a pipeline hides still gets the git hint', async () => {
     delete process.env.GH_TOKEN
     delete process.env.GITHUB_TOKEN
@@ -965,22 +978,25 @@ describe('github-cli-auth plugin', () => {
     expect(result.content[1]?.text).toContain('[github-cli-auth:gitCredential]')
   })
 
-  test('App auth: a successful read of a saved git-fetch log gets no git hint', async () => {
-    delete process.env.GH_TOKEN
-    delete process.env.GITHUB_TOKEN
-    const { before, after } = await hooksFor(tokenResolver('ghs_minted'))
-    const event = bashEvent('cat git-fetch.log')
-    const result = {
-      content: [
-        { type: 'text' as const, text: "fatal: could not read Username for 'https://github.com': No such device" },
-      ],
-    }
+  test.each(['', "cd './notes; git fetch origin' || exit\n"])(
+    'App auth: reading a saved git-fetch log gets no git hint behind %p',
+    async (prefix) => {
+      delete process.env.GH_TOKEN
+      delete process.env.GITHUB_TOKEN
+      const { before, after } = await hooksFor(tokenResolver('ghs_minted'))
+      const event = bashEvent(prefix + 'cat git-fetch.log')
+      const result = {
+        content: [
+          { type: 'text' as const, text: "fatal: could not read Username for 'https://github.com': No such device" },
+        ],
+      }
 
-    expect(await before(event, hookCtx)).toBeUndefined()
-    await after({ tool: 'bash', sessionId: 's', callId: 'c', result } satisfies ToolAfterEvent, hookCtx)
+      expect(await before(event, hookCtx)).toBeUndefined()
+      await after({ tool: 'bash', sessionId: 's', callId: 'c', result } satisfies ToolAfterEvent, hookCtx)
 
-    expect(result.content).toHaveLength(1)
-  })
+      expect(result.content).toHaveLength(1)
+    },
+  )
 
   test('App auth: a graphql call with -R is minted and its output is left alone', async () => {
     delete process.env.GH_TOKEN

@@ -3,6 +3,7 @@ import { constants } from 'node:fs'
 import { lstat, mkdir, open, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
+import { splitBashCwdPrefix } from '@/agent/bash-cwd'
 import { validateDependencyBins, type DependencyBinIssue, type ResolvedDependencyBin } from '@/dependencies'
 
 export const DEPENDENCY_BIN_DIR_NAME = 'typeclaw-dependency-bin'
@@ -93,7 +94,8 @@ export function dependencyBinUnavailableHint(
   command: string,
   reconciliation: DependencyBinReconciliation,
 ): string | undefined {
-  const unavailable = reconciliation.unavailable.find((entry) => commandInvokesBin(command, entry.declaration.bin))
+  const body = splitBashCwdPrefix(command)?.rest ?? command
+  const unavailable = reconciliation.unavailable.find((entry) => commandInvokesBin(body, entry.declaration.bin))
   if (unavailable === undefined) return undefined
   const declaration = unavailable.declaration
   return `[typeclaw:capability-unavailable capability=dependency-bin dependency=${declaration.package} bin=${declaration.bin} action=install]`

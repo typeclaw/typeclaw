@@ -553,6 +553,7 @@ export default definePlugin({
     const handleGitCommand = async (params: {
       event: Pick<ToolBeforeEvent, 'callId' | 'args' | 'origin' | 'bashCwd'>
       command: string
+      cwdPrefix: ReturnType<typeof splitBashCwdPrefix>
       agentDir: string
       sessionId: string
     }): Promise<HookResult> => {
@@ -568,7 +569,10 @@ export default definePlugin({
       if (decision.kind === 'pass-through') {
         // Only App auth funds standalone reads, so only there is "run it standalone" true advice.
         if (hasAppTokenResolver()) {
-          unbrokeredGitCalls.set(event.callId, { multiRepo: decision.multiRepo === true, command })
+          unbrokeredGitCalls.set(event.callId, {
+            multiRepo: decision.multiRepo === true,
+            command: params.cwdPrefix?.rest ?? command,
+          })
           for (const callId of unbrokeredGitCalls.keys()) {
             if (unbrokeredGitCalls.size <= UNBROKERED_GIT_CALLS_CAP) break
             unbrokeredGitCalls.delete(callId)
@@ -698,7 +702,7 @@ export default definePlugin({
           trustedEnv: trustedGitTransportEnv,
         },
       )
-      if (grantedPush !== undefined) event.args.command = grantedPush.command
+      if (grantedPush !== undefined) event.args.command = (params.cwdPrefix?.prefix ?? '') + grantedPush.command
       else if (decision.rewrittenCommand !== undefined) event.args.command = decision.rewrittenCommand
       noteGitCredential(
         credentials.map(({ repoSlug, token }) => ({
@@ -716,9 +720,10 @@ export default definePlugin({
           const command = event.args.command
           if (typeof command !== 'string') return
 
-          if (command.includes('gh')) {
-            const cwdPrefix = splitBashCwdPrefix(command)
-            const ghResult = await handleGhCommand({ event, command: cwdPrefix?.rest ?? command, cwdPrefix })
+          const cwdPrefix = splitBashCwdPrefix(command)
+          const body = cwdPrefix?.rest ?? command
+          if (body.includes('gh')) {
+            const ghResult = await handleGhCommand({ event, command: body, cwdPrefix })
             const minted = reviewCredentials.get(event.callId)
             reviewCredentials.delete(event.callId)
             const expectedAccountIdentity = capturedReviewAccountIdentity(event.callId)
@@ -728,7 +733,9 @@ export default definePlugin({
               const rawOverlay = event.args[TYPECLAW_INTERNAL_BASH_ENV]
               const overlay =
                 rawOverlay !== null && typeof rawOverlay === 'object' ? (rawOverlay as Record<string, string>) : {}
-              const tokens = effectiveGhTokensForCommand(String(event.args.command), {
+              // The -R rewrite retains the prefix. Verify the final argv without re-tokenizing the directory.
+              const finalBody = String(event.args.command).slice(cwdPrefix?.prefix.length ?? 0)
+              const tokens = effectiveGhTokensForCommand(finalBody, {
                 ...(inherited !== undefined ? { [inherited.envName]: inherited.value } : {}),
                 ...overlay,
               })
@@ -754,8 +761,14 @@ export default definePlugin({
             if (ghResult !== 'fall-through') return ghResult
           }
 
-          if (command.includes('git')) {
-            return await handleGitCommand({ event, command, agentDir: ctx.agentDir, sessionId: event.sessionId })
+          if (body.includes('git')) {
+            return await handleGitCommand({
+              event,
+              command,
+              cwdPrefix,
+              agentDir: ctx.agentDir,
+              sessionId: event.sessionId,
+            })
           }
           return
         },

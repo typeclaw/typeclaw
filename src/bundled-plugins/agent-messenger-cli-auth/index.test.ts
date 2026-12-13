@@ -66,6 +66,28 @@ async function runShell(command: string, env: Record<string, string>): Promise<s
 }
 
 describe('agentMessengerMintHook', () => {
+  test.each(['', "cd './my repo' || exit\n"])(
+    'keeps the cwd check before the isolated bot launch: %p',
+    async (prefix) => {
+      const before = hook({ SLACK_BOT_TOKEN: SLACK_TOKEN })
+      const event = bashEvent(prefix + 'agent-slackbot whoami', spawnedBy('trusted'))
+      expect(await before(event, {} as never)).toBeUndefined()
+      const prepare = event.args[TYPECLAW_INTERNAL_BASH_PREPARE]
+      if (typeof prepare !== 'function') throw new Error('missing bot launch')
+      const prepared = await prepare()
+      try {
+        expect(prepared.command).toBe(
+          `${prefix}cd '${MINTED_PROFILE_SANDBOX_DIR}/home' && exec '${process.execPath}' '${entrypoint}' 'whoami'`,
+        )
+      } finally {
+        await prepared.cleanup()
+      }
+      const chained = bashEvent(prefix + 'agent-slackbot whoami | sort', spawnedBy('trusted'))
+      expect((await before(chained, {} as never))?.block).toBe(true)
+      expect(chained.args[TYPECLAW_INTERNAL_BASH_PREPARE]).toBeUndefined()
+    },
+  )
+
   test('mints a single-bot profile and launches the resolved CLI with it, removing it afterwards', async () => {
     // given
     const event = bashEvent('agent-slackbot message send C0123456789 "hi there"', spawnedBy('trusted'))

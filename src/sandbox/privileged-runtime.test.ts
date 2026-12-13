@@ -33,6 +33,21 @@ describe('resolvePrivilegedSandboxRuntime', () => {
     await rm(root, { recursive: true, force: true })
   })
 
+  test.each(['', "cd './my repo' || exit\n"])('Git identity and management restrictions behind %p', async (prefix) => {
+    const resolve = (command: string) =>
+      resolvePrivilegedSandboxRuntime({ agentDir, homeDir: home, command: prefix + command })
+    const runtime = await resolve('git status')
+    try {
+      expect(runtime.env.HOME).toBe(agentDir)
+      expect(runtime.env.GIT_CONFIG_GLOBAL).toBe('/tmp/.gitconfig')
+    } finally {
+      await cleanupPrivilegedSandboxRuntime(runtime)
+    }
+    expect((await resolve('git fetch origin')).env.GIT_CONFIG_GLOBAL).toBe('/dev/null')
+    expect((await resolve('git status && echo done')).mounts).toEqual([])
+    await expect(resolve('git credential fill')).rejects.toThrow('credential or token management')
+  })
+
   test('ordinary privileged bash receives no credential-bearing config mounts or env', async () => {
     const gws = path.join(agentDir, 'workspace', '.config', 'gws')
     const messenger = path.join(agentDir, 'workspace', '.config', 'agent-messenger')

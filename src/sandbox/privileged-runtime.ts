@@ -2,6 +2,8 @@ import { chmod, lstat, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises
 import { homedir, tmpdir } from 'node:os'
 import path from 'node:path'
 
+import { splitBashCwdPrefix } from '@/agent/bash-cwd'
+
 import { SandboxPolicyError } from './errors'
 import type { SandboxMount } from './policy'
 
@@ -47,15 +49,16 @@ export async function resolvePrivilegedSandboxRuntime(options: {
   homeDir?: string
 }): Promise<PrivilegedSandboxRuntime> {
   const runtime = emptyRuntime()
+  const command = splitBashCwdPrefix(options.command)?.rest ?? options.command
   // TYPECLAW_GIT_TOKEN is set only after the auth analyzer accepts a Git command.
   // Trust that decision rather than reparsing its command with a less capable
   // detector (notably, the analyzer accepts quoted `git` executables).
-  if (options.env?.TYPECLAW_GIT_TOKEN !== undefined || containsGitInvocation(options.command)) {
+  if (options.env?.TYPECLAW_GIT_TOKEN !== undefined || containsGitInvocation(command)) {
     runtime.env.HOME = options.agentDir
     runtime.env.GIT_CONFIG_GLOBAL = '/dev/null'
     runtime.env.GIT_CONFIG_NOSYSTEM = '1'
   }
-  const parsed = parseStandaloneCommand(options.command)
+  const parsed = parseStandaloneCommand(command)
   if (parsed === null) return runtime
 
   const homeDir = options.homeDir ?? homedir()
