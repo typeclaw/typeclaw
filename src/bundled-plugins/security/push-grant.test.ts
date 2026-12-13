@@ -95,6 +95,22 @@ afterEach(() => {
 })
 
 describe('pushing to configured channels.github.repos without the gitExfil bypass', () => {
+  test.skipIf(process.platform === 'win32')(
+    'a missing cwd component still stops a brokered fetch and granted push',
+    async () => {
+      const run = await composedHooks()
+      const prefix = 'cd ./workspace/widgets/missing/.. || exit\n'
+      const fetch = await run(prefix + 'git fetch origin')
+      const push = await run(prefix + 'git push origin topic')
+      for (const { result, event } of [fetch, push]) {
+        expect(result).toBeUndefined()
+        expect(event.args[TYPECLAW_INTERNAL_BASH_ENV]).toMatchObject({ TYPECLAW_GIT_EXPECTED_REPO: 'acme/widgets' })
+      }
+      expect(push.event.args.command).toContain("'refs/heads/topic:refs/heads/topic'")
+      expect([fetch, push].map(({ event }) => String(event.args.command).startsWith(prefix))).toEqual([true, true])
+    },
+  )
+
   // Model-driven bash only runs in the Linux container; the broker's POSIX shell
   // grammar does not resolve `cd C:\...`, so on Windows the grant (correctly)
   // fails closed. The deny-direction tests below still run everywhere.
