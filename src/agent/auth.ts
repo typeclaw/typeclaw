@@ -4,6 +4,7 @@ import { ModelRuntime } from '@earendil-works/pi-coding-agent'
 
 import { getConfig, resolveModel } from '@/config'
 import {
+  classifierModelsOf,
   KNOWN_PROVIDERS,
   providerForModelRef,
   supportsApiKey,
@@ -83,12 +84,19 @@ async function createProviderAuth(providerId: KnownProviderId): Promise<Provider
   return { modelRuntime }
 }
 
+// The passed list replaces pi's per-provider catalog, so it carries the
+// curated classifier models too. pi keeps model types apart: chat lookups never
+// see a classifier and `getModelOfType('classifier', ...)` never sees a chat
+// model, even when both share an id (`openai/gpt-6-luna`).
 function toRuntimeProviderConfig(provider: (typeof KNOWN_PROVIDERS)[KnownProviderId]): RuntimeProviderConfig {
   return {
     name: provider.name,
     baseUrl: provider.baseUrl,
     api: Object.values(provider.models)[0]?.api,
-    models: Object.values(provider.models) as RuntimeProviderConfig['models'],
+    models: [
+      ...Object.values(provider.models),
+      ...Object.values(classifierModelsOf(provider.id)),
+    ] as RuntimeProviderConfig['models'],
   }
 }
 
