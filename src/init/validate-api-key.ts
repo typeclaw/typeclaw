@@ -36,6 +36,9 @@ const PROVIDER_PROBE: Partial<Record<KnownProviderId, Probe>> = {
   // key, so probing it would vouch for garbage.
   // exaone has no probe: the platform documents only /v1/chat/completions, and an
   // undocumented /v1/models could reject a valid key.
+  // TypeSafe's OpenAPI documents GET /v1/models (401 on a bad key). Its list
+  // shape is undocumented, so any JSON object counts.
+  typesafe: { url: 'https://api.typesafe.ai/v1/models', authHeader: 'bearer', successShape: 'json-object' },
 }
 
 // When a base-URL override (ANTHROPIC_BASE_URL / OPENAI_BASE_URL) points at a
@@ -202,6 +205,7 @@ export const API_KEY_DASHBOARD_URL: Partial<Record<KnownProviderId, string>> = {
   // The overview page hosts the "Get an API Key" entry point; there is no
   // separate console host.
   exaone: 'https://docs.exaone.ai/en/docs/overview',
+  typesafe: 'https://console.typesafe.ai/keys',
 }
 
 // MiniMax sells the same `minimax` provider under two billing surfaces that

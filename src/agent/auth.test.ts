@@ -6,7 +6,7 @@ import { join } from 'node:path'
 
 import { resolveModel } from '@/config'
 import { __resetConfigForTesting, reloadConfig } from '@/config/config'
-import { KNOWN_PROVIDERS, supportsApiKey } from '@/config/providers'
+import { classifierModelsOf, KNOWN_PROVIDERS, supportsApiKey } from '@/config/providers'
 
 import { getAuthFor, invalidateProviderAuthCache } from './auth'
 
@@ -39,8 +39,12 @@ describe('getAuthFor', () => {
       const key = `test-${provider.id}`
       process.env[provider.apiKeyEnv] = key
       const { modelRuntime } = await getAuthFor(provider.id)
-      const modelId = Object.keys(provider.models)[0]!
-      const auth = await modelRuntime.getAuth(resolveModel(`${provider.id}/${modelId}`))
+      const chatModelId = Object.keys(provider.models)[0]
+      const model =
+        chatModelId !== undefined
+          ? resolveModel(`${provider.id}/${chatModelId}`)
+          : Object.values(classifierModelsOf(provider.id))[0]!
+      const auth = await modelRuntime.getAuth(model)
       expect(auth?.auth.apiKey).toBe(key)
     }
   })
@@ -97,6 +101,51 @@ describe('getAuthFor', () => {
     } finally {
       globalThis.fetch = originalFetch
     }
+  })
+
+  // Our registered model list replaces pi's provider catalog, so the curated
+  // classifiers must be registered too, and kept apart from a chat model that
+  // shares their id.
+  test('registers curated classifiers apart from chat models and routes classify to their API', async () => {
+    process.env.OPENAI_API_KEY = 'openai-key'
+    process.env.TYPESAFE_API_KEY = 'typesafe-key'
+    const { modelRuntime } = await getAuthFor('openai')
+
+    expect(modelRuntime.getModelOfType('chat', 'openai', 'gpt-6-luna')?.api).toBe('openai-responses')
+    expect(modelRuntime.getModelOfType('classifier', 'openai', 'gpt-6-luna')?.api).toBe('openai-decisions')
+    expect(modelRuntime.getModelOfType('chat', 'typesafe', 'jev-latest')).toBeUndefined()
+
+    const originalFetch = globalThis.fetch
+    const requested: Array<{ url: string; authorization: string | null }> = []
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init)
+      requested.push({ url: request.url, authorization: request.headers.get('authorization') })
+      return new Response('{"error":{"message":"routing probe"}}', {
+        status: 401,
+        headers: { 'content-type': 'application/json' },
+      })
+    }) as typeof fetch
+    try {
+      for (const [provider, id] of [
+        ['openai', 'gpt-6-luna'],
+        ['typesafe', 'jev-latest'],
+      ] as const) {
+        const model = modelRuntime.getModelOfType('classifier', provider, id)!
+        const result = await modelRuntime.classify(model, {
+          state: { message: 'ping' },
+          questions: {
+            ok: { type: 'bool', instructions: 'Is this a ping?', criteria: { true: 'A ping', false: 'Not a ping' } },
+          },
+        })
+        expect(result.stopReason).toBe('error')
+      }
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+    expect(requested.map((r) => [new URL(r.url).origin, r.authorization])).toEqual([
+      ['https://api.openai.com', 'Bearer openai-key'],
+      ['https://api.typesafe.ai', 'Bearer typesafe-key'],
+    ])
   })
 
   test('initial-provider runtime resolves a typeclaw-only fallback provider', async () => {

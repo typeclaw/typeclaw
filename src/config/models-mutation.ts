@@ -14,6 +14,7 @@ import {
 import { commitConfigWriteSync, ConfigWriteRefusedError, readConfigForWriteSync } from './config-commits'
 import { withConfigFileLockSync } from './config-file-lock'
 import {
+  DEFAULT_MODEL_REF,
   KNOWN_PROVIDERS,
   isKnownModelRef,
   isModelRef,
@@ -281,10 +282,9 @@ function writeProfile(
   // to undefined); otherwise the existing per-profile level is preserved.
   const level = thinkingOverride !== undefined ? thinkingOverride[0] : rawProfileThinkingLevel(existing?.[profile])
   const value = withRawProfileThinkingLevel(ref, level)
-  const next: RawModels = existing === null ? { default: value } : { ...existing, [profile]: value }
-  if (existing === null && profile !== 'default') {
-    next.default = ref
-  }
+  // With no `models` on disk the agent runs on the schema's implicit default;
+  // write that down so setting another profile never changes the chat default.
+  const next: RawModels = { ...(existing ?? { default: DEFAULT_MODEL_REF }), [profile]: value }
   return writeModels(cwd, next, message, customModel)
 }
 

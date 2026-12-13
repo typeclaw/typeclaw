@@ -16,6 +16,7 @@ import { isWindows } from '@/shared'
 import {
   buildConfigMigrationCommitMessage,
   __resetConfigForTesting,
+  classifierStatus,
   configSchema,
   extractPluginConfigs,
   expandMountPath,
@@ -518,6 +519,61 @@ describe('resolveProfile', () => {
     const result = resolveProfile(withThinking, 'deep')
     expect(result.fellBackToDefault).toBe(true)
     expect(result.thinkingLevel).toBe('high')
+  })
+})
+
+describe('classifier profile', () => {
+  test('models.classifier takes classifier refs as a single ref or a chain', () => {
+    const parsed = configSchema.parse({
+      models: { default: VALID_MODEL, classifier: ['typesafe/jev-latest', 'openai/gpt-6-luna'] },
+    })
+    expect(parsed.models.classifier).toEqual(profileEntry('typesafe/jev-latest', 'openai/gpt-6-luna'))
+  })
+
+  test('models.classifier rejects chat models', () => {
+    const result = configSchema.safeParse({ models: { default: VALID_MODEL, classifier: 'openai/gpt-6-sol' } })
+    expect(result.success).toBe(false)
+    expect(JSON.stringify(result.error?.issues)).toContain('not a classifier model')
+  })
+
+  test('chat profiles reject classifier-only models, in models and modelOverrides', () => {
+    for (const input of [
+      { models: { default: 'typesafe/jev-latest' } },
+      { models: { default: VALID_MODEL, fast: [VALID_MODEL, 'typesafe/jev-latest'] } },
+      { modelOverrides: { slack: { match: ['slack:*'], models: { default: 'typesafe/jev-latest' } } } },
+    ]) {
+      expect(configSchema.safeParse(input).success).toBe(false)
+    }
+  })
+
+  test('a shared id is a chat model outside models.classifier', () => {
+    const parsed = configSchema.parse({
+      models: { default: 'openai/gpt-6-luna', classifier: 'openai/gpt-6-luna' },
+      modelOverrides: { slack: { match: ['slack:*'], models: { classifier: 'typesafe/jev-latest' } } },
+    })
+    expect(parsed.models.default).toEqual(profileEntry('openai/gpt-6-luna'))
+    expect(parsed.modelOverrides.slack!.models.classifier).toEqual(profileEntry('typesafe/jev-latest'))
+  })
+
+  test('a session asking for the classifier profile gets the default chat chain', () => {
+    const models = parseModels({ default: VALID_MODEL, classifier: 'typesafe/jev-latest' })
+    const result = resolveProfile(models, 'classifier')
+    expect(result.refs).toEqual(modelRefList(VALID_MODEL))
+    expect(result.fellBackToDefault).toBe(true)
+  })
+
+  test('only the flag and the profile together enable the classifier', () => {
+    const withProfile = parseModels({ default: VALID_MODEL, classifier: 'typesafe/jev-latest' })
+    const without = parseModels({ default: VALID_MODEL })
+    const on = { experimental: { ...configSchema.parse({}).experimental, classifier: true } }
+    const off = configSchema.parse({})
+    expect(off.experimental.classifier).toBe(false)
+    expect(classifierStatus(on, withProfile)).toEqual({
+      kind: 'enabled',
+      refs: modelRefList('typesafe/jev-latest'),
+    })
+    expect(classifierStatus(on, without)).toEqual({ kind: 'unset' })
+    expect(classifierStatus(off, withProfile)).toEqual({ kind: 'disabled' })
   })
 })
 

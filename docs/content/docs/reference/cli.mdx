@@ -55,7 +55,7 @@ typeclaw model list                                # current profiles
 typeclaw model list --available                    # every known provider/model ref
 ```
 
-Profiles (`default`, `fast`, `deep`, `vision`, or any custom name) map to a single ref or a fallback chain. Unknown profile names resolve to `default` with a one-time warning at session construction.
+Profiles (`default`, `fast`, `deep`, `vision`, or any custom name) map to a single ref or a fallback chain. Unknown profile names resolve to `default` with a one-time warning at session construction. `classifier` holds classifier models only (`typeclaw model set classifier typesafe/jev-latest`); see [classifier models](/docs/reference/typeclaw-json#classifier-models).
 
 ## Roles
 

@@ -1,5 +1,5 @@
 import type { ThinkingLevel } from '@earendil-works/pi-agent-core'
-import type { KnownApi, Model } from '@earendil-works/pi-ai'
+import type { ClassifierApi, ClassifierModel, KnownApi, Model } from '@earendil-works/pi-ai'
 
 // Authentication mechanism a provider supports. `api-key` reads a static key
 // from .env (the original path); `oauth` runs a browser flow at init time and
@@ -19,7 +19,13 @@ type KnownProvider = {
   auth: ReadonlyArray<AuthMethod>
   apiKeyEnv: string | null
   oauthProviderId: string | null
+  // Chat models, the only ones a session, profile or picker can run.
   models: Record<string, Model<KnownApi>>
+  // Classifier models (pi-ai `type: "classifier"`), usable only through
+  // `ModelRuntime.classify()` and only from the `models.classifier` profile.
+  // Keyed separately because one id can name both a chat model and a
+  // classifier (`openai/gpt-6-luna`).
+  classifierModels?: Record<string, ClassifierModel<ClassifierApi>>
 }
 
 // Curated provider + model table. Provider ids remain the allowlist for
@@ -226,6 +232,27 @@ export const KNOWN_PROVIDERS = {
           supportsMidConvoEffort: true,
           supportsExplicitPromptCacheMode: true,
         },
+      },
+    },
+    // OpenAI Decisions API, Platform API keys only (not on the ChatGPT
+    // subscription). Record mirrors pi-ai 1.5.2's catalog.
+    classifierModels: {
+      'gpt-6-luna': {
+        type: 'classifier',
+        id: 'gpt-6-luna',
+        name: 'GPT-6 Luna',
+        api: 'openai-decisions',
+        provider: 'openai',
+        baseUrl: 'https://api.openai.com/v1',
+        input: ['text', 'image'],
+        cost: {
+          input: 0.1,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          tiers: [{ inputTokensAbove: 272000, input: 0.2, output: 0, cacheRead: 0, cacheWrite: 0 }],
+        },
+        contextWindow: 922000,
       },
     },
   },
@@ -1630,6 +1657,32 @@ export const KNOWN_PROVIDERS = {
       },
     },
   },
+  // TypeSafe System One. Classifier-only: no chat models, so it never appears
+  // in chat pickers and chat profiles reject its refs. Record mirrors pi-ai
+  // 1.5.2's catalog.
+  typesafe: {
+    id: 'typesafe',
+    name: 'TypeSafe',
+    baseUrl: 'https://api.typesafe.ai/v1/',
+    auth: ['api-key'],
+    apiKeyEnv: 'TYPESAFE_API_KEY',
+    oauthProviderId: null,
+    models: {},
+    classifierModels: {
+      'jev-latest': {
+        type: 'classifier',
+        id: 'jev-latest',
+        name: 'Jev',
+        api: 'typesafe-system-one',
+        provider: 'typesafe',
+        baseUrl: 'https://api.typesafe.ai/v1/',
+        input: ['text', 'image'],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: 64000,
+        compat: { imageInput: 'assets', sendImageOptInHeader: true },
+      },
+    },
+  },
 } as const satisfies Record<string, KnownProvider>
 
 export type KnownProviderId = keyof typeof KNOWN_PROVIDERS
@@ -1734,6 +1787,13 @@ export const KNOWN_PROVIDER_VENDORS = {
     name: 'OpenGateway',
     providers: ['opengateway'],
   },
+  // Classifier-only. The init chat picker lists only vendors with chat models,
+  // so this row shows up in `provider add` but never as a default-model choice.
+  typesafe: {
+    id: 'typesafe',
+    name: 'TypeSafe (classifier)',
+    providers: ['typesafe'],
+  },
 } as const satisfies Record<string, KnownProviderVendor>
 
 export type KnownProviderVendorId = keyof typeof KNOWN_PROVIDER_VENDORS
@@ -1796,6 +1856,27 @@ export function isKnownModelRef(value: string): value is KnownModelRef {
 
 export function isModelRef(value: string): value is ModelRef {
   return /^[a-z0-9][a-z0-9-]*\/[^\s/][^\s]*$/.test(value) && knownProviderForModelRef(value) !== null
+}
+
+// A ref a chat profile may hold: curated or custom, on a provider that serves
+// chat models. Refs on classifier-only providers (`typesafe/...`) are not.
+export function isChatModelRef(value: string): value is ModelRef {
+  return isModelRef(value) && Object.keys(KNOWN_PROVIDERS[providerForModelRef(value)].models).length > 0
+}
+
+export function classifierModelsOf(providerId: KnownProviderId): Record<string, ClassifierModel<ClassifierApi>> {
+  return (KNOWN_PROVIDERS[providerId] as KnownProvider).classifierModels ?? {}
+}
+
+// Curated classifier refs, the only refs `models.classifier` accepts.
+export function listKnownClassifierRefs(): string[] {
+  return (Object.keys(KNOWN_PROVIDERS) as KnownProviderId[]).flatMap((providerId) =>
+    Object.keys(classifierModelsOf(providerId)).map((modelId) => `${providerId}/${modelId}`),
+  )
+}
+
+export function isKnownClassifierRef(value: string): value is ModelRef {
+  return listKnownClassifierRefs().includes(value)
 }
 
 // The default we hand to scaffolded `typeclaw.json` and the schema's

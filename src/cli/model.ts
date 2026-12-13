@@ -22,6 +22,7 @@ import {
   type ModelProfileEntry,
 } from '@/config/models-mutation'
 import {
+  isKnownClassifierRef,
   isKnownModelRef,
   isModelRef,
   KNOWN_PROVIDERS,
@@ -599,7 +600,8 @@ export async function resolveExplicitRef(
   ref: string,
   loadCatalog: () => Promise<{ options: ModelOption[] }> = fetchModelOptions,
 ): Promise<PickedModelRef> {
-  if (isKnownModelRef(ref)) return { ref }
+  // Classifier refs are curated and never in the chat catalog.
+  if (isKnownModelRef(ref) || isKnownClassifierRef(ref)) return { ref }
   // Intentionally NOT rejecting refs that miss our shipped registry — not even
   // for a closed-set provider like openai-codex. The registry is a snapshot, not
   // an authoritative catalog: OpenAI ships new Codex models (e.g. the gpt-5.6

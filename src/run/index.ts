@@ -52,6 +52,7 @@ import { RecoveryOutbox } from '@/channels/recovery-outbox'
 import { createTunnelBridge, type TunnelBridge } from '@/channels/tunnel-bridge'
 import { retainCodingAgentService } from '@/coding-agent'
 import { createConfigReloadable, getConfig, loadConfigBundleSync, reloadConfig, withDefaultPlugins } from '@/config'
+import { classifierStatus } from '@/config/config'
 import { markRuntimeOwnsConfigWindows, reconcileLeftoverConfigWindowsSync } from '@/config/config-commits'
 import type { ModelRef } from '@/config/providers'
 import {
@@ -552,6 +553,11 @@ async function startAgentRuntime(
     registry,
   )
   const aggressiveMemoryAtBoot = getConfig().experimental.aggressiveMemory
+  if (classifierStatus(getConfig(), getConfig().models).kind === 'unset') {
+    console.warn(
+      '[classifier] experimental.classifier is on but models.classifier is unset; classifier use cases are skipped',
+    )
+  }
   const watches: WatchService = new WatchService(
     store,
     runner.run,
