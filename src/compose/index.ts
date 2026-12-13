@@ -7,6 +7,7 @@ export {
   type ComposeDoctorOptions,
   type ComposeDoctorReport,
 } from './doctor'
+export { composeModelList, composeProviderList, type AgentModelListing, type ComposeListResult } from './list'
 export { colorFor, composeLogs, makeLinePrefixer, type ComposeLogsOptions, type ComposeLogsResult } from './logs'
 export { composeStats, type AgentStatsEntry, type AgentStatsState, type ComposeStatsResult } from './stats'
 export { composeStatus, type AgentRuntimeState, type AgentStatusEntry, type ComposeStatusResult } from './status'

@@ -18,6 +18,8 @@ import {
   setOverrideProfile,
   setProfile,
   setProfileThinkingLevel,
+  type ModelOverrideListing,
+  type ModelProfileEntry,
 } from '@/config/models-mutation'
 import {
   isKnownModelRef,
@@ -279,45 +281,50 @@ const listSub = defineCommand({
       console.log(c.dim('No models configured.'))
       return
     }
-
-    const profileWidth = Math.max(7, ...entries.map((e) => e.profile.length))
-    const refDisplay = (e: (typeof entries)[number]): string =>
-      e.refs.length > 1 ? `${e.ref} ${c.dim(`(+${e.refs.length - 1} fallback)`)}` : e.ref
-    const refWidth = Math.max(3, ...entries.map((e) => e.ref.length + (e.refs.length > 1 ? 14 : 0)))
-    // An explicit per-profile level shows as-is; a profile without one inherits
-    // the default profile's level (or the SDK default for `default` itself).
-    const thinkingDisplay = (e: (typeof entries)[number]): string =>
-      e.thinkingLevel !== undefined ? e.thinkingLevel : c.dim(e.isDefault ? 'sdk-default' : 'inherit')
-    const thinkingWidth = Math.max(
-      5,
-      ...entries.map((e) => (e.thinkingLevel ?? (e.isDefault ? 'sdk-default' : 'inherit')).length),
-    )
-
-    const header = `${'PROFILE'.padEnd(profileWidth)}  ${'REF'.padEnd(refWidth)}  ${'THINK'.padEnd(thinkingWidth)}  PROVIDER  STATUS`
-    console.log(c.dim(header))
-    for (const e of entries) {
-      const star = e.isDefault ? c.cyan('*') : ' '
-      const status = e.credentialStatus === 'available' ? c.green('ok') : c.yellow('missing-credentials')
-      const line = `${star}${e.profile.padEnd(profileWidth - 1)}  ${refDisplay(e).padEnd(refWidth)}  ${thinkingDisplay(e).padEnd(thinkingWidth)}  ${e.providerId.padEnd(12)}  ${status}`
-      console.log(line)
-      if (e.refs.length > 1) {
-        for (let i = 1; i < e.refs.length; i++) {
-          const fb = e.refs[i]!
-          console.log(`${' '.padEnd(profileWidth + 2)}↳ ${c.dim(fb)}`)
-        }
-      }
-    }
-
-    for (const override of listModelOverrides(cwd)) {
-      console.log('')
-      console.log(`${c.bold(`override ${override.name}`)}  ${c.dim(override.match.join(', '))}`)
-      for (const p of override.profiles) {
-        const thinking = p.thinkingLevel !== undefined ? `  ${c.dim(p.thinkingLevel)}` : ''
-        console.log(`  ${p.profile.padEnd(profileWidth + 2)}${p.refs.join(' → ')}${thinking}`)
-      }
-    }
+    for (const line of formatModelList(entries, listModelOverrides(cwd))) console.log(line)
   },
 })
+
+export function formatModelList(entries: ModelProfileEntry[], overrides: ModelOverrideListing[]): string[] {
+  const lines: string[] = []
+  const profileWidth = Math.max(7, ...entries.map((e) => e.profile.length))
+  const refDisplay = (e: (typeof entries)[number]): string =>
+    e.refs.length > 1 ? `${e.ref} ${c.dim(`(+${e.refs.length - 1} fallback)`)}` : e.ref
+  const refWidth = Math.max(3, ...entries.map((e) => e.ref.length + (e.refs.length > 1 ? 14 : 0)))
+  // An explicit per-profile level shows as-is; a profile without one inherits
+  // the default profile's level (or the SDK default for `default` itself).
+  const thinkingDisplay = (e: (typeof entries)[number]): string =>
+    e.thinkingLevel !== undefined ? e.thinkingLevel : c.dim(e.isDefault ? 'sdk-default' : 'inherit')
+  const thinkingWidth = Math.max(
+    5,
+    ...entries.map((e) => (e.thinkingLevel ?? (e.isDefault ? 'sdk-default' : 'inherit')).length),
+  )
+
+  const header = `${'PROFILE'.padEnd(profileWidth)}  ${'REF'.padEnd(refWidth)}  ${'THINK'.padEnd(thinkingWidth)}  PROVIDER  STATUS`
+  lines.push(c.dim(header))
+  for (const e of entries) {
+    const star = e.isDefault ? c.cyan('*') : ' '
+    const status = e.credentialStatus === 'available' ? c.green('ok') : c.yellow('missing-credentials')
+    const line = `${star}${e.profile.padEnd(profileWidth - 1)}  ${refDisplay(e).padEnd(refWidth)}  ${thinkingDisplay(e).padEnd(thinkingWidth)}  ${e.providerId.padEnd(12)}  ${status}`
+    lines.push(line)
+    if (e.refs.length > 1) {
+      for (let i = 1; i < e.refs.length; i++) {
+        const fb = e.refs[i]!
+        lines.push(`${' '.padEnd(profileWidth + 2)}↳ ${c.dim(fb)}`)
+      }
+    }
+  }
+
+  for (const override of overrides) {
+    lines.push('')
+    lines.push(`${c.bold(`override ${override.name}`)}  ${c.dim(override.match.join(', '))}`)
+    for (const p of override.profiles) {
+      const thinking = p.thinkingLevel !== undefined ? `  ${c.dim(p.thinkingLevel)}` : ''
+      lines.push(`  ${p.profile.padEnd(profileWidth + 2)}${p.refs.join(' → ')}${thinking}`)
+    }
+  }
+  return lines
+}
 
 const overrideMatchSub = defineCommand({
   meta: { name: 'match', description: 'add a match rule to a `modelOverrides` entry' },
