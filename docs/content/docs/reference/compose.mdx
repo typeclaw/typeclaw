@@ -23,20 +23,22 @@ Cwd is scanned **one directory deep**. A subdirectory is treated as an agent whe
 - the name does not start with `_` (park disabled or in-progress agents as `_archived-coder/`, `_wip-foo/` without compose touching them)
 - the directory contains a `typeclaw.json`
 
-Agents are sorted by folder name so output across `start` / `stop` / `status` / `stats` / `restart` / `logs` is stable regardless of filesystem readdir order. When zero agents are discovered, every subcommand exits 0 with a `No typeclaw agents found in immediate subdirectories of cwd.` notice — discovery is not a failure.
+Agents are sorted by folder name so output across `start` / `stop` / `status` / `stats` / `restart` / `logs` is stable regardless of filesystem readdir order. Discovery loads each agent's `typeclaw.json`, so like the per-agent commands it can persist (and commit) a pending legacy config migration in that agent folder. When zero agents are discovered, every subcommand exits 0 with a `No typeclaw agents found in immediate subdirectories of cwd.` notice — discovery is not a failure.
 
 ## Subcommands
 
-| Command                    | Per-agent equivalent | Parallel | Notes                                                                                         |
-| -------------------------- | -------------------- | -------- | --------------------------------------------------------------------------------------------- |
-| `typeclaw compose start`   | `typeclaw start`     | yes      | host port collisions fall back to ephemeral per agent                                         |
-| `typeclaw compose stop`    | `typeclaw stop`      | yes      | already-stopped agents report `not running`, not failure                                      |
-| `typeclaw compose restart` | `typeclaw restart`   | yes      | `stop` then `start` per agent, image rebuilds first one at a time; both phases on the board   |
-| `typeclaw compose status`  | (inspects Docker)    | yes      | running / stopped / absent + resolved host port for running agents                            |
-| `typeclaw compose stats`   | `typeclaw stats`     | yes      | cpu %, memory usage, and pid count per running agent; stopped / absent agents show no metrics |
-| `typeclaw compose logs`    | `typeclaw logs`      | yes      | multiplexed; each line prefixed with the agent name and a deterministic color                 |
-| `typeclaw compose usage`   | `typeclaw usage`     | yes      | aggregates per-agent token usage; one corrupt `sessions/` dir does not blank out the report   |
-| `typeclaw compose doctor`  | `typeclaw doctor`    | yes      | per-agent `doctor` plus cross-agent checks (port collisions, container-name collisions)       |
+| Command                          | Per-agent equivalent     | Parallel | Notes                                                                                         |
+| -------------------------------- | ------------------------ | -------- | --------------------------------------------------------------------------------------------- |
+| `typeclaw compose start`         | `typeclaw start`         | yes      | host port collisions fall back to ephemeral per agent                                         |
+| `typeclaw compose stop`          | `typeclaw stop`          | yes      | already-stopped agents report `not running`, not failure                                      |
+| `typeclaw compose restart`       | `typeclaw restart`       | yes      | `stop` then `start` per agent, image rebuilds first one at a time; both phases on the board   |
+| `typeclaw compose status`        | (inspects Docker)        | yes      | running / stopped / absent + resolved host port for running agents                            |
+| `typeclaw compose stats`         | `typeclaw stats`         | yes      | cpu %, memory usage, and pid count per running agent; stopped / absent agents show no metrics |
+| `typeclaw compose logs`          | `typeclaw logs`          | yes      | multiplexed; each line prefixed with the agent name and a deterministic color                 |
+| `typeclaw compose usage`         | `typeclaw usage`         | yes      | aggregates per-agent token usage; one corrupt `sessions/` dir does not blank out the report   |
+| `typeclaw compose doctor`        | `typeclaw doctor`        | yes      | per-agent `doctor` plus cross-agent checks (port collisions, container-name collisions)       |
+| `typeclaw compose provider list` | `typeclaw provider list` | yes      | configured providers per agent; no Docker needed                                              |
+| `typeclaw compose model list`    | `typeclaw model list`    | yes      | model profiles, fallbacks, and overrides per agent; no Docker needed                          |
 
 ## Flags
 
@@ -74,7 +76,7 @@ Agents without a running container are skipped with a `compose: skipping <name> 
 | `--only <a,b,c>`  | (none)  | comma-separated category filter forwarded to each agent's `doctor` run                                                                                  |
 | `--shallow`       | `false` | run cross-agent checks only; skip per-agent `doctor` runs                                                                                               |
 
-`status`, `stats`, `stop` take no flags.
+`status`, `stats`, `stop`, `provider list`, and `model list` take no flags.
 
 ## Cross-agent checks (`compose doctor`)
 

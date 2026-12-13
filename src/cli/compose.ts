@@ -3,6 +3,8 @@ import { defineCommand } from 'citty'
 import {
   composeDoctor,
   composeLogs,
+  composeModelList,
+  composeProviderList,
   composeRestart,
   composeStart,
   composeStats,
@@ -11,6 +13,7 @@ import {
   composeUsage,
   type AgentResult,
   type ComposeDoctorReport,
+  type ComposeListResult,
 } from '@/compose'
 import { config } from '@/config'
 import { parseTailValue } from '@/container'
@@ -20,6 +23,8 @@ import { formatComposeStats } from './compose-stats'
 import { formatComposeStatus } from './compose-status'
 import { formatComposeUsage, formatComposeUsageJson } from './compose-usage'
 import { preflightDocker, printDockerGuidance } from './docker-preflight'
+import { formatModelList } from './model'
+import { formatProviderList } from './provider'
 import { c, errorLine, log, spinner } from './ui'
 import { parseSince, parseUntil } from './usage-args'
 
@@ -288,6 +293,37 @@ const doctorSub = defineCommand({
   },
 })
 
+const providerSub = defineCommand({
+  meta: {
+    name: 'provider',
+    description: 'inspect LLM providers across every agent in immediate subdirectories of cwd',
+  },
+  subCommands: {
+    list: defineCommand({
+      meta: { name: 'list', description: 'show configured providers for every agent' },
+      run() {
+        printFleetListing(composeProviderList(process.cwd()), (providers) =>
+          providers.length === 0 ? [c.dim('No providers configured.')] : formatProviderList(providers),
+        )
+      },
+    }),
+  },
+})
+
+const modelSub = defineCommand({
+  meta: { name: 'model', description: 'inspect model profiles across every agent in immediate subdirectories of cwd' },
+  subCommands: {
+    list: defineCommand({
+      meta: { name: 'list', description: 'show configured model profiles for every agent' },
+      run() {
+        printFleetListing(composeModelList(process.cwd()), ({ profiles, overrides }) =>
+          profiles.length === 0 ? [c.dim('No models configured.')] : formatModelList(profiles, overrides),
+        )
+      },
+    }),
+  },
+})
+
 export const composeCommand = defineCommand({
   meta: {
     name: 'compose',
@@ -302,8 +338,23 @@ export const composeCommand = defineCommand({
     logs: logsSub,
     usage: usageSub,
     doctor: doctorSub,
+    provider: providerSub,
+    model: modelSub,
   },
 })
+
+function printFleetListing<T>(result: ComposeListResult<T>, render: (data: T) => string[]): void {
+  if (result.agents.length === 0) {
+    console.log(c.dim('No typeclaw agents found in immediate subdirectories of cwd.'))
+    return
+  }
+  const blocks = result.results.map((r) => {
+    const body = r.ok ? render(r.data) : [`${c.red('✖')} ${c.red('failed:')} ${r.reason}`]
+    return [c.bold(r.name), ...body.map((line) => (line === '' ? '' : `  ${line}`))].join('\n')
+  })
+  console.log(blocks.join('\n\n'))
+  if (result.results.some((r) => !r.ok)) process.exit(1)
+}
 
 // Single clack spinner with a multi-line message body, one line per agent.
 // Concurrent clack spinners can't coexist: each one's render loop writes
