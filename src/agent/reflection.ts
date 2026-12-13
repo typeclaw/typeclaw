@@ -26,11 +26,13 @@ import { defuseRuntimeMarkers } from './tools/runtime-notice'
 // request's prompt: what was closed, what the agent last said, and whether this
 // message says it is not done yet. It rides the user prompt, so it costs no
 // extra call and does not count against the per-request budget.
-//   - delivery (`experimental.obsessiveTodo`): a review, message, or
-//     skip_response lands while todos are still open, so items whose outcome
-//     already holds get closed before the turn ends. A channel_reply does not
-//     count: a terminal one ends the run, and one that keeps the turn going is
-//     usually an acknowledgement sent before the work it announces.
+//   - delivery (`experimental.obsessiveTodo`): a review or message lands while
+//     todos are still open, so items whose outcome already holds get closed
+//     before the turn ends. A channel_reply does not count: a terminal one ends
+//     the run, and one that keeps the turn going is usually an acknowledgement
+//     sent before the work it announces. Nor does skip_response: it ends the
+//     turn silently, and a reminder after it only buys an extra model call that
+//     answers NO_REPLY.
 //   - no outcome (`experimental.obsessiveTodo`): the third work call of a request
 //     with no todo written since the request began. The policy asks for the todo
 //     before work starts, but some models follow it only half the time; agents
@@ -213,7 +215,7 @@ export function attachReflection(events: ReflectionEvents, options: ReflectionOp
       const delivery = deliveryOf(end)
       if (delivery !== null) {
         ledger.delivered.push(delivery)
-        if (end.toolName !== 'channel_reply') candidates.push({ kind: 'delivery' })
+        if (end.toolName !== 'channel_reply' && end.toolName !== 'skip_response') candidates.push({ kind: 'delivery' })
       }
     }
     if (isWork && ledger.workCalls >= NO_OUTCOME_WORK_CALLS) candidates.push({ kind: 'no-outcome' })

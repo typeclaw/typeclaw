@@ -82,7 +82,7 @@ describe('attachReflection: delivery (obsessiveTodo)', () => {
     const { tool, delivered } = attached()
 
     tool('post_github_review', ok())
-    tool('skip_response', ok())
+    tool('channel_send', ok({ ok: true, delivered: 'Posted the summary' }))
 
     expect(delivered).toHaveLength(1)
   })
@@ -91,6 +91,14 @@ describe('attachReflection: delivery (obsessiveTodo)', () => {
     const { tool, delivered } = attached()
 
     tool('channel_reply', ok({ ok: true, continue_after_reply: true, delivered: '확인할게' }))
+
+    expect(delivered).toHaveLength(0)
+  })
+
+  test('skip_response does not fire it: it ends the turn silently', () => {
+    const { tool, delivered } = attached()
+
+    tool('skip_response', ok())
 
     expect(delivered).toHaveLength(0)
   })
@@ -112,7 +120,7 @@ describe('attachReflection: delivery (obsessiveTodo)', () => {
     expect(delivered).toHaveLength(0)
 
     store.list = { todos: [{ content: 'Deploy checked', status: 'pending' }], updatedAt: 0 }
-    tool('skip_response', ok())
+    tool('post_github_review', ok())
     expect(delivered).toHaveLength(1)
     expect(delivered[0]).toContain('[pending] Deploy checked')
   })
