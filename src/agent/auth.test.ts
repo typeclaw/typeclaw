@@ -6,7 +6,7 @@ import { join } from 'node:path'
 
 import { resolveModel } from '@/config'
 import { __resetConfigForTesting, reloadConfig } from '@/config/config'
-import { KNOWN_PROVIDERS, supportsApiKey } from '@/config/providers'
+import { classifierModelsOf, KNOWN_PROVIDERS, supportsApiKey } from '@/config/providers'
 
 import { getAuthFor, invalidateProviderAuthCache } from './auth'
 
@@ -39,8 +39,12 @@ describe('getAuthFor', () => {
       const key = `test-${provider.id}`
       process.env[provider.apiKeyEnv] = key
       const { modelRuntime } = await getAuthFor(provider.id)
-      const modelId = Object.keys(provider.models)[0]!
-      const auth = await modelRuntime.getAuth(resolveModel(`${provider.id}/${modelId}`))
+      const chatModelId = Object.keys(provider.models)[0]
+      const model =
+        chatModelId !== undefined
+          ? resolveModel(`${provider.id}/${chatModelId}`)
+          : Object.values(classifierModelsOf(provider.id))[0]!
+      const auth = await modelRuntime.getAuth(model)
       expect(auth?.auth.apiKey).toBe(key)
     }
   })

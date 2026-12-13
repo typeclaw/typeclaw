@@ -58,6 +58,8 @@ const PROVIDER_TO_MODELS_DEV: Record<KnownProviderId, string | null> = {
   inception: null,
   // models.dev has no EXAONE catalog. Surface the curated K-EXAONE 2.5 record.
   exaone: null,
+  // Classifier-only provider: it has no chat models to merge.
+  typesafe: null,
 }
 
 function upstreamProviderFor(

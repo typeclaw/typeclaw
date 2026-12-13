@@ -11,12 +11,16 @@ import type {
 } from '@earendil-works/pi-ai'
 import { streamSimple as streamCodexResponses } from '@earendil-works/pi-ai/api/openai-codex-responses'
 import { streamSimple as streamResponses } from '@earendil-works/pi-ai/api/openai-responses'
-import { getBuiltinModel } from '@earendil-works/pi-ai/providers/all'
+import { builtinModels, getBuiltinModel } from '@earendil-works/pi-ai/providers/all'
 
 import {
+  classifierModelsOf,
   defaultThinkingLevelForRef,
+  isChatModelRef,
+  isKnownClassifierRef,
   isKnownModelRef,
   isModelRef,
+  listKnownClassifierRefs,
   KNOWN_PROVIDERS,
   type KnownProviderId,
   listKnownModelRefs,
@@ -263,6 +267,34 @@ describe('model ref predicates', () => {
     expect(isModelRef('openai/')).toBe(false)
     expect(isModelRef('OpenAI/gpt-6-live')).toBe(false)
     expect(isModelRef('openai/gpt 6')).toBe(false)
+  })
+})
+
+describe('classifier models', () => {
+  test('curated classifier records match pi-ai catalog entries', () => {
+    const catalog = builtinModels()
+    const refs = listKnownClassifierRefs()
+    expect(refs).toEqual(['openai/gpt-6-luna', 'typesafe/jev-latest'])
+    for (const ref of refs) {
+      const providerId = providerForModelRef(ref)
+      const modelId = ref.slice(providerId.length + 1)
+      expect(classifierModelsOf(providerId)[modelId]).toEqual(
+        catalog.getModelOfType('classifier', providerId, modelId) as never,
+      )
+    }
+  })
+
+  test('classifier-only providers contribute no chat refs', () => {
+    expect(listKnownModelRefs().some((ref) => ref.startsWith('typesafe/'))).toBe(false)
+    expect(isChatModelRef('typesafe/jev-latest')).toBe(false)
+    expect(isChatModelRef('typesafe/anything-else')).toBe(false)
+  })
+
+  test('a shared id is both a chat ref and a classifier ref', () => {
+    expect(isKnownModelRef('openai/gpt-6-luna')).toBe(true)
+    expect(isChatModelRef('openai/gpt-6-luna')).toBe(true)
+    expect(isKnownClassifierRef('openai/gpt-6-luna')).toBe(true)
+    expect(isKnownClassifierRef('openai/gpt-6-sol')).toBe(false)
   })
 })
 
