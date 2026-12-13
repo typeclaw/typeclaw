@@ -75,6 +75,8 @@ The adapter removes only the authenticated account's reaction with `reactions.re
 ### Exact attachment selection
 
 `attachment_id` is message-local: two messages can both contain attachment `#1`.
+As on other adapters, pass `message_id` alongside `attachment_id` to select a
+particular message. Slack also supports selecting by file:
 Both live messages and history expose `file_id=F…` in each Slack attachment
 placeholder, so the selector is visible even when historical messages reuse `#1`.
 For an older attachment, read history first and pass its exact Slack `file_id`

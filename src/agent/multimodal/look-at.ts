@@ -116,13 +116,16 @@ export function createChannelLookAtTool(
     description:
       'View an image attached to a channel message. Inbound messages show ' +
       '`[<Platform> attachment #N: <kind> <metadata>]`; pass `N` as `attachment_id`. Do not invent ids. ' +
-      'Images on the CURRENT inbound resolve directly; for an EARLIER message call channel_history first. ' +
-      'On Slack pass file_id when the request names an exact file or several messages reuse #1.',
+      'Images on messages already shown in this turn resolve directly; for an older message not shown here call channel_history first. ' +
+      'Numbers restart per message: pass its `message_id` when numbers repeat. On Slack, pass the exact file_id when named.',
     parameters: Type.Object({
       attachment_id: Type.Integer({
         description: 'The number N from the inbound `[<Platform> attachment #N: ...]` placeholder.',
         minimum: 1,
       }),
+      message_id: Type.Optional(
+        Type.String({ minLength: 1, description: 'Exact message_id from the inbound message or channel_history.' }),
+      ),
       file_id: Type.Optional(
         Type.String({ pattern: '^F[A-Z0-9]+$', description: 'Exact Slack file ID from the request or history.' }),
       ),
@@ -136,6 +139,7 @@ export function createChannelLookAtTool(
       const found = router.lookupInboundAttachment({
         ...origin,
         id: params.attachment_id,
+        ...(params.message_id !== undefined ? { messageId: params.message_id } : {}),
         ...(params.file_id !== undefined ? { ref: params.file_id } : {}),
       })
       if (found === null) {

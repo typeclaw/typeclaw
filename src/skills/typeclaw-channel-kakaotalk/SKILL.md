@@ -51,6 +51,8 @@ Even though you cannot SEND stickers, you DO receive attachments and stickers. T
 
 For photos, files, and any video / audio / multiphoto with an attachment token, call `channel_fetch_attachment` with the numeric `attachment_id` from the token to download the bytes. To view an image directly, call `look_at_channel_attachment` with the same `attachment_id`.
 
+Numbers restart per message. When several messages show `#1`, pass the desired message's `message_id` alongside `attachment_id: 1` to either tool.
+
 Use this when you actually need to look at the content — e.g. the user sends a screenshot and asks "what's in this?". The download lands in your inbox directory and you can pass it to a vision-capable inspection tool or read it directly depending on the file type.
 
 If no attachment token appears in the inbound text, no attachment was sent. Do not invent attachment ids — the tool will reject ids that do not appear in the current turn.

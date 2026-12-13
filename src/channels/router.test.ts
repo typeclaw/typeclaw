@@ -20957,6 +20957,41 @@ describe('ChannelRouter inbound attachment lookup', () => {
     expect(listedDuringTurn).toEqual([1])
   })
 
+  test('both attachment tools select each Discord message’s #1 in a single turn', async () => {
+    const { router, sessions } = makeRouter(await tempDir())
+    const fetched: string[] = []
+    router.registerFetchAttachment(KEY.adapter, async ({ ref }) => {
+      fetched.push(ref)
+      return { ok: false, error: 'stop before disk or vision' }
+    })
+    for (const externalMessageId of ['first', 'second']) {
+      await router.route(
+        inbound({
+          externalMessageId,
+          text: '[Discord attachment #1: photo]',
+          attachments: [{ ...PHOTO, ref: `${externalMessageId}.jpg` }],
+        }),
+      )
+    }
+    const session = sessions.at(0)
+    if (!session) throw new Error('missing session')
+    session.onPrompt = async () => {
+      for (const tool of [
+        createChannelFetchAttachmentTool({ router, origin: KEY }),
+        createChannelLookAtTool(router, KEY),
+      ]) {
+        for (const message_id of ['first', 'second', 'unknown']) {
+          const params = { attachment_id: 1, message_id }
+          await tool.execute('select', params, undefined, undefined, {} as Parameters<typeof tool.execute>[4])
+        }
+      }
+      session.setAssistantText('NO_REPLY')
+    }
+    await router.__testing?.flushDebounce(KEY)
+    expect(fetched).toEqual(['first.jpg', 'second.jpg', 'first.jpg', 'second.jpg'])
+    expect(session.prompts[0]?.match(/\[message_id=[^\]]+\]/g)).toEqual(['[message_id=first]', '[message_id=second]'])
+  })
+
   test('clears the turn-scoped attachment snapshot after the turn ends', async () => {
     const dir = await tempDir()
     const { router } = makeRouter(dir)
@@ -21097,6 +21132,37 @@ describe('ChannelRouter history attachment registry', () => {
     )
   })
 
+  test('a repost at the cap keeps one slot, so an older distinct file stays resolvable', async () => {
+    const { router } = await liveRouter(await tempDir())
+
+    // given: one older file, then a full cap of newer entries where two messages repost the same file
+    const older = historyMessage({
+      externalMessageId: 'old',
+      ts: 1,
+      attachments: [{ id: 99, kind: 'file', ref: 'OLD' }],
+    })
+    const newer = Array.from({ length: HISTORY_ATTACHMENT_LIMIT - 1 }, (_, i) =>
+      historyMessage({
+        externalMessageId: `n${i}`,
+        ts: 10 + i,
+        attachments: [{ id: i + 1, kind: 'file', ref: `N${i + 1}` }],
+      }),
+    )
+    const repost = historyMessage({
+      externalMessageId: 'repost',
+      ts: 500,
+      attachments: [{ id: 1, kind: 'file', ref: 'N1' }],
+    })
+
+    // when
+    router.registerHistoryAttachments(KEY, [older, ...newer, repost])
+
+    // then: the older file survives, and both messages carrying the repost select it
+    expect(router.lookupInboundAttachment({ ...KEY, id: 99 })?.ref).toBe('OLD')
+    expect(router.lookupInboundAttachment({ ...KEY, id: 1, messageId: 'n0' })?.ref).toBe('N1')
+    expect(router.lookupInboundAttachment({ ...KEY, id: 1, messageId: 'repost' })?.ref).toBe('N1')
+  })
+
   test('a newer page wins over a later older-cursor page that collides on the same id', async () => {
     const { router } = await liveRouter(await tempDir())
 
@@ -21111,6 +21177,8 @@ describe('ChannelRouter history attachment registry', () => {
     ])
 
     expect(router.lookupInboundAttachment({ ...KEY, id: 1 })!.ref).toBe('NEW-REF')
+    expect(router.lookupInboundAttachment({ ...KEY, id: 1, messageId: 'older' })?.ref).toBe('OLD-REF')
+    expect(router.lookupInboundAttachment({ ...KEY, id: 1, messageId: 'recent' })?.ref).toBe('NEW-REF')
   })
 
   test('a later older-cursor page is evicted first when the cap is exceeded', async () => {

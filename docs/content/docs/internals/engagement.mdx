@@ -133,7 +133,7 @@ The router invalidates and warms the membership cache when a previously-unseen a
 The buffer is consumed by four readers:
 
 - **Next engaged turn.** `drain()` splices the entire buffer alongside the prompt batch into `composeTurnPrompt`, which renders it under `## Recent context (not addressed to you, for awareness only)` — distinct from `## Current message(s) (addressed to you)`. So when the bot finally engages, it catches up on everything it silently watched.
-- **Attachment resolution.** `resolveInboundAttachment` / `listInboundAttachmentIds` walk `promptQueue` **and** `contextBuffer`, newest-first, so an observed photo is still referenceable by `attachment_id`.
+- **Attachment resolution.** `lookupInboundAttachment` searches the turn's snapshot of queued and observed messages plus files registered by `channel_history`. Numbers restart per message. When several messages show `#1`, pass the desired message's `message_id` alongside `attachment_id: 1` to `channel_fetch_attachment` or `look_at_channel_attachment`. An unknown pair never falls back to another message. Without a selector, the current message wins, then the newest match.
 - **Quote anchoring.** A tool send refreshes its quote candidate against `contextBuffer` to detect channel chatter that landed between the inbound and the reply (`refreshQuoteCandidate`). See [channel-adapters](/docs/reference/channel-adapters) for the user-visible blockquote behavior.
 - **`botInThread`.** `hasBotParticipated` scans the buffer for a bot-authored message to decide the `replyToOtherMessageId` suppressor.
 
