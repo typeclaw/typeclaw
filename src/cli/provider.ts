@@ -18,6 +18,7 @@ import {
   listConfiguredProviders,
   removeProvider,
   setProvider,
+  type ConfiguredProvider,
   type CredentialSource,
 } from '@/config/providers-mutation'
 import { findAgentDir, isInitialized } from '@/init'
@@ -220,32 +221,36 @@ const listSub = defineCommand({
       console.log(c.dim('No providers configured. Run `typeclaw provider add <id>` to wire one up.'))
       return
     }
-
-    const rows = entries.map((entry) => {
-      const refs =
-        entry.referencedByProfiles.length === 0 ? c.dim('(no profile)') : entry.referencedByProfiles.join(',')
-      const name = entry.id in KNOWN_PROVIDERS ? KNOWN_PROVIDERS[entry.id as KnownProviderId].name : entry.id
-      return {
-        id: entry.id,
-        name,
-        type: entry.type,
-        source: describeSource(entry.source),
-        refs,
-      }
-    })
-
-    const idWidth = Math.max(2, ...rows.map((r) => r.id.length))
-    const typeWidth = Math.max(4, ...rows.map((r) => r.type.length))
-    const sourceWidth = Math.max(6, ...rows.map((r) => r.source.length))
-
-    const header = `${'ID'.padEnd(idWidth)}  ${'TYPE'.padEnd(typeWidth)}  ${'SOURCE'.padEnd(sourceWidth)}  PROFILES`
-    console.log(c.dim(header))
-    for (const r of rows) {
-      const line = `${r.id.padEnd(idWidth)}  ${r.type.padEnd(typeWidth)}  ${r.source.padEnd(sourceWidth)}  ${r.refs}  ${c.dim(`(${r.name})`)}`
-      console.log(line)
-    }
+    for (const line of formatProviderList(entries)) console.log(line)
   },
 })
+
+export function formatProviderList(entries: ConfiguredProvider[]): string[] {
+  const rows = entries.map((entry) => {
+    const refs = entry.referencedByProfiles.length === 0 ? c.dim('(no profile)') : entry.referencedByProfiles.join(',')
+    const name = entry.id in KNOWN_PROVIDERS ? KNOWN_PROVIDERS[entry.id as KnownProviderId].name : entry.id
+    return {
+      id: entry.id,
+      name,
+      type: entry.type,
+      source: describeSource(entry.source),
+      refs,
+    }
+  })
+
+  const idWidth = Math.max(2, ...rows.map((r) => r.id.length))
+  const typeWidth = Math.max(4, ...rows.map((r) => r.type.length))
+  const sourceWidth = Math.max(6, ...rows.map((r) => r.source.length))
+
+  const header = `${'ID'.padEnd(idWidth)}  ${'TYPE'.padEnd(typeWidth)}  ${'SOURCE'.padEnd(sourceWidth)}  PROFILES`
+  return [
+    c.dim(header),
+    ...rows.map(
+      (r) =>
+        `${r.id.padEnd(idWidth)}  ${r.type.padEnd(typeWidth)}  ${r.source.padEnd(sourceWidth)}  ${r.refs}  ${c.dim(`(${r.name})`)}`,
+    ),
+  ]
+}
 
 export const providerCommand = defineCommand({
   meta: {
