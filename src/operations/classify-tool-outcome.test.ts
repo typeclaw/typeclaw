@@ -8,6 +8,21 @@ import {
 } from './classify-tool-outcome'
 
 describe('classifyToolOutcome', () => {
+  test('cwd preserves proof of success only for a single unconditional invocation', () => {
+    const facts = (command: string) =>
+      deriveOperationalIncidentFactsForSuccess({
+        tool: 'bash',
+        args: { command: `cd ./app || exit\n${command}` },
+        sandboxedRealProcSucceeded: true,
+      })
+    expect(facts('bun install')).toEqual([
+      { kind: 'bash-command-not-found', bin: 'bun' },
+      { kind: 'declared-skill-bin-unresolved', bin: 'bun' },
+      { kind: 'sandbox-proc-unavailable' },
+    ])
+    expect(facts('bun install || true')).toEqual([])
+  })
+
   test.each([
     '/bin/bash: opensoma: command not found\n\n\nCommand exited with code 127',
     'bash: line 1: opensoma: command not found\n\nCommand exited with code 127',

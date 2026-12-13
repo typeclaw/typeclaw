@@ -1,3 +1,4 @@
+import { splitBashCwdPrefix } from '@/agent/bash-cwd'
 import { isSecretShapedToken } from '@/bundled-plugins/memory/secret-detector'
 
 export type BuiltinSearchBin = 'rg' | 'fd'
@@ -85,7 +86,7 @@ export function deriveOperationalIncidentFactsForSuccess(
   if (typeof command !== 'string') return []
   // False resolution hides a live defect; under-resolution only leaves a visible stale warning.
   // Accept only syntax where aggregate exit zero proves this exact invocation succeeded.
-  const commandWord = parseSingleUnconditionalInvocation(command)
+  const commandWord = parseSingleUnconditionalInvocation(splitBashCwdPrefix(command)?.rest ?? command)
   if (commandWord === null) return []
 
   const facts = successfulBinFacts(commandWord)
