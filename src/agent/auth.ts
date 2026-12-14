@@ -100,6 +100,13 @@ function toRuntimeProviderConfig(provider: (typeof KNOWN_PROVIDERS)[KnownProvide
   }
 }
 
+// The runtime a session already created for this provider, or undefined. Never
+// creates one: creation exits the process when the provider has no credential,
+// which callers outside session startup must not risk.
+export function peekProviderAuth(providerId: KnownProviderId): Promise<ProviderAuth> | undefined {
+  return cached.get(providerId)
+}
+
 export function invalidateProviderAuthCache(): void {
   cached.clear()
 }

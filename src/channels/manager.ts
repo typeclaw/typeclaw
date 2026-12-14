@@ -29,6 +29,7 @@ import { createWebexAdapter, type WebexAdapter } from './adapters/webex'
 import { createWebexBotAdapter, type WebexBotAdapter } from './adapters/webex-bot'
 import type { BackgroundObligationStore } from './background-obligations'
 import { describeError } from './describe-error'
+import type { EngagementClassifier } from './engagement-classifier'
 import type { GithubTokenBridge } from './github-token-bridge'
 import type { InboundJournal } from './inbound-journal'
 import type { RecoveryOutbox } from './recovery-outbox'
@@ -95,6 +96,7 @@ export type ChannelManagerOptions = {
   slackBotMessageObserver?: SlackMessageObserver
   outboundReviewer?: ChannelOutboundReviewer
   outboundReviewerActive?: () => boolean
+  engagementClassifier?: EngagementClassifier
   // Test seams: let fake adapters replace the real adapter wiring per id.
   createDiscordAdapter?: typeof createDiscordBotAdapter
   createDiscordUserAdapter?: typeof createDiscordAdapter
@@ -281,6 +283,7 @@ export function createChannelManager(options: ChannelManagerOptions): ChannelMan
       : {}),
     ...(options.outboundReviewer ? { reviewOutbound: options.outboundReviewer } : {}),
     ...(options.outboundReviewerActive ? { outboundReviewerActive: options.outboundReviewerActive } : {}),
+    ...(options.engagementClassifier ? { engagementClassifier: options.engagementClassifier } : {}),
   })
   const createDiscordBot = options.createDiscordAdapter ?? createDiscordBotAdapter
   const createDiscordUser = options.createDiscordUserAdapter ?? createDiscordAdapter
