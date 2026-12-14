@@ -664,12 +664,11 @@ function renderChannelOrigin(
           'already added an :eyes: reaction; use `channel_react` for explicit ack.',
         ]
       : [
-          'tool call, send a one-line ack first via `channel_reply({ text: "On it.",',
-          'continue_after_reply: true })`, keep working, then send the answer with a',
-          'final `channel_reply({ text, continue_after_reply: false })`.',
-          'The ack is not your reply; the answer is. Once the answer lands, end your turn.',
-          '`continue_after_reply: true` is mandatory on the ack or the turn ends there',
-          'and drops the fetch/subagent/actual answer.',
+          'tool call, send one substantive answer. If you post a progress update first,',
+          'set `continue_after_reply: true` on it and keep working; use `false` for the',
+          'final answer. A progress update is not your reply; the answer is. Without',
+          '`true` the turn ends at the update and drops the fetch/subagent/actual answer.',
+          'Once the answer lands, end your turn.',
         ]),
     '',
     '**Backgrounded work does not end the obligation.** If you spawn a',
