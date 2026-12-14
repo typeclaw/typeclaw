@@ -98,7 +98,13 @@ import {
   validateGithubReviewRound,
 } from './github-review-verdict-coordinator'
 import { renderPrVerdictStandDownReminder } from './github-verdict-activity'
-import { InboundJournal, isQueuedWatch, type InboundRecord, type InboundRef } from './inbound-journal'
+import {
+  InboundJournal,
+  isQueuedWatch,
+  type InboundAdmission,
+  type InboundRecord,
+  type InboundRef,
+} from './inbound-journal'
 import { takeLostBackgroundContext } from './lost-background-context'
 import {
   MEMBERSHIP_COLD_FETCH_TIMEOUT_MS,
@@ -7016,14 +7022,11 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     }
   }
 
+  // Engaged work: arms the shared debounce and records `lastInboundAt`, which
+  // idle GC and stale rollover rely on being bumped by engaged inbounds only.
   const scheduleDebouncedDrain = (live: LiveSession): void => {
-    if (live.debounceTimer) clearTimeout(live.debounceTimer)
     const t = now()
-    const sinceLast = t - live.lastInboundAt
-    const baseWait = sinceLast < HOT_THRESHOLD_MS ? HOT_DEBOUNCE_MS : INITIAL_DEBOUNCE_MS
-    if (live.firstUnprocessedAt === 0) live.firstUnprocessedAt = t
-    const elapsedSinceFirst = t - live.firstUnprocessedAt
-    const wait = Math.max(0, Math.min(baseWait, MAX_DEBOUNCE_MS - elapsedSinceFirst))
+    armDebounce(live, t - live.lastInboundAt)
     live.lastInboundAt = t
     if (mappings) {
       const idx = mappings.findIndex(
@@ -7038,11 +7041,26 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
         void persist()
       }
     }
+  }
+
+  // The single per-room debounce timer. `sinceLast` picks the hot or initial
+  // wait; the MAX cap is measured from the first unprocessed item.
+  const armDebounce = (live: LiveSession, sinceLast: number): void => {
+    if (live.debounceTimer) clearTimeout(live.debounceTimer)
+    const t = now()
+    const baseWait = sinceLast < HOT_THRESHOLD_MS ? HOT_DEBOUNCE_MS : INITIAL_DEBOUNCE_MS
+    if (live.firstUnprocessedAt === 0) live.firstUnprocessedAt = t
+    const elapsedSinceFirst = t - live.firstUnprocessedAt
+    const wait = Math.max(0, Math.min(baseWait, MAX_DEBOUNCE_MS - elapsedSinceFirst))
     live.debounceTimer = setTimeout(() => {
       live.debounceTimer = null
       live.firstUnprocessedAt = 0
-      void drain(live)
+      onDebounceElapsed(live)
     }, wait)
+  }
+
+  const onDebounceElapsed = (live: LiveSession): void => {
+    void drain(live)
   }
 
   const publishInbound = (
@@ -7379,8 +7397,37 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
       return { kind: 'observed' }
     }
 
+    return admitEngaged({
+      key,
+      live,
+      event,
+      identity,
+      accountIdentity,
+      synthetic,
+      wake: decision === 'pattern' ? 'pattern' : 'engage',
+      effectiveHumans,
+      onAdmitted,
+    })
+  }
+
+  // The engaged tail of route(): lane-serialized admission, then enqueue and
+  // the debounced drain. Shared so every way a message becomes engaged goes
+  // through the same journal dedupe, permission re-check, and loop guard.
+  const admitEngaged = async (args: {
+    key: ChannelKey
+    live: LiveSession
+    event: InboundMessage
+    identity: InboundAdmission
+    accountIdentity: string | undefined
+    synthetic: boolean
+    wake: 'engage' | 'pattern'
+    effectiveHumans: number
+    onAdmitted?: () => Promise<void>
+  }): Promise<RouteReceipt> => {
+    const { key, event, identity, synthetic, wake, effectiveHumans, onAdmitted } = args
+    let live = args.live
     await ready
-    if (!accountIdentity) {
+    if (!args.accountIdentity) {
       logger.warn(
         `[channels] ${live.keyId}: authenticated account is not ready; admitting as unbound so the message is not dropped`,
       )
@@ -7408,7 +7455,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
       // engage so it self-clears once the first turn advances `turnSeq`; explicit
       // address (mention/reply/DM) keeps the historical silent-on-empty path.
       live.coldStartSoloFallbackTurnActive =
-        decision !== 'pattern' &&
+        wake === 'engage' &&
         live.createdFromColdStart &&
         live.turnSeq === 0 &&
         effectiveHumans <= 1 &&
@@ -7435,7 +7482,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
         engageReaction,
         admission.inputId,
         outreach,
-        decision === 'pattern',
+        wake === 'pattern',
       )
 
       // Start showing "typing..." the moment we know we're going to engage,
