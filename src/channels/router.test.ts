@@ -26995,7 +26995,7 @@ describe('engagement classifier upgrade', () => {
     await router.__testing!.flushDebounce(KEY)
     sessions[0]!.prompts.length = 0
     sent.length = 0
-    return { router, sessions, logs, sent, ...fake }
+    return { router, sessions, logs, sent, dir, ...fake }
   }
 
   const unaddressed = (over: Partial<InboundMessage> = {}): InboundMessage =>
@@ -27011,8 +27011,15 @@ describe('engagement classifier upgrade', () => {
 
     // then
     expect(room.calls).toHaveLength(1)
-    const state = room.calls[0]!.state as { newMessages: { name: string; text: string }[] }
+    const state = room.calls[0]!.state as {
+      conversation: { author: string; name: string; text: string }[]
+      newMessages: { name: string; text: string }[]
+    }
     expect(state.newMessages).toEqual([{ name: 'bob', text: STATUS }])
+    expect(state.conversation).toEqual([
+      { author: 'other', name: 'carol', text: 'track work per person' },
+      { author: 'agent', name: basename(room.dir), text: 'Tracking it.' },
+    ])
     expect(room.sessions[0]!.prompts).toHaveLength(1)
     const prompt = room.sessions[0]!.prompts[0]!
     expect(prompt).toContain(`bob <@bob>: ${STATUS}`)

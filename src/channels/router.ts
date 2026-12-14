@@ -79,6 +79,7 @@ import {
 import {
   buildEngagementClassifierContext,
   CLASSIFIER_ENGAGE_THRESHOLD,
+  CLASSIFIER_MAX_CONVERSATION_LINES,
   CLASSIFIER_MAX_NEW_MESSAGES,
   ClassifierBudget,
   type ConversationLine,
@@ -1186,6 +1187,9 @@ type LiveSession = {
     lastPendingAt: number
     stage: { abort: AbortController; done: Promise<void> } | null
   }
+  // What the agent was recently asked and what it said here, oldest first. The
+  // classifier needs it after drains have emptied contextBuffer.
+  agentConversation: ConversationLine[]
   typingTimer: ReturnType<typeof setInterval> | null
   typingStartedAt: number
   typingTimedOut: boolean
@@ -3668,6 +3672,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
         activeDrains: new Set(),
         debounceTimer: null,
         classifier: { pending: [], lastPendingAt: 0, stage: null },
+        agentConversation: [],
         typingTimer: null,
         typingStartedAt: 0,
         typingTimedOut: false,
@@ -6304,6 +6309,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
           live.currentTurnExplicitlyAddressed =
             trigger.isDm || trigger.isBotMention || trigger.replyToBotMessageId !== null
           live.currentTurnClassifierOnly = batch.every((m) => m.classifierWake === true)
+          for (const m of batch) rememberConversation(live, { author: 'other', name: m.authorName, text: m.text })
           live.currentTurnHandoff = batch.some((m) => m.handoff === true)
           live.currentTurnTypingThread = batch[batch.length - 1]!.typingThread ?? null
           live.currentTurnEngageReactions = batch.flatMap((m) =>
@@ -7259,17 +7265,19 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     }
   }
 
-  // What the agent was asked and said in this room, oldest first, excluding
-  // the batch being classified.
+  const rememberConversation = (live: LiveSession, line: ConversationLine): void => {
+    live.agentConversation.push(line)
+    if (live.agentConversation.length > CLASSIFIER_MAX_CONVERSATION_LINES) live.agentConversation.shift()
+  }
+
+  // The agent's own messages from fetched history (what survives a restart),
+  // then what it was asked and said since, oldest first.
   const classifierConversation = (live: LiveSession, exclude: ReadonlySet<string | undefined>): ConversationLine[] => {
     const selfId = resolveSelfIdentity(live.key)?.id
-    return live.contextBuffer
-      .filter((item) => !exclude.has(item.externalMessageId))
-      .map((item) => ({
-        author: selfId !== undefined && item.authorId === selfId ? ('agent' as const) : ('other' as const),
-        name: item.authorName,
-        text: stripChannelMediaPlaceholders(item.text),
-      }))
+    const history: ConversationLine[] = live.contextBuffer
+      .filter((item) => selfId !== undefined && item.authorId === selfId && !exclude.has(item.externalMessageId))
+      .map((item) => ({ author: 'agent', name: item.authorName, text: stripChannelMediaPlaceholders(item.text) }))
+    return [...history, ...live.agentConversation]
   }
 
   const publishInbound = (
@@ -9003,6 +9011,9 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
 
     if (live) {
       live.successfulChannelSends++
+      if (outputKind !== 'meta' && text !== undefined) {
+        rememberConversation(live, { author: 'agent', name: basename(options.agentDir), text })
+      }
       if (watchRequester) {
         if (outputKind !== 'meta') watchRequester.deliveredReply = true
       } else live.deliveredOutputs++
