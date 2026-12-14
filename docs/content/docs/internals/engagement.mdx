@@ -68,6 +68,17 @@ Every inbound that survives the `channel.respond` permission gate is tagged with
 
 When a final `channel_reply` to a single human speaker ends in a question, that speaker gets at least an hour to answer in the same conversation. Their next plain follow-up restores the normal sliding window. This only wakes the agent; it never implies approval. Progress replies, multi-recipient turns and disabled stickiness retain their normal behavior.
 
+## Classifier upgrade (experimental)
+
+With `experimental.classifier` on and `models.classifier` set, an `observe` can still become a reply. The ladder above is unchanged; the classifier runs after it in the router and can only turn `observe` into `engage`, never the reverse.
+
+- **Eligibility** (`isClassifierCandidate`, `engagement.ts`): the agent has already posted in this room, the message is a plain chat message (not a DM, handoff, watch, or GitHub event) with text, and `targetsSomeoneElse` is false. Peer-bot authors qualify like humans; the per-room budget and the peer-bot loop guard bound bot-to-bot traffic.
+- **Batching**: an eligible message stays in `contextBuffer` and arms the room's single debounce timer without touching `lastInboundAt` (idle GC keys off engaged traffic only). When the timer fires with queued engaged work, that work drains as usual and the pending messages are its Recent context. With nothing queued, one classifier call covers the whole burst. Messages seen during a running turn are classified after it ends.
+- **Input** (`engagement-classifier.ts`): the agent's name and aliases, a per-room ring of recent engaged requests and the agent's own sends, the agent's messages from fetched history, and the new messages. Display names and text only, each line capped at 800 characters.
+- **Upgrade**: at a probability of 0.7 or higher, and only if nothing else claimed the room meanwhile, the messages leave `contextBuffer` and go through the normal engaged path (`admitEngaged`), so journal dedupe, the `channel.respond` check, and the loop guard apply. Each carries a runtime note that nobody addressed the agent and `NO_REPLY` is fine; the group-chat nudge is skipped; a turn made only of upgrades posts no failure notice.
+- **Limits**: 20 calls per room per hour, an 8-second deadline per call with no retries, and a fallback chain that moves on only after an error result. The classifier runs on the chat model's already-authenticated runtime.
+- **Logging**: `[channels] <key> classifier pending id=…` when a message is queued, and one `classifier outcome=upgrade|observed|skipped reason=… n=… p=… ref=…` line per call. Message text is never logged.
+
 ## Clearing stickiness (`channel_disengage`)
 
 Pausing a task is not leaving the conversation. The agent requests cancellation of that task's running subagents before acknowledging with a final reply. Cancellation is cooperative: a result can still arrive, but the agent is instructed to hold it until the user resumes. The speaker can follow up without a mention. The agent disengages when asked to stop replying or when leaving a redundant loop.
