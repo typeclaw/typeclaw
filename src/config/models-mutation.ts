@@ -4,6 +4,8 @@ import { join } from 'node:path'
 import { commitSystemFileSync } from '@/git/system-commit'
 
 import {
+  CLASSIFIER_PROFILE,
+  classifierStatus,
   configSchema,
   loadConfigSyncOrDefaults,
   modelOverrideRuleError,
@@ -44,6 +46,9 @@ export type ModelProfileEntry = {
   // it is `missing-credentials`, and `missingProviders` names which.
   missingProviders: KnownProviderId[]
   isDefault: boolean
+  // The classifier profile while `experimental.classifier` is off: configured
+  // but unused by any classifier use case.
+  inactive?: true
   credentialStatus: 'available' | 'missing-credentials'
 }
 
@@ -58,7 +63,8 @@ export type ModelMutationResult = { ok: true } | { ok: false; reason: string }
 // in `writeModels`, because writing through a broken-on-disk file would
 // silently land schema-invalid bytes.
 export function listModelProfiles(cwd: string, env: NodeJS.ProcessEnv = process.env): ModelProfileEntry[] {
-  const models = loadConfigSyncOrDefaults(cwd).models
+  const config = loadConfigSyncOrDefaults(cwd)
+  const models = config.models
   const out: ModelProfileEntry[] = []
   for (const [profile, entry] of Object.entries(models)) {
     const headRef = entry.refs[0]!
@@ -72,6 +78,7 @@ export function listModelProfiles(cwd: string, env: NodeJS.ProcessEnv = process.
       providerId,
       missingProviders,
       isDefault: profile === 'default',
+      ...(profile === CLASSIFIER_PROFILE && !config.experimental.classifier ? { inactive: true as const } : {}),
       credentialStatus: missingProviders.length === 0 ? 'available' : 'missing-credentials',
     })
   }
@@ -82,6 +89,13 @@ export function listModelProfiles(cwd: string, env: NodeJS.ProcessEnv = process.
     return a.profile.localeCompare(b.profile)
   })
   return out
+}
+
+// `experimental.classifier` is on but `models.classifier` is missing, so
+// classifier use cases are skipped; `model list` shows the empty slot.
+export function classifierProfileUnset(cwd: string): boolean {
+  const config = loadConfigSyncOrDefaults(cwd)
+  return classifierStatus(config, config.models).kind === 'unset'
 }
 
 function uniqueProviders(refs: ReadonlyArray<ModelRef>): KnownProviderId[] {

@@ -7,6 +7,7 @@ import { scaffold, writeSecrets } from '@/init'
 
 import {
   addProfile,
+  classifierProfileUnset,
   isKnownModelRef,
   listAvailableModelRefs,
   listModelProfiles,
@@ -365,6 +366,34 @@ describe('listModelProfiles', () => {
     expect(entries.length).toBe(1)
     expect(entries[0]?.profile).toBe('default')
     expect(entries[0]?.isDefault).toBe(true)
+  })
+
+  test('marks the classifier profile inactive only while experimental.classifier is off', async () => {
+    const models = { default: 'openai/gpt-5.4-nano', classifier: 'openai/gpt-6-luna' }
+
+    await writeFile(join(root, 'typeclaw.json'), JSON.stringify({ models }))
+    expect(listModelProfiles(root, {}).find((e) => e.profile === 'classifier')?.inactive).toBe(true)
+
+    await writeFile(join(root, 'typeclaw.json'), JSON.stringify({ models, experimental: { classifier: true } }))
+    expect(listModelProfiles(root, {}).find((e) => e.profile === 'classifier')?.inactive).toBeUndefined()
+  })
+})
+
+describe('classifierProfileUnset', () => {
+  test('is true only when experimental.classifier is on and models.classifier is missing', async () => {
+    const write = (config: object) => writeFile(join(root, 'typeclaw.json'), JSON.stringify(config))
+
+    await write({ models: { default: 'openai/gpt-5.4-nano' }, experimental: { classifier: true } })
+    expect(classifierProfileUnset(root)).toBe(true)
+
+    await write({
+      models: { default: 'openai/gpt-5.4-nano', classifier: 'openai/gpt-6-luna' },
+      experimental: { classifier: true },
+    })
+    expect(classifierProfileUnset(root)).toBe(false)
+
+    await write({ models: { default: 'openai/gpt-5.4-nano' } })
+    expect(classifierProfileUnset(root)).toBe(false)
   })
 })
 
