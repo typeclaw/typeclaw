@@ -306,6 +306,10 @@ export const ENGAGEMENT_PATTERN_NOTE =
   '[runtime note: this message woke you because it matched an engagement pattern the operator configured ' +
   'in `engagement.patterns`, not necessarily because anyone addressed you. Handle it the way this chat ' +
   'calls for; if it needs nothing from you, reply `NO_REPLY`.]'
+export const ENGAGEMENT_CLASSIFIER_NOTE =
+  '[runtime note: nobody addressed you with this message; it was matched to something you were asked to do ' +
+  'earlier in this conversation. Handle it the way that request calls for; if it needs nothing from you, ' +
+  'reply `NO_REPLY`.]'
 // Per-adapter fallback for platforms that cannot render the default. GitHub's
 // Reactions API is a fixed 8-emoji set with no zipper-mouth; 'confused' is the
 // closest "stepping back" signal it can post, so a GitHub disengage still acks
@@ -844,6 +848,8 @@ type QueuedInbound = {
   // An operator engagement pattern woke the agent for this message. Kept off
   // routingNote, which outreach binding reads as a participant-origin hint.
   patternWake?: true
+  // The engagement classifier upgraded this observed message; same rationale.
+  classifierWake?: true
   // The outreach this reply selected (null: none or ambiguous); bound to the
   // turn that answers it by bindTurnOutreach.
   outreach?: OutreachOrigin | null
@@ -1219,6 +1225,9 @@ type LiveSession = {
   // and target cannot disagree. Reset with `currentTurnReactionRef` in the drain
   // finally; preserved across reminder-only iterations exactly like it.
   currentTurnExplicitlyAddressed: boolean
+  // Every message in this turn was a classifier upgrade: nobody asked the agent
+  // anything, so a failed turn stays silent in the channel like a background wake.
+  currentTurnClassifierOnly: boolean
   // True when THIS turn's batch carries a cross-session handoff inbound. The
   // handoff loop guard: a handoff-started turn cannot hand off again.
   currentTurnHandoff: boolean
@@ -3673,6 +3682,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
         currentTurnAuthorIds: new Set(),
         currentTurnReactionRef: null,
         currentTurnExplicitlyAddressed: false,
+        currentTurnClassifierOnly: false,
         currentTurnHandoff: false,
         lastInboundIsDm: false,
         originHintedKeys: new Set(),
@@ -4792,10 +4802,19 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     return (await store.acknowledgeWakes(keys)) ? [...todos] : []
   }
 
+  // Turns nobody asked for stay silent in the channel when they fail; the
+  // operator log carries the failure.
+  const silentTurnReason = (live: LiveSession): string | null => {
+    if (live.backgroundWakeLogicalTurn) return 'background_wake_turn'
+    if (live.completionCheckActive) return 'completion_check'
+    if (live.currentTurnClassifierOnly) return 'classifier_wake'
+    return null
+  }
+
   const postEmptyTurnFallback = async (live: LiveSession, cause: string): Promise<void> => {
     live.emptyTurnFallbackTurn = live.turnSeq
-    if (live.backgroundWakeLogicalTurn || live.completionCheckActive) {
-      const reason = live.backgroundWakeLogicalTurn ? 'background_wake_turn' : 'completion_check'
+    const reason = silentTurnReason(live)
+    if (reason !== null) {
       logger.warn(`[channels] ${live.keyId} empty_turn_fallback_suppressed reason=${reason} cause=${cause}`)
       void dropContinuationReactions(live)
       return
@@ -5601,8 +5620,8 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     // Only a turn answering a user errors out in the channel. A turn opened by
     // background work stays silent; the `LLM call failed` line plus this record
     // carry the failure to the operator, and turn-end settles its coverage.
-    if (live.backgroundWakeLogicalTurn || live.completionCheckActive) {
-      const reason = live.backgroundWakeLogicalTurn ? 'background_wake_turn' : 'completion_check'
+    const reason = silentTurnReason(live)
+    if (reason !== null) {
       logger.warn(
         `[channels] ${live.keyId}: provider_error_notice_suppressed reason=${reason} notice="${pending.safeMessage}"`,
       )
@@ -5682,17 +5701,19 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
   const silentTurnEnd = (live: LiveSession): { log: string; reason: string } | null =>
     live.backgroundWakeLogicalTurn
       ? { log: 'background_wake_turn_ended_silently', reason: 'background-wake-turn-ended' }
-      : live.providerErrorSilencedThisLogicalTurn === 'tool-activity'
-        ? {
-            log: 'turn_end_notice_suppressed reason=provider_error_after_tool_activity',
-            reason: 'provider-error-after-tool-activity',
-          }
-        : live.providerErrorSilencedThisLogicalTurn === 'unclassified-failure'
+      : live.currentTurnClassifierOnly
+        ? { log: 'classifier_wake_turn_ended_silently', reason: 'classifier-wake-turn-ended' }
+        : live.providerErrorSilencedThisLogicalTurn === 'tool-activity'
           ? {
-              log: 'turn_end_notice_suppressed reason=unclassified_provider_failure',
-              reason: 'unclassified-provider-failure',
+              log: 'turn_end_notice_suppressed reason=provider_error_after_tool_activity',
+              reason: 'provider-error-after-tool-activity',
             }
-          : null
+          : live.providerErrorSilencedThisLogicalTurn === 'unclassified-failure'
+            ? {
+                log: 'turn_end_notice_suppressed reason=unclassified_provider_failure',
+                reason: 'unclassified-provider-failure',
+              }
+            : null
 
   // Settles a source turn's held rows by their exact generations, for when a fresh
   // batch abandons a silent turn: the rows may be owned by a predecessor session,
@@ -6282,6 +6303,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
           }
           live.currentTurnExplicitlyAddressed =
             trigger.isDm || trigger.isBotMention || trigger.replyToBotMessageId !== null
+          live.currentTurnClassifierOnly = batch.every((m) => m.classifierWake === true)
           live.currentTurnHandoff = batch.some((m) => m.handoff === true)
           live.currentTurnTypingThread = batch[batch.length - 1]!.typingThread ?? null
           live.currentTurnEngageReactions = batch.flatMap((m) =>
@@ -6891,6 +6913,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
       live.currentTurnAuthorIds = new Set()
       live.currentTurnReactionRef = null
       live.currentTurnExplicitlyAddressed = false
+      live.currentTurnClassifierOnly = false
       live.currentTurnHandoff = false
       live.currentTurnEngageReactions = []
       // Drop any still-held reactions if the loop exited without running the
@@ -7672,7 +7695,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
         engageReaction,
         admission.inputId,
         outreach,
-        wake === 'pattern',
+        wake,
       )
 
       // Start showing "typing..." the moment we know we're going to engage,
@@ -7853,12 +7876,13 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     engageReaction: WaitingReactionHandle | null,
     inputId: string,
     outreach?: OutreachOrigin | null,
-    patternWake = false,
+    wake: 'engage' | 'pattern' | 'classifier' = 'engage',
   ): void => {
     clearQueuedEngageReactions(live)
     live.promptQueue.push({
       inputId,
-      ...(patternWake ? { patternWake: true as const } : {}),
+      ...(wake === 'pattern' ? { patternWake: true as const } : {}),
+      ...(wake === 'classifier' ? { classifierWake: true as const } : {}),
       ...(outreach !== undefined ? { outreach } : {}),
       text: event.text,
       ...(event.referenceContext !== undefined ? { referenceContext: event.referenceContext } : {}),
@@ -11798,7 +11822,7 @@ export function composeTurnPrompt(
     hasChatInput &&
     state.groupChatNudge === true &&
     !state.loopGuardActive &&
-    !batch.some((item) => item.patternWake === true)
+    !batch.some((item) => item.patternWake === true || item.classifierWake === true)
   ) {
     parts.push(
       '---',
@@ -11945,12 +11969,14 @@ function formatInboundPromptLines(
     referenceContext?: InboundReferenceContext
     routingNote?: string
     patternWake?: true
+    classifierWake?: true
   },
   adapter: AdapterId,
   maxTextChars?: number,
 ): string {
   const lines = inbound.routingNote !== undefined ? [inbound.routingNote] : []
   if (inbound.patternWake === true) lines.push(ENGAGEMENT_PATTERN_NOTE)
+  if (inbound.classifierWake === true) lines.push(ENGAGEMENT_CLASSIFIER_NOTE)
   lines.push(...(inbound.referenceContext?.sources.map(renderQuoteAnchor) ?? []))
   if (inbound.externalMessageId && inbound.attachments?.length) lines.push(`[message_id=${inbound.externalMessageId}]`)
   lines.push(

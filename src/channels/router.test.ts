@@ -99,6 +99,7 @@ import {
   EMPTY_STOP_AFTER_TOOL_WORK_NUDGE,
   EMPTY_TURN_FALLBACK_TEXT,
   EMPTY_TURN_RETRY_NUDGE,
+  ENGAGEMENT_CLASSIFIER_NOTE,
   ENGAGEMENT_PATTERN_NOTE,
   GITHUB_REVIEW_THREAD_CLOSEOUT_FALLBACK_TEXT,
   extractPlainTextChannelToolCallText,
@@ -27016,7 +27017,23 @@ describe('engagement classifier upgrade', () => {
     const prompt = room.sessions[0]!.prompts[0]!
     expect(prompt).toContain(`bob <@bob>: ${STATUS}`)
     expect(prompt).not.toContain('Recent context (for awareness only)')
+    expect(prompt).toContain(ENGAGEMENT_CLASSIFIER_NOTE)
+    expect(prompt).not.toContain('You are in a group chat and are woken')
     expect(room.logs.some((l) => l.includes('classifier outcome=upgrade reason=match n=1 p=0.90'))).toBe(true)
+  })
+
+  test('a classifier-woken turn that comes up empty posts no fallback', async () => {
+    // given
+    const room = await participatingRoom([score(0.9)])
+    room.sessions[0]!.onPrompt = () => emptyStopAfterToolWork(room.sessions[0]!)
+
+    // when
+    await room.router.route(unaddressed())
+    await room.router.__testing!.flushDebounce(KEY)
+
+    // then
+    expect(room.logs.some((l) => l.includes('empty_turn_fallback_suppressed reason=classifier_wake'))).toBe(true)
+    expect(room.sent).toEqual([])
   })
 
   test('classifies a burst with one call', async () => {
@@ -27193,6 +27210,36 @@ describe('engagement classifier upgrade', () => {
     await room.router.__testing!.flushDebounce(KEY)
     expect(room.sessions[0]!.prompts.at(-1)!).toContain('Recent context (for awareness only)')
     expect(room.sessions[0]!.prompts.at(-1)!).toContain(STATUS)
+  })
+
+  test('a failed classifier-only turn settles its journal row silently', async () => {
+    // given
+    let journal!: InboundJournal
+    const room = await participatingRoom([score(0.9)], (dir) => {
+      journal = new InboundJournal(dir)
+      return { inboundJournal: journal }
+    })
+    room.sessions[0]!.onPrompt = async () => {
+      throw new Error('provider unavailable')
+    }
+
+    // when
+    await room.router.route(unaddressed())
+    await room.router.__testing!.flushDebounce(KEY)
+
+    // then
+    const rows = journal.list()
+    expect(rows.some((row) => row.phase === 'notice-prepared' || row.phase === 'notice-owned')).toBe(false)
+    expect(
+      rows.some(
+        (row) =>
+          row.phase === 'closed' &&
+          row.outcome.kind === 'intentionally-suppressed' &&
+          row.outcome.reason === 'classifier-wake-turn-ended',
+      ),
+    ).toBe(true)
+    expect(await new RecoveryOutbox(room.dir).list()).toEqual([])
+    expect(room.sent).toEqual([])
   })
 
   test('an upgraded message routed again is a duplicate', async () => {
