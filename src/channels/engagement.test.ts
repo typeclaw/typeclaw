@@ -6,6 +6,7 @@ import {
   decideEngagement as decideEngagementRaw,
   ENGAGEMENT_PATTERN_BODY_MAX_CHARS,
   grantStickyForReplyTargets,
+  isClassifierCandidate,
   resolveEffectiveHumans,
   StickyLedger,
   type EngagementInput,
@@ -1888,5 +1889,63 @@ describe('StickyLedger.clear', () => {
     grantStickyForReplyTargets(ledger, KEY, ['alice'], baseConfig, 0)
 
     expect(ledger.has(KEY, 'alice', 0)).toBe(true)
+  })
+})
+
+describe('isClassifierCandidate', () => {
+  const peerBot: ChannelParticipant = { ...participant('lala'), authorName: '라라', isBot: true }
+  const status = '저는 로그인 오류 수정 진행 중이에요'
+
+  function candidate(over: Partial<InboundMessage> = {}, botParticipated = true, botInThread = true): boolean {
+    const message = inbound({ text: status, ...over })
+    return isClassifierCandidate({
+      message,
+      participants: [...crowded, peerBot],
+      botInThread,
+      botParticipated,
+      strippedText: message.text,
+    })
+  }
+
+  test('an unaddressed Korean status in a Slack-style thread the agent posted in is a candidate', () => {
+    // Slack points replyToOtherMessageId at the human thread root for every reply.
+    expect(candidate({ adapter: 'slack-bot', thread: 't1', replyToOtherMessageId: 't1' })).toBe(true)
+  })
+
+  test('an unaddressed peer-bot message is a candidate', () => {
+    expect(candidate({ authorId: 'other-bot', authorName: 'other-bot', authorIsBot: true })).toBe(true)
+  })
+
+  test('a room the agent never posted in is not a candidate', () => {
+    expect(candidate({}, false)).toBe(false)
+  })
+
+  test('a message aimed at someone else is not a candidate', () => {
+    expect(candidate({ mentionsOthers: true })).toBe(false)
+    // a Discord reply to another person with the reply ping muted
+    expect(candidate({ replyToOtherMessageId: 'm0' })).toBe(false)
+    expect(candidate({ replyToOtherMessageId: 'm0' }, true, false)).toBe(false)
+    expect(candidate({ text: '라라야 이것 좀 확인해줘' })).toBe(false)
+  })
+
+  test('DMs, explicit-only events, non-message events, and synthetic wakes are not candidates', () => {
+    expect(candidate({ isDm: true })).toBe(false)
+    expect(candidate({ suppressSticky: true })).toBe(false)
+    expect(candidate({ eventKind: 'pull_request:opened' })).toBe(false)
+    expect(candidate({ handoff: true })).toBe(false)
+    expect(candidate({ watch: true })).toBe(false)
+  })
+
+  test('a message with no text of its own is not a candidate', () => {
+    const message = inbound({ text: '[image]' })
+    expect(
+      isClassifierCandidate({
+        message,
+        participants: crowded,
+        botInThread: true,
+        botParticipated: true,
+        strippedText: '  ',
+      }),
+    ).toBe(false)
   })
 })

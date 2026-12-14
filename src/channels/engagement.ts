@@ -264,6 +264,36 @@ export function decideEngagement(input: EngagementInput): EngagementDecision {
   return 'observe'
 }
 
+export type ClassifierCandidateInput = {
+  message: InboundMessage
+  participants: readonly ChannelParticipant[]
+  botInThread: boolean
+  // The agent itself has posted in this room; the classifier only reads rooms
+  // it already takes part in.
+  botParticipated: boolean
+  // Message text with media placeholders stripped (router-owned helper).
+  strippedText: string
+}
+
+// Whether an `observe`d message may be sent to the engagement classifier,
+// which can only upgrade it to an engaged turn. Purely structural so the rule
+// is language-agnostic. Peer-bot authors qualify like humans by owner choice;
+// the router's per-room call budget and peer-bot loop guard bound bot-to-bot
+// volume. `targetsSomeoneElse` (not raw `replyToOtherMessageId`) is required:
+// Slack points that field at the human thread root for every thread reply.
+export function isClassifierCandidate(input: ClassifierCandidateInput): boolean {
+  const { message } = input
+  if (!input.botParticipated) return false
+  if (message.isDm || message.handoff === true || message.watch === true) return false
+  if ((message.eventKind ?? 'message') !== 'message') return false
+  if (message.suppressSticky === true) return false
+  if (input.strippedText.trim() === '') return false
+  // A reply to anyone but this thread's root (Slack and Webex thread replies point
+  // there) is aimed at that message's author, even with the reply ping muted.
+  if (message.replyToOtherMessageId !== null && message.replyToOtherMessageId !== message.thread) return false
+  return !targetsSomeoneElse(message, input.participants, input.botInThread)
+}
+
 function isThreadRoom(message: InboundMessage): boolean {
   if (message.isDm) return false
   return message.room?.kind === 'thread' || message.thread !== null
