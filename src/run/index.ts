@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { SessionManager } from '@earendil-works/pi-coding-agent'
 
 import { createSession, createSessionWithDispose } from '@/agent'
+import { peekProviderAuth } from '@/agent/auth'
 import { createProviderAuthReloadable } from '@/agent/auth-reloadable'
 import { LiveSessionRegistry } from '@/agent/live-sessions'
 import { LiveSubagentRegistry, newestRunningBackgroundChildStartedAt } from '@/agent/live-subagents'
@@ -46,6 +47,7 @@ import {
 import { MANAGED_WEBHOOK_ROUTE } from '@/channels/adapters/github/managed-path'
 import { LegacyBackgroundHandoffReader } from '@/channels/background-handoff'
 import { BackgroundObligationStore } from '@/channels/background-obligations'
+import { createEngagementClassifier } from '@/channels/engagement-classifier'
 import { InboundJournal } from '@/channels/inbound-journal'
 import { RecoveryDispatcher } from '@/channels/recovery-dispatcher'
 import { RecoveryOutbox } from '@/channels/recovery-outbox'
@@ -54,7 +56,8 @@ import { retainCodingAgentService } from '@/coding-agent'
 import { createConfigReloadable, getConfig, loadConfigBundleSync, reloadConfig, withDefaultPlugins } from '@/config'
 import { classifierStatus } from '@/config/config'
 import { markRuntimeOwnsConfigWindows, reconcileLeftoverConfigWindowsSync } from '@/config/config-commits'
-import type { ModelRef } from '@/config/providers'
+import { effectiveModels } from '@/config/model-overrides'
+import { providerForModelRef, type ModelRef } from '@/config/providers'
 import {
   type CountStore,
   type CronConsumer,
@@ -592,6 +595,16 @@ async function startAgentRuntime(
     },
     outboundReviewer: (event) => pluginRuntime.get().hooks.runChannelOutboundBefore(event),
     outboundReviewerActive: () => pluginRuntime.get().hooks.count('channel.outbound.before') > 0,
+    // Classifies through the runtime the room's own session already authenticated
+    // (every provider is registered on it); never creates one, since creation
+    // exits the agent when a provider has no credential.
+    engagementClassifier: createEngagementClassifier({
+      status: (origin) => classifierStatus(getConfig(), effectiveModels(getConfig(), origin)),
+      runtime: async (origin) => {
+        const ref = effectiveModels(getConfig(), origin).default.refs[0]
+        return ref === undefined ? undefined : (await peekProviderAuth(providerForModelRef(ref)))?.modelRuntime
+      },
+    }),
     tunnelUrlForChannel: (name) => resolveTunnelUrlForChannel(name, tunnelManager),
     tunnelConfiguredForChannel: (name) => isTunnelConfiguredForChannel(name),
     createSessionForChannel: buildChannelSessionFactory({

@@ -67,6 +67,8 @@ To stop the agent answering in a specific channel, narrow the `roles` block so t
 
 There is also a **solo-human fallback** built into the runtime that is **not configurable** through `engagement`: in any channel where the participants cache currently holds at most one distinct human author, every admitted inbound wakes the loop, regardless of `trigger` or `stickiness`. The fallback turns off the moment a second distinct human posts in that channel. This makes "private dev channel with one human and the bot" work without forcing an `@mention` on every message; clearing `trigger` to `[]` does **not** override it.
 
+**Experimental classifier upgrade.** With `experimental.classifier: true` and `models.classifier` set, a message that would only be observed can still wake the agent in a room where it has already posted: the router asks the classifier once per burst whether the agent should act given what it was asked to do there, and engages at a probability of 0.7 or higher (at most 20 calls per room per hour). People and peer bots both qualify; DMs, messages aimed at someone else, and rooms the agent never posted in do not. An upgraded message carries a runtime note that nobody addressed the agent; reply `NO_REPLY` when it needs nothing.
+
 **Engagement does not gate access.** Access is gated by `permissions.has(origin, 'channel.respond')` — see the `typeclaw-permissions` skill. Engagement decides whether an _admitted_ inbound wakes the loop or sits in the context buffer.
 
 ### Example

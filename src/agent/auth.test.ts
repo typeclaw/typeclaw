@@ -8,7 +8,7 @@ import { resolveModel } from '@/config'
 import { __resetConfigForTesting, reloadConfig } from '@/config/config'
 import { classifierModelsOf, KNOWN_PROVIDERS, supportsApiKey } from '@/config/providers'
 
-import { getAuthFor, invalidateProviderAuthCache } from './auth'
+import { getAuthFor, invalidateProviderAuthCache, peekProviderAuth } from './auth'
 
 describe('getAuthFor', () => {
   const priorEnv: Record<string, string | undefined> = {}
@@ -146,6 +146,16 @@ describe('getAuthFor', () => {
       ['https://api.openai.com', 'Bearer openai-key'],
       ['https://api.typesafe.ai', 'Bearer typesafe-key'],
     ])
+  })
+
+  test('peeking returns only a runtime a session already created, never creating one', async () => {
+    // given an agent whose session authenticated openai, and anthropic with no credential
+    process.env.OPENAI_API_KEY = 'openai-key'
+    const created = await getAuthFor('openai')
+
+    // when / then: peeking never takes the creation path that exits on a missing credential
+    expect(peekProviderAuth('anthropic')).toBeUndefined()
+    expect((await peekProviderAuth('openai'))?.modelRuntime).toBe(created.modelRuntime)
   })
 
   test('initial-provider runtime resolves a typeclaw-only fallback provider', async () => {
