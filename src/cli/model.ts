@@ -5,9 +5,11 @@ import { autocomplete, cancel, intro, isCancel, log, select } from '@clack/promp
 import { defineCommand } from 'citty'
 
 import { type CustomModelMeta, type ThinkingLevel, thinkingLevelSchema } from '@/config'
+import { CLASSIFIER_PROFILE } from '@/config/config'
 import {
   addOverrideMatch,
   addProfile,
+  classifierProfileUnset,
   listModelOverrides,
   listModelProfiles,
   listRegisteredModelRefs,
@@ -282,20 +284,34 @@ const listSub = defineCommand({
       console.log(c.dim('No models configured.'))
       return
     }
-    for (const line of formatModelList(entries, listModelOverrides(cwd))) console.log(line)
+    const lines = formatModelList(entries, listModelOverrides(cwd), { classifierUnset: classifierProfileUnset(cwd) })
+    for (const line of lines) console.log(line)
   },
 })
 
-export function formatModelList(entries: ModelProfileEntry[], overrides: ModelOverrideListing[]): string[] {
+export function formatModelList(
+  entries: ModelProfileEntry[],
+  overrides: ModelOverrideListing[],
+  options: { classifierUnset?: boolean } = {},
+): string[] {
   const lines: string[] = []
-  const profileWidth = Math.max(7, ...entries.map((e) => e.profile.length))
+  // +1: each row spends one column on the default-profile star.
+  const profileWidth = Math.max(
+    7,
+    ...entries.map((e) => e.profile.length + 1),
+    options.classifierUnset === true ? CLASSIFIER_PROFILE.length + 1 : 0,
+  )
   const refDisplay = (e: (typeof entries)[number]): string =>
     e.refs.length > 1 ? `${e.ref} ${c.dim(`(+${e.refs.length - 1} fallback)`)}` : e.ref
   const refWidth = Math.max(3, ...entries.map((e) => e.ref.length + (e.refs.length > 1 ? 14 : 0)))
   // An explicit per-profile level shows as-is; a profile without one inherits
   // the default profile's level (or the SDK default for `default` itself).
   const thinkingDisplay = (e: (typeof entries)[number]): string =>
-    e.thinkingLevel !== undefined ? e.thinkingLevel : c.dim(e.isDefault ? 'sdk-default' : 'inherit')
+    e.profile === CLASSIFIER_PROFILE
+      ? c.dim('-')
+      : e.thinkingLevel !== undefined
+        ? e.thinkingLevel
+        : c.dim(e.isDefault ? 'sdk-default' : 'inherit')
   const thinkingWidth = Math.max(
     5,
     ...entries.map((e) => (e.thinkingLevel ?? (e.isDefault ? 'sdk-default' : 'inherit')).length),
@@ -305,7 +321,12 @@ export function formatModelList(entries: ModelProfileEntry[], overrides: ModelOv
   lines.push(c.dim(header))
   for (const e of entries) {
     const star = e.isDefault ? c.cyan('*') : ' '
-    const status = e.credentialStatus === 'available' ? c.green('ok') : c.yellow('missing-credentials')
+    const status =
+      e.inactive === true
+        ? c.dim('flag-off')
+        : e.credentialStatus === 'available'
+          ? c.green('ok')
+          : c.yellow('missing-credentials')
     const line = `${star}${e.profile.padEnd(profileWidth - 1)}  ${refDisplay(e).padEnd(refWidth)}  ${thinkingDisplay(e).padEnd(thinkingWidth)}  ${e.providerId.padEnd(12)}  ${status}`
     lines.push(line)
     if (e.refs.length > 1) {
@@ -314,6 +335,12 @@ export function formatModelList(entries: ModelProfileEntry[], overrides: ModelOv
         lines.push(`${' '.padEnd(profileWidth + 2)}↳ ${c.dim(fb)}`)
       }
     }
+  }
+
+  if (options.classifierUnset === true) {
+    lines.push(
+      ` ${CLASSIFIER_PROFILE.padEnd(profileWidth - 1)}  ${c.dim('-'.padEnd(refWidth))}  ${c.dim('-'.padEnd(thinkingWidth))}  ${'-'.padEnd(12)}  ${c.yellow('unset')}`,
+    )
   }
 
   for (const override of overrides) {
