@@ -67,6 +67,7 @@ import { createSlackHistoryCallback as createSlackUserHistoryCallback } from './
 import { createSlackHistoryCallback as createSlackBotHistoryCallback } from './adapters/slack-bot'
 import { BackgroundObligationStore } from './background-obligations'
 import { recoveryNoticeCause } from './continuity-types'
+import type { ClassifierVerdict, EngagementClassifier } from './engagement-classifier'
 import {
   __resetReviewVerdictGuardForTest,
   completeGithubReviewRound,
@@ -631,6 +632,7 @@ function makeRouter(
     reviewOutbound?: CreateChannelRouterOptions['reviewOutbound']
     outboundReviewerActive?: () => boolean
     shutdownTypingClearTimeoutMs?: number
+    engagementClassifier?: CreateChannelRouterOptions['engagementClassifier']
   } = {},
 ): { router: ChannelRouter; sessions: FakeSession[]; origins: SessionOrigin[] } {
   const sessions: FakeSession[] = options.sessions ?? []
@@ -641,6 +643,7 @@ function makeRouter(
     agentDir,
     ...(options.reviewOutbound ? { reviewOutbound: options.reviewOutbound } : {}),
     ...(options.outboundReviewerActive ? { outboundReviewerActive: options.outboundReviewerActive } : {}),
+    ...(options.engagementClassifier ? { engagementClassifier: options.engagementClassifier } : {}),
     ...(options.backgroundObligations !== undefined ? { backgroundObligations: options.backgroundObligations } : {}),
     ...(options.inboundJournal !== undefined ? { inboundJournal: options.inboundJournal } : {}),
     isWatchVerdictPending: options.isWatchVerdictPending,
@@ -26932,5 +26935,285 @@ describe('workedFooter', () => {
     expect(footers).toEqual([
       expect.stringMatching(new RegExp(` · ${primary.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`)),
     ])
+  })
+})
+
+describe('engagement classifier upgrade', () => {
+  type ClassifyContext = Parameters<EngagementClassifier['classify']>[1]
+  const STATUS = '저는 로그인 오류 수정 진행 중이에요'
+
+  function fakeClassifier(verdicts: Array<ClassifierVerdict | Promise<ClassifierVerdict>>): {
+    classifier: EngagementClassifier
+    calls: ClassifyContext[]
+    enabled: { value: boolean }
+    firstCall: Promise<void>
+  } {
+    const calls: ClassifyContext[] = []
+    const enabled = { value: true }
+    let markCalled!: () => void
+    const firstCall = new Promise<void>((resolve) => (markCalled = resolve))
+    return {
+      calls,
+      enabled,
+      firstCall,
+      classifier: {
+        enabledFor: () => enabled.value,
+        classify: async (_origin, context) => {
+          calls.push(context)
+          markCalled()
+          return (await verdicts.shift()) ?? { kind: 'failure', reason: 'error' }
+        },
+      },
+    }
+  }
+
+  const score = (probability: number): ClassifierVerdict => ({ kind: 'score', probability, ref: 'openai/gpt-6-luna' })
+
+  // A multi-human room where carol asked the agent to track work and it replied.
+  async function participatingRoom(
+    verdicts: Array<ClassifierVerdict | Promise<ClassifierVerdict>>,
+    extra: (dir: string) => Parameters<typeof makeRouter>[1] = () => ({}),
+  ) {
+    const dir = await tempDir()
+    const logs: string[] = []
+    const sent: string[] = []
+    const fake = fakeClassifier(verdicts)
+    const { router, sessions } = makeRouter(dir, {
+      ...extra(dir),
+      logs,
+      engagementClassifier: fake.classifier,
+      onSessionCreated: (s) => {
+        s.onPrompt = () => s.setAssistantText('Tracking it.')
+      },
+    })
+    router.registerOutbound(KEY.adapter, async (m) => {
+      sent.push(m.text ?? '')
+      return { ok: true }
+    })
+    await router.route(inbound({ authorId: 'carol', authorName: 'carol', text: 'track work per person' }))
+    await router.__testing!.flushDebounce(KEY)
+    sessions[0]!.prompts.length = 0
+    sent.length = 0
+    return { router, sessions, logs, sent, ...fake }
+  }
+
+  const unaddressed = (over: Partial<InboundMessage> = {}): InboundMessage =>
+    inbound({ isBotMention: false, authorId: 'bob', authorName: 'bob', text: STATUS, ...over })
+
+  test('upgrades an unaddressed Korean status into one engaged turn', async () => {
+    // given
+    const room = await participatingRoom([score(0.9)])
+
+    // when
+    expect((await room.router.route(unaddressed())).kind).toBe('observed')
+    await room.router.__testing!.flushDebounce(KEY)
+
+    // then
+    expect(room.calls).toHaveLength(1)
+    const state = room.calls[0]!.state as { newMessages: { name: string; text: string }[] }
+    expect(state.newMessages).toEqual([{ name: 'bob', text: STATUS }])
+    expect(room.sessions[0]!.prompts).toHaveLength(1)
+    const prompt = room.sessions[0]!.prompts[0]!
+    expect(prompt).toContain(`bob <@bob>: ${STATUS}`)
+    expect(prompt).not.toContain('Recent context (for awareness only)')
+    expect(room.logs.some((l) => l.includes('classifier outcome=upgrade reason=match n=1 p=0.90'))).toBe(true)
+  })
+
+  test('classifies a burst with one call', async () => {
+    const room = await participatingRoom([score(0.9)])
+
+    await room.router.route(unaddressed({ text: 'first update' }))
+    await room.router.route(unaddressed({ authorId: 'dave', authorName: 'dave', text: 'second update' }))
+    await room.router.route(unaddressed({ text: STATUS }))
+    await room.router.__testing!.flushDebounce(KEY)
+
+    expect(room.calls).toHaveLength(1)
+    expect((room.calls[0]!.state as { newMessages: unknown[] }).newMessages).toHaveLength(3)
+    expect(room.sessions[0]!.prompts).toHaveLength(1)
+  })
+
+  test('an unaddressed peer-bot message can be upgraded', async () => {
+    const room = await participatingRoom([score(0.8)])
+
+    await room.router.route(unaddressed({ authorId: 'other-bot', authorName: 'other-bot', authorIsBot: true }))
+    await room.router.__testing!.flushDebounce(KEY)
+
+    expect(room.calls).toHaveLength(1)
+    expect(room.sessions[0]!.prompts).toHaveLength(1)
+  })
+
+  test('a low score, a failure, or a disabled classifier leaves the message observed and silent', async () => {
+    const low = await participatingRoom([score(0.4)])
+    await low.router.route(unaddressed())
+    await low.router.__testing!.flushDebounce(KEY)
+    expect(low.sessions[0]!.prompts).toHaveLength(0)
+    expect(low.logs.some((l) => l.includes('classifier outcome=observed reason=threshold'))).toBe(true)
+
+    const failed = await participatingRoom([{ kind: 'failure', reason: 'error', ref: 'openai/gpt-6-luna' }])
+    await failed.router.route(unaddressed())
+    await failed.router.__testing!.flushDebounce(KEY)
+    expect(failed.sessions[0]!.prompts).toHaveLength(0)
+    expect(failed.sent).toEqual([])
+    expect(failed.logs.some((l) => l.includes('classifier outcome=observed reason=error'))).toBe(true)
+
+    const disabled = await participatingRoom([score(0.9)])
+    disabled.enabled.value = false
+    await disabled.router.route(unaddressed())
+    await disabled.router.__testing!.flushDebounce(KEY)
+    expect(disabled.calls).toHaveLength(0)
+    expect(disabled.sessions[0]!.prompts).toHaveLength(0)
+  })
+
+  test('makes no call in a room the agent has not posted in', async () => {
+    const dir = await tempDir()
+    const fake = fakeClassifier([score(0.9)])
+    const { router, sessions } = makeRouter(dir, {
+      engagementClassifier: fake.classifier,
+      onSessionCreated: (s) => {
+        s.onPrompt = () => s.setAssistantText('NO_REPLY')
+      },
+    })
+    // carol rides the solo-human fallback; the agent stays silent, so it never posts here
+    await router.route(unaddressed({ authorId: 'carol', authorName: 'carol', text: 'hi all' }))
+    await router.__testing!.flushDebounce(KEY)
+    sessions[0]!.prompts.length = 0
+
+    await router.route(unaddressed())
+    await router.__testing!.flushDebounce(KEY)
+
+    expect(fake.calls).toHaveLength(0)
+    expect(sessions[0]!.prompts).toHaveLength(0)
+  })
+
+  test('a mention while a batch is pending wins and the batch becomes context', async () => {
+    const room = await participatingRoom([score(0.9)])
+
+    await room.router.route(unaddressed())
+    await room.router.route(inbound({ authorId: 'carol', authorName: 'carol', text: 'status please' }))
+    await room.router.__testing!.flushDebounce(KEY)
+
+    expect(room.calls).toHaveLength(0)
+    expect(room.sessions[0]!.prompts).toHaveLength(1)
+    const prompt = room.sessions[0]!.prompts[0]!
+    expect(prompt).toContain('Recent context (for awareness only)')
+    expect(prompt.indexOf(STATUS)).toBeLessThan(prompt.indexOf('status please'))
+  })
+
+  test('a verdict that lands after a mention was queued is dropped as stale', async () => {
+    // given a classifier call still in flight
+    let resolveVerdict!: (v: ClassifierVerdict) => void
+    const room = await participatingRoom([new Promise<ClassifierVerdict>((r) => (resolveVerdict = r))])
+    await room.router.route(unaddressed())
+    const flushing = room.router.__testing!.flushDebounce(KEY)
+    await room.firstCall
+
+    // when a mention arrives, then the positive verdict lands
+    await room.router.route(inbound({ authorId: 'carol', authorName: 'carol', text: 'status please' }))
+    resolveVerdict(score(0.95))
+    await flushing
+    await room.router.__testing!.flushDebounce(KEY)
+
+    // then only the mention runs a turn, with the status as context
+    expect(room.sessions[0]!.prompts).toHaveLength(1)
+    expect(room.sessions[0]!.prompts[0]!).toContain('Recent context (for awareness only)')
+    expect(room.logs.some((l) => l.includes('classifier outcome=observed reason=stale'))).toBe(true)
+  })
+
+  test('a status posted while a turn runs is classified after the turn ends', async () => {
+    // given a turn in progress that sees the status arrive mid-turn
+    const room = await participatingRoom([score(0.9)])
+    let routedMidTurn: Promise<unknown> | undefined
+    room.sessions[0]!.onPrompt = () => {
+      routedMidTurn ??= room.router.route(unaddressed())
+      room.sessions[0]!.setAssistantText('On it.')
+    }
+    await room.router.route(inbound({ authorId: 'carol', authorName: 'carol', text: 'status please' }))
+    await room.router.__testing!.flushDebounce(KEY)
+    await routedMidTurn
+    expect(room.calls).toHaveLength(0)
+    expect(room.router.__testing!.isDebounceArmed(KEY)).toBe(true)
+
+    // when the room goes idle
+    await room.router.__testing!.flushDebounce(KEY)
+
+    // then the status gets its own call and turn
+    expect(room.calls).toHaveLength(1)
+    expect(room.sessions[0]!.prompts).toHaveLength(2)
+    expect(room.sessions[0]!.prompts[1]!).toContain(`bob <@bob>: ${STATUS}`)
+  })
+
+  test('upgrades only the messages the classifier was shown', async () => {
+    const room = await participatingRoom([score(0.9)])
+
+    for (let i = 0; i < 11; i++) await room.router.route(unaddressed({ text: `burst-${i}-end` }))
+    await room.router.__testing!.flushDebounce(KEY)
+
+    const prompt = room.sessions[0]!.prompts[0]!
+    const current = prompt.indexOf('Current message')
+    expect(prompt.indexOf('burst-0-end')).toBeLessThan(current)
+    expect(prompt.indexOf('burst-1-end')).toBeGreaterThan(current)
+    expect(prompt.indexOf('burst-10-end')).toBeGreaterThan(current)
+  })
+
+  test('an upgrade cancelled by /stop while it waits for the lane stays observed', async () => {
+    // given a lane store that holds exactly one lane entry until released
+    class HeldLaneStore extends BackgroundObligationStore {
+      hold: { gate: Promise<void>; entered: () => void } | null = null
+      override withTargetLane<T>(target: ChannelKey, action: () => Promise<T>) {
+        const hold = this.hold
+        this.hold = null
+        if (hold === null) return super.withTargetLane(target, action)
+        hold.entered()
+        return hold.gate.then(() => super.withTargetLane(target, action))
+      }
+    }
+    let store!: HeldLaneStore
+    let resolveVerdict!: (v: ClassifierVerdict) => void
+    const room = await participatingRoom([new Promise<ClassifierVerdict>((r) => (resolveVerdict = r))], (dir) => {
+      store = new HeldLaneStore(dir)
+      return { backgroundObligations: store }
+    })
+    await room.router.route(unaddressed())
+    const flushing = room.router.__testing!.flushDebounce(KEY)
+    await room.firstCall
+    const release = Promise.withResolvers<void>()
+    const entered = Promise.withResolvers<void>()
+    store.hold = { gate: release.promise, entered: entered.resolve }
+
+    // when the positive verdict's admission is parked and /stop runs meanwhile
+    resolveVerdict(score(0.95))
+    await entered.promise
+    await room.router.route(inbound({ authorId: 'carol', authorName: 'carol', text: '/stop' }))
+    release.resolve()
+    await flushing
+
+    // then no turn runs for it, and it is still context for the next request
+    expect(room.sessions[0]!.prompts).toHaveLength(0)
+    await room.router.route(inbound({ authorId: 'carol', authorName: 'carol', text: 'status please' }))
+    await room.router.__testing!.flushDebounce(KEY)
+    expect(room.sessions[0]!.prompts.at(-1)!).toContain('Recent context (for awareness only)')
+    expect(room.sessions[0]!.prompts.at(-1)!).toContain(STATUS)
+  })
+
+  test('an upgraded message routed again is a duplicate', async () => {
+    const room = await participatingRoom([score(0.9)])
+    const message = unaddressed()
+
+    await room.router.route(message)
+    await room.router.__testing!.flushDebounce(KEY)
+
+    expect((await room.router.route(message)).kind).toBe('duplicate')
+  })
+
+  test('logs a spent hourly budget once and stops calling', async () => {
+    const room = await participatingRoom(Array.from({ length: 30 }, () => score(0.1)))
+
+    for (let i = 0; i < 22; i++) {
+      await room.router.route(unaddressed({ text: `update ${i}` }))
+      await room.router.__testing!.flushDebounce(KEY)
+    }
+
+    expect(room.calls).toHaveLength(20)
+    expect(room.logs.filter((l) => l.includes('classifier outcome=skipped reason=budget'))).toHaveLength(1)
   })
 })

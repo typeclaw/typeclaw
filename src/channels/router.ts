@@ -71,10 +71,19 @@ import {
   countEngagementHumans,
   decideEngagement,
   grantStickyForReplyTargets,
+  isClassifierCandidate,
   isMultiHumanGroup,
   StickyLedger,
   type EngagementDecision,
 } from './engagement'
+import {
+  buildEngagementClassifierContext,
+  CLASSIFIER_ENGAGE_THRESHOLD,
+  CLASSIFIER_MAX_NEW_MESSAGES,
+  ClassifierBudget,
+  type ConversationLine,
+  type EngagementClassifier,
+} from './engagement-classifier'
 import { checkFalseReceipt } from './github-false-receipt'
 import { githubReviewerWorkKey } from './github-repo'
 import { evaluateRereviewGuard } from './github-rereview-guard'
@@ -1164,6 +1173,13 @@ type LiveSession = {
   // actually landed. Entries remove themselves on settle.
   activeDrains: Set<Promise<void>>
   debounceTimer: ReturnType<typeof setTimeout> | null
+  // Observed messages waiting for one engagement-classifier call. They stay in
+  // contextBuffer meanwhile; an upgrade moves them into the prompt queue.
+  classifier: {
+    pending: ClassifierPending[]
+    lastPendingAt: number
+    stage: { abort: AbortController; done: Promise<void> } | null
+  }
   typingTimer: ReturnType<typeof setInterval> | null
   typingStartedAt: number
   typingTimedOut: boolean
@@ -2074,6 +2090,7 @@ export type ChannelRouter = {
     githubReviewRoundFor: (key: ChannelKey) => GithubReviewFollowupRound | null | undefined
     pendingReminderCount: (key: ChannelKey) => number | undefined
     creationTokenCount: () => number
+    isDebounceArmed: (key: ChannelKey) => boolean
     runIdleGc: () => Promise<void>
     // Returns the seeded author state on the live session matching
     // `key`, or undefined when no live session exists. Tests use this
@@ -2235,6 +2252,16 @@ export type CreateChannelRouterOptions = {
   ) => Promise<{ matched: number; cancelled: number; failures: number }>
   reviewOutbound?: ChannelOutboundReviewer
   outboundReviewerActive?: () => boolean
+  // Experimental: may upgrade observed messages in rooms the agent takes part
+  // in to engaged turns. Absent means the feature is off.
+  engagementClassifier?: EngagementClassifier
+}
+
+type ClassifierPending = {
+  event: InboundMessage
+  identity: InboundAdmission
+  accountIdentity: string | undefined
+  effectiveHumans: number
 }
 
 export type RestartCommandContext = {
@@ -2380,6 +2407,8 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
   const reviewStateResolvers = new Map<ChannelKey['adapter'], ReviewStateResolver>()
   const reviewSubmitters = new Map<ChannelKey['adapter'], ReviewSubmitter>()
   const stickyLedger = new StickyLedger()
+  // Router-level so the per-room call budget survives session GC and recreation.
+  const classifierBudget = new ClassifierBudget(() => now())
   // The /help handler reads the live registry to enumerate commands, so it
   // forward-references `commands`. Safe at runtime — the handler only runs on
   // invocation, long after the assignment below completes.
@@ -3629,6 +3658,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
         draining: false,
         activeDrains: new Set(),
         debounceTimer: null,
+        classifier: { pending: [], lastPendingAt: 0, stage: null },
         typingTimer: null,
         typingStartedAt: 0,
         typingTimedOut: false,
@@ -5324,6 +5354,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
         clearTimeout(live.debounceTimer ?? undefined)
         live.debounceTimer = null
         live.firstUnprocessedAt = 0
+        cancelClassifier(live)
         live.promptQueue.length = 0
         live.pendingSystemReminders.length = 0
         live.continueReplyTurn = null
@@ -6871,6 +6902,8 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
       // to clear a flat-DM status; clearing it first would strand the indicator.
       await stopTypingHeartbeat(live)
       live.currentTurnTypingThread = null
+      // Messages observed while this turn ran still get their classifier call.
+      armClassifierDebounce(live)
     }
     // A reload deferred this session's teardown so its in-flight reply could
     // land; now that the turn drained (and the loop stopped BEFORE draining any
@@ -7059,8 +7092,161 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     }, wait)
   }
 
+  const hasQueuedWork = (live: LiveSession): boolean =>
+    live.promptQueue.length > 0 || live.pendingSystemReminders.length > 0
+
+  // Queued work always wins: the pending observed messages already sit in
+  // contextBuffer and reach that turn as Recent context, so no call is needed.
   const onDebounceElapsed = (live: LiveSession): void => {
+    if (hasQueuedWork(live)) cancelClassifier(live)
+    else if (classifierReady(live)) {
+      startClassifierStage(live)
+      return
+    }
     void drain(live)
+  }
+
+  const classifierReady = (live: LiveSession): boolean =>
+    live.classifier.pending.length > 0 &&
+    live.classifier.stage === null &&
+    !live.draining &&
+    !live.destroyed &&
+    !hasQueuedWork(live)
+
+  const cancelClassifier = (live: LiveSession): void => {
+    live.classifier.pending.length = 0
+    live.classifier.stage?.abort.abort()
+  }
+
+  // Observed messages never write lastInboundAt (idle GC relies on that), so
+  // the classifier arms the shared timer with its own hot reference.
+  const armClassifierDebounce = (live: LiveSession): void => {
+    if (classifierReady(live)) armDebounce(live, now() - live.classifier.lastPendingAt)
+  }
+
+  const queueForClassifier = (live: LiveSession, pending: ClassifierPending, botInThread: boolean): void => {
+    if (options.engagementClassifier?.enabledFor(live.originRef.current) !== true) return
+    if (hasQueuedWork(live)) return
+    const candidate = isClassifierCandidate({
+      message: pending.event,
+      participants: live.participants,
+      botInThread,
+      botParticipated: botInThread,
+      strippedText: stripChannelMediaPlaceholders(pending.event.text),
+    })
+    if (!candidate) return
+    const sinceLast = now() - live.classifier.lastPendingAt
+    live.classifier.pending.push(pending)
+    live.classifier.lastPendingAt = now()
+    logger.info(`[channels] ${live.keyId} classifier pending id=${pending.event.externalMessageId}`)
+    if (live.classifier.stage === null && !live.draining) armDebounce(live, sinceLast)
+  }
+
+  const startClassifierStage = (live: LiveSession): void => {
+    const abort = new AbortController()
+    const done = runClassifierStage(live, abort)
+      .catch((err: unknown) => {
+        logger.error(`[channels] ${live.keyId} classifier stage failed: ${describeError(err)}`)
+      })
+      .finally(() => {
+        if (live.classifier.stage?.abort === abort) live.classifier.stage = null
+        armClassifierDebounce(live)
+      })
+    live.classifier.stage = { abort, done }
+  }
+
+  const runClassifierStage = async (live: LiveSession, abort: AbortController): Promise<void> => {
+    const classifier = options.engagementClassifier
+    const buffered = new Set(live.contextBuffer.map((item) => item.externalMessageId))
+    // Only the messages the classifier is shown can be upgraded; older ones in a
+    // long burst stay observed context.
+    const batch = live.classifier.pending
+      .splice(0)
+      .filter((p) => buffered.has(p.event.externalMessageId))
+      .slice(-CLASSIFIER_MAX_NEW_MESSAGES)
+    if (batch.length === 0 || classifier === undefined) return
+    const origin = live.originRef.current
+    const log = (outcome: string, reason: string, detail = ''): void =>
+      logger.info(`[channels] ${live.keyId} classifier outcome=${outcome} reason=${reason} n=${batch.length}${detail}`)
+    if (!classifier.enabledFor(origin)) return log('skipped', 'disabled')
+    const budget = classifierBudget.tryTake(live.keyId)
+    if (!budget.ok) {
+      if (budget.firstDenial) log('skipped', 'budget')
+      return
+    }
+
+    const batchIds = new Set<string | undefined>(batch.map((p) => p.event.externalMessageId))
+    const verdict = await classifier.classify(
+      origin,
+      buildEngagementClassifierContext({
+        agentName: basename(options.agentDir),
+        aliases: options.configuredAliases?.() ?? [],
+        conversation: classifierConversation(live, batchIds),
+        newMessages: batch.map((p) => ({
+          name: p.event.authorName,
+          text: stripChannelMediaPlaceholders(p.event.text),
+        })),
+      }),
+      abort.signal,
+    )
+    const detail =
+      ` p=${verdict.kind === 'score' ? verdict.probability.toFixed(2) : '-'}` + ` ref=${verdict.ref ?? '-'}`
+    if (verdict.kind === 'failure') return log('observed', verdict.reason, detail)
+    if (verdict.probability < CLASSIFIER_ENGAGE_THRESHOLD) return log('observed', 'threshold', detail)
+
+    // A late verdict must not act once anything else claimed the room.
+    const stale =
+      abort.signal.aborted ||
+      live.destroyed ||
+      liveSessions.get(live.keyId) !== live ||
+      live.draining ||
+      hasQueuedWork(live) ||
+      !classifier.enabledFor(origin)
+    const upgraded = stale
+      ? []
+      : batch.filter((p) => live.contextBuffer.some((i) => i.externalMessageId === p.event.externalMessageId))
+    if (upgraded.length === 0) return log('observed', 'stale', detail)
+    // Leave contextBuffer before any await, so a drain starting meanwhile
+    // cannot show these messages both as Recent context and as the request.
+    const upgradedIds = new Set<string | undefined>(upgraded.map((p) => p.event.externalMessageId))
+    for (let i = live.contextBuffer.length - 1; i >= 0; i--) {
+      if (upgradedIds.has(live.contextBuffer[i]!.externalMessageId)) live.contextBuffer.splice(i, 1)
+    }
+    log('upgrade', 'match', detail)
+    for (const p of upgraded) {
+      try {
+        const receipt = await admitEngaged({
+          key: live.key,
+          live,
+          event: p.event,
+          identity: p.identity,
+          accountIdentity: p.accountIdentity,
+          synthetic: false,
+          wake: 'classifier',
+          effectiveHumans: p.effectiveHumans,
+          cancelled: abort.signal,
+        })
+        if (receipt.kind === 'observed') observe(live, p.event)
+      } catch (err) {
+        logger.warn(
+          `[channels] ${live.keyId} classifier upgrade admission failed id=${p.event.externalMessageId}: ${describeError(err)}`,
+        )
+        observe(live, p.event)
+      }
+    }
+  }
+
+  // What the agent was asked and said in this room, oldest first, excluding
+  // the batch being classified.
+  const classifierConversation = (live: LiveSession, exclude: ReadonlySet<string | undefined>): ConversationLine[] => {
+    const selfId = resolveSelfIdentity(live.key)?.id
+    return live.contextBuffer
+      .filter((item) => !exclude.has(item.externalMessageId))
+      .map((item) => ({
+        author: selfId !== undefined && item.authorId === selfId ? ('agent' as const) : ('other' as const),
+        name: item.authorName,
+        text: stripChannelMediaPlaceholders(item.text),
+      }))
   }
 
   const publishInbound = (
@@ -7394,6 +7580,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
       // shape mirrors `prompting batch=` so log scraping can pair them.
       logger.info(`[channels] ${live.keyId} observed id=${event.externalMessageId}`)
       observe(live, event)
+      queueForClassifier(live, { event, identity, accountIdentity, effectiveHumans }, botInThread)
       return { kind: 'observed' }
     }
 
@@ -7420,9 +7607,11 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     identity: InboundAdmission
     accountIdentity: string | undefined
     synthetic: boolean
-    wake: 'engage' | 'pattern'
+    wake: 'engage' | 'pattern' | 'classifier'
     effectiveHumans: number
     onAdmitted?: () => Promise<void>
+    // A classifier upgrade cancelled (e.g. by /stop) while it waited for the lane.
+    cancelled?: AbortSignal
   }): Promise<RouteReceipt> => {
     const { key, event, identity, synthetic, wake, effectiveHumans, onAdmitted } = args
     let live = args.live
@@ -7438,6 +7627,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
         live = await ensureLive(key, event.externalMessageId, event.authorId, undefined, event.room)
         live.room = event.room
       }
+      if (args.cancelled?.aborted === true) return { kind: 'observed' }
       if (isChannelRespondDenied(event)) return { kind: 'denied' }
       const admission = await inboundJournal.admit({ ...identity, ownerSessionId: live.sessionId })
       if (admission.kind === 'duplicate') {
@@ -9705,6 +9895,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     void dropContinuationReactions(live)
     if (live.debounceTimer) clearTimeout(live.debounceTimer)
     live.debounceTimer = null
+    cancelClassifier(live)
     live.unsubProviderErrors?.()
     live.unsubProviderErrors = null
     live.unsubTypingActivity?.()
@@ -11300,6 +11491,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
       githubReviewRoundFor: (key: ChannelKey) => liveSessions.get(channelKeyId(key))?.githubReviewRound,
       pendingReminderCount: (key: ChannelKey) => liveSessions.get(channelKeyId(key))?.pendingSystemReminders.length,
       creationTokenCount: () => latestCreationTokens.size,
+      isDebounceArmed: (key: ChannelKey) => liveSessions.get(channelKeyId(key))?.debounceTimer != null,
       setEnsureLiveTimeoutMs: (ms: number) => {
         ensureLiveTimeoutMs = ms
       },
@@ -11307,6 +11499,16 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
         const keyId = channelKeyId(key)
         let live = liveSessions.get(keyId)
         if (!live) return
+        if (live.debounceTimer) {
+          clearTimeout(live.debounceTimer)
+          live.debounceTimer = null
+        }
+        live.firstUnprocessedAt = 0
+        // Same choice the timer would make, but awaited: a classifier stage
+        // runs to completion (including any upgrade) before draining.
+        if (hasQueuedWork(live)) cancelClassifier(live)
+        else if (classifierReady(live)) startClassifierStage(live)
+        if (live.classifier.stage !== null) await live.classifier.stage.done
         if (live.debounceTimer) {
           clearTimeout(live.debounceTimer)
           live.debounceTimer = null
