@@ -13,12 +13,12 @@ This agent keeps secrets in its own TypeVault vault. The `typevault` command in 
 - **Never put a secret on the command line or in a file you then read.** Pass values on stdin (`--stdin`, `--stdin-json`); `--field` takes only public values and stores them as `text` fields.
 - **Don't reach for `get --reveal` or `otp`.** `get` refuses secret fields without `--reveal`, and both put the value in your transcript. Use `typevault run` instead.
 - **Always give a `--reason`.** It is written to the audit trail.
-- If a secret you need is not listed, your role cannot reach it, or nobody stored it yet. Tell the user; don't look for it elsewhere.
+- Before deciding a secret is missing, find the variable a program reads in the `ls` ENV column: an entry's name need not match it, so select the entry on that row. If no row sets it, your role cannot reach it, or nobody stored it yet. Tell the user; don't look for it elsewhere.
 
 ## Look around
 
 ```sh
-typevault ls                     # entries your grant reaches
+typevault ls                     # entries your grant reaches, with the env vars run sets
 typevault whoami                 # your grant, its tiers and expiry
 ```
 
