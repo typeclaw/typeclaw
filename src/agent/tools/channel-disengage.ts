@@ -26,8 +26,8 @@ export type ChannelDisengageDetails = {
 // follow-up even without an @mention, and every reply re-grants a fresh credit —
 // so in a busy group the bot keeps answering turn after turn, even after a human
 // or peer bot asks it to stop. Calling this returns the bot to strict
-// mention/reply/dm engagement for this conversation until someone addresses it
-// again. Use it as a clean exit when you've been told to back off or when you
+// mention/reply/dm engagement for this conversation (plus the engagement
+// classifier's upgrades, when that is on) until someone addresses it again. Use it as a clean exit when you've been told to back off or when you
 // notice you're stuck in a redundant back-and-forth.
 export function createChannelDisengageTool({ router, origin }: CreateChannelDisengageToolOptions) {
   return defineTool({
@@ -35,7 +35,7 @@ export function createChannelDisengageTool({ router, origin }: CreateChannelDise
     label: 'Channel Disengage',
     description:
       'Drop auto-engagement here when asked to stop replying or to leave a redundant loop. Never for a pause in work. If acknowledging, call `channel_reply` with `continue_after_reply: true` first, then disengage. ' +
-      'Sends nothing and affects only this conversation. Re-engage only on an explicit mention, reply, or DM. Use `skip_response` to stay silent this turn too.',
+      'Sends nothing and affects only this conversation: follow-ups stop waking you automatically. A message that still wakes you here is yours to judge, mentioned or not. Use `skip_response` to stay silent this turn too.',
     parameters: Type.Object({}),
 
     async execute() {
@@ -48,8 +48,8 @@ export function createChannelDisengageTool({ router, origin }: CreateChannelDise
       const details: ChannelDisengageDetails = { ok: true, cleared: result.cleared }
       const summary =
         result.cleared > 0
-          ? `Disengaged from this conversation (${result.cleared} active engagement${result.cleared === 1 ? '' : 's'} dropped). You will only re-engage here when explicitly addressed again.`
-          : 'You were not auto-engaged in this conversation; nothing to drop. You already only engage here when explicitly addressed.'
+          ? `Disengaged from this conversation (${result.cleared} active engagement${result.cleared === 1 ? '' : 's'} dropped). Follow-ups here no longer wake you automatically.`
+          : 'You were not auto-engaged in this conversation; nothing to drop. Follow-ups here already do not wake you automatically.'
       return {
         content: [{ type: 'text' as const, text: summary }],
         details,
