@@ -233,7 +233,9 @@ export const CONTEXT_BUFFER_SIZE = 20
 // Observed ("Recent context") messages are awareness-only and replayed in full
 // on every turn (uncached), so one long paste would otherwise re-bloat every
 // subsequent turn until it ages out. Cap each observed message's text; the
-// addressed current message is never capped (it's the actual request).
+// addressed current message is never capped (it's the actual request), and
+// neither is the observed message an explicit mention points at
+// (`mentionReferent`).
 export const OBSERVED_MESSAGE_MAX_CHARS = 800
 // A bare @mention (no text of its own) is a "wake up and look" ping, not a
 // question — the user is signalling that a recent un-responded message is what
@@ -11887,8 +11889,9 @@ export function composeTurnPrompt(
   }
   if (observed.length > 0) {
     parts.push('## Recent context (for awareness only)')
+    const referent = mentionReferent(observed, batch)
     for (const o of observed) {
-      parts.push(formatInboundPromptLines(o, adapter, OBSERVED_MESSAGE_MAX_CHARS))
+      parts.push(formatInboundPromptLines(o, adapter, o === referent ? undefined : OBSERVED_MESSAGE_MAX_CHARS))
     }
     parts.push('')
   }
@@ -11940,6 +11943,28 @@ function composeRetrievalQuery(batch: readonly QueuedInbound[]): string {
     .join('\n')
 }
 
+// An explicit mention often points at what was just said ("remember this",
+// "thoughts?", a bare ping), so the latest message observed before it is the
+// likely subject and must reach the model whole: a capped copy gets acted on as
+// if it were the full message. Structural on purpose (mention + order, no
+// phrase matching), so it works in every language. Sticky follow-ups without a
+// mention keep the cap, so long pastes in a busy room still stay bounded.
+// Ordered by platform timestamp, not arrival: prefetched rows are all stamped
+// on arrival and can include messages posted after the mention. Any timestamp
+// tie (with the mention, on second-precision platforms, or between candidates)
+// leaves the order unknown, so every message stays capped.
+function mentionReferent(
+  observed: readonly ObservedInbound[],
+  batch: readonly QueuedInbound[],
+): ObservedInbound | undefined {
+  const mention = batch.find((b) => b.isBotMention)
+  if (mention === undefined || observed.some((o) => o.ts === mention.ts)) return undefined
+  const earlier = observed.filter((o) => o.ts > 0 && o.ts < mention.ts)
+  const latest = Math.max(...earlier.map((o) => o.ts))
+  const candidates = earlier.filter((o) => o.ts === latest)
+  return candidates.length === 1 ? candidates[0] : undefined
+}
+
 function formatAuthorLine(
   ts: number,
   adapter: AdapterId,
@@ -11948,25 +11973,33 @@ function formatAuthorLine(
   authorIsBot: boolean,
   text: string,
   maxChars?: number,
+  messageId?: string,
 ): string {
   const tag = authorIsBot ? ' [bot]' : ''
   const stamp = ts > 0 ? `[${new Date(ts).toISOString()}] ` : ''
   // Defuse the whole composed line, not just the body: a display name is
   // attacker-chosen too, so a forged marker can arrive through either half.
   return defuseRuntimeMarkers(
-    `${stamp}${formatAuthorAttribution(adapter, authorId, authorName)}${tag}: ${capObservedText(text, maxChars)}`,
+    `${stamp}${formatAuthorAttribution(adapter, authorId, authorName)}${tag}: ${capObservedText(text, maxChars, messageId)}`,
   )
 }
 
 // Cap by whole code points so truncation never splits a surrogate pair (emoji,
 // astral-plane chars) into a dangling half. `text.length` (UTF-16 code units) is
 // a cheap upper bound on the code-point count, so a string already within the
-// cap skips the array build.
-function capObservedText(text: string, maxChars: number | undefined): string {
+// cap skips the array build. The marker says the cut is partial and how to try
+// for the rest: a bare "truncated" reads as final and the model acts on the
+// fragment. History is not readable in every conversation, so the lookup is
+// phrased as an attempt with asking for the original as the fallback.
+function capObservedText(text: string, maxChars: number | undefined, messageId: string | undefined): string {
   if (maxChars === undefined || text.length <= maxChars) return text
   const points = Array.from(text)
   if (points.length <= maxChars) return text
-  return `${points.slice(0, maxChars).join('')} […truncated]`
+  const lookup =
+    messageId === undefined
+      ? 'try channel_history'
+      : `look for message_id=${messageId} in channel_history (scope "channel" if it is outside this thread)`
+  return `${points.slice(0, maxChars).join('')} […truncated ${points.length - maxChars} chars; to read the rest, ${lookup}, or ask for the original]`
 }
 
 function formatInboundPromptLines(
@@ -12000,6 +12033,7 @@ function formatInboundPromptLines(
       inbound.authorIsBot,
       inbound.text,
       maxTextChars,
+      inbound.externalMessageId,
     ),
   )
   return lines.join('\n')

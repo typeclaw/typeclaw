@@ -3337,17 +3337,145 @@ describe('ChannelRouter engagement and prompt composition', () => {
 
     const longObserved = 'A'.repeat(OBSERVED_MESSAGE_MAX_CHARS + 500)
     const longCurrent = 'B'.repeat(OBSERVED_MESSAGE_MAX_CHARS + 500)
-    await router.route(inbound({ isBotMention: false, authorId: 'bob', authorName: 'bob', text: longObserved }))
-    await router.route(inbound({ text: longCurrent }))
+    await router.route(
+      inbound({
+        isBotMention: false,
+        authorId: 'bob',
+        authorName: 'bob',
+        text: longObserved,
+        externalMessageId: 'long-1',
+        ts: 1000,
+      }),
+    )
+    await router.route(
+      inbound({ isBotMention: false, authorId: 'bob', authorName: 'bob', text: 'later chatter', ts: 2000 }),
+    )
+    await router.route(inbound({ text: longCurrent, ts: 3000 }))
     await router.__testing!.flushDebounce(KEY)
 
     const prompt = sessions[0]!.prompts[0]!
     // observed (awareness-only) message is truncated to the cap with a marker
-    expect(prompt).toContain('[…truncated]')
+    // that tells the model where the rest lives
+    expect(prompt).toContain(
+      '[…truncated 500 chars; to read the rest, look for message_id=long-1 in channel_history (scope "channel" if it is outside this thread), or ask for the original]',
+    )
     expect(prompt).toContain('A'.repeat(OBSERVED_MESSAGE_MAX_CHARS))
     expect(prompt).not.toContain('A'.repeat(OBSERVED_MESSAGE_MAX_CHARS + 1))
     // the addressed current message is preserved in full
     expect(prompt).toContain(longCurrent)
+  })
+
+  test('renders the observed message a mention points at in full', async () => {
+    const dir = await tempDir()
+    const { router, sessions } = makeRouter(dir)
+    await router.route(inbound({ isBotMention: true, authorId: 'carol', authorName: 'carol', text: 'hi bot' }))
+    await router.__testing!.flushDebounce(KEY)
+    sessions[0]!.prompts.length = 0
+
+    const earlier = '가'.repeat(OBSERVED_MESSAGE_MAX_CHARS + 300)
+    const pasted = '협의 항목 '.repeat(OBSERVED_MESSAGE_MAX_CHARS)
+    await router.route(inbound({ isBotMention: false, authorId: 'bob', authorName: 'bob', text: earlier, ts: 1000 }))
+    await router.route(inbound({ isBotMention: false, authorId: 'bob', authorName: 'bob', text: pasted, ts: 2000 }))
+    await router.route(inbound({ authorId: 'bob', authorName: 'bob', text: '<@bot> 이것도 기억', ts: 3000 }))
+    await router.__testing!.flushDebounce(KEY)
+
+    const prompt = sessions[0]!.prompts[0]!
+    // the latest message before the mention is its likely subject: whole
+    expect(prompt).toContain(pasted)
+    // older observed messages keep the cap
+    expect(prompt).not.toContain(earlier)
+    expect(prompt).toContain('[…truncated 300 chars;')
+  })
+
+  test('keeps every observed message capped when one ties the mention timestamp', async () => {
+    const dir = await tempDir()
+    const { router, sessions } = makeRouter(dir)
+    await router.route(inbound({ isBotMention: true, authorId: 'carol', authorName: 'carol', text: 'hi bot' }))
+    await router.__testing!.flushDebounce(KEY)
+    sessions[0]!.prompts.length = 0
+
+    // second-precision platforms: the paste and its mention share a timestamp,
+    // so the older message must not be picked in the paste's place
+    const older = 'A'.repeat(OBSERVED_MESSAGE_MAX_CHARS + 10)
+    const pasted = 'B'.repeat(OBSERVED_MESSAGE_MAX_CHARS + 10)
+    await router.route(inbound({ isBotMention: false, authorId: 'bob', authorName: 'bob', text: older, ts: 1000 }))
+    await router.route(inbound({ isBotMention: false, authorId: 'bob', authorName: 'bob', text: pasted, ts: 2000 }))
+    await router.route(inbound({ authorId: 'bob', authorName: 'bob', text: '<@bot> 이것도 기억', ts: 2000 }))
+    await router.__testing!.flushDebounce(KEY)
+
+    const prompt = sessions[0]!.prompts[0]!
+    expect(prompt).not.toContain(older)
+    expect(prompt).not.toContain(pasted)
+  })
+
+  test('picks the mention referent by platform order, not prefetch arrival', async () => {
+    const dir = await tempDir()
+    const { router, sessions } = makeRouter(dir)
+    const pasted = '협의 항목 '.repeat(OBSERVED_MESSAGE_MAX_CHARS)
+    // cold start: history holds the paste, the mention, and an update posted
+    // after the mention, all stamped on arrival by the prefetch
+    router.registerHistory('discord-bot', async () => ({
+      ok: true,
+      messages: [
+        historyMessage({ externalMessageId: 'paste', text: pasted, ts: 1000 }),
+        historyMessage({ externalMessageId: 'ping', text: '<@bot> 이것도 기억', ts: 2000 }),
+        historyMessage({ externalMessageId: 'update', text: 'short update', ts: 3000 }),
+      ],
+    }))
+    await router.route(
+      inbound({ externalMessageId: 'ping', authorId: 'bob', authorName: 'bob', text: '<@bot> 이것도 기억', ts: 2000 }),
+    )
+    await router.__testing!.flushDebounce(KEY)
+
+    const prompt = sessions[0]!.prompts[0]!
+    expect(prompt).toContain('short update')
+    expect(prompt).toContain(pasted)
+  })
+
+  test('keeps tied mention referents capped as ambiguous', async () => {
+    const dir = await tempDir()
+    const { router, sessions } = makeRouter(dir)
+    await router.route(inbound({ isBotMention: true, authorId: 'carol', authorName: 'carol', text: 'hi bot' }))
+    await router.__testing!.flushDebounce(KEY)
+    sessions[0]!.prompts.length = 0
+
+    const first = 'A'.repeat(OBSERVED_MESSAGE_MAX_CHARS + 10)
+    const second = 'B'.repeat(OBSERVED_MESSAGE_MAX_CHARS + 10)
+    await router.route(inbound({ isBotMention: false, authorId: 'bob', authorName: 'bob', text: first, ts: 1000 }))
+    await router.route(inbound({ isBotMention: false, authorId: 'dan', authorName: 'dan', text: second, ts: 1000 }))
+    await router.route(inbound({ authorId: 'bob', authorName: 'bob', text: '<@bot> this', ts: 2000 }))
+    await router.__testing!.flushDebounce(KEY)
+
+    const prompt = sessions[0]!.prompts[0]!
+    expect(prompt).not.toContain(first)
+    expect(prompt).not.toContain(second)
+  })
+
+  test('keeps the cap on a turn engaged without a mention', async () => {
+    const dir = await tempDir()
+    const { router, sessions } = makeRouter(dir)
+    await router.route(inbound({ isBotMention: true, authorId: 'carol', authorName: 'carol', text: 'hi bot' }))
+    await router.__testing!.flushDebounce(KEY)
+    sessions[0]!.prompts.length = 0
+
+    const pasted = 'A'.repeat(OBSERVED_MESSAGE_MAX_CHARS + 50)
+    await router.route(inbound({ isBotMention: false, authorId: 'bob', authorName: 'bob', text: pasted, ts: 1000 }))
+    await router.route(
+      inbound({
+        isBotMention: false,
+        replyToBotMessageId: 'bot-reply-1',
+        authorId: 'carol',
+        authorName: 'carol',
+        text: 'and also this',
+        ts: 2000,
+      }),
+    )
+    await router.__testing!.flushDebounce(KEY)
+
+    const prompt = sessions[0]!.prompts[0]!
+    expect(prompt).toContain('and also this')
+    expect(prompt).not.toContain(pasted)
+    expect(prompt).toContain('[…truncated 50 chars;')
   })
 
   test('truncates observed text on whole code points, never splitting a surrogate pair', async () => {
@@ -3361,11 +3489,12 @@ describe('ChannelRouter engagement and prompt composition', () => {
     // at the cap would leave a dangling surrogate half
     const emoji = '😀'.repeat(OBSERVED_MESSAGE_MAX_CHARS + 100)
     await router.route(inbound({ isBotMention: false, authorId: 'bob', authorName: 'bob', text: emoji }))
+    await router.route(inbound({ isBotMention: false, authorId: 'bob', authorName: 'bob', text: 'later chatter' }))
     await router.route(inbound({ text: 'hey bot' }))
     await router.__testing!.flushDebounce(KEY)
 
     const prompt = sessions[0]!.prompts[0]!
-    expect(prompt).toContain('[…truncated]')
+    expect(prompt).toContain('[…truncated 100 chars;')
     expect(prompt).not.toContain('\uFFFD')
     // exactly the cap worth of whole emoji survives — a code-unit split would
     // break this contiguous-emoji substring with a dangling surrogate
