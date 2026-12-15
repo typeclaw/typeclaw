@@ -21,6 +21,83 @@ test('a conversation origin hint crosses account adapters without requiring a DM
   expect(prompts[1]).not.toContain('chat="target"')
 })
 
+test('someone who was already talking in this conversation gets no origin hint', async () => {
+  // Given: alice talked here, then in another conversation
+  await using f = await handoffFixture()
+  await f.receive(inbound(sourceKey))
+  await f.receive(inbound(targetKey))
+  // When: she continues here
+  await f.receive(inbound(sourceKey))
+  // Then
+  expect(f.session(sourceKey).prompts.at(-1)).not.toContain('chat="target"')
+})
+
+test('stale thread history fetched on cold start does not count as talking here', async () => {
+  // Given: alice spoke in this thread a day ago, and just now in another conversation
+  await using f = await handoffFixture()
+  const thread: ChannelKey = { ...sourceKey, thread: 'old-thread' }
+  const yesterday = f.clock.now
+  f.router.registerHistory('discord', async () => ({
+    ok: true,
+    messages: [
+      {
+        externalMessageId: 'yesterday',
+        authorId: 'alice',
+        authorName: 'Alice',
+        text: 'earlier',
+        ts: yesterday,
+        isBot: false,
+        replyToBotMessageId: null,
+      },
+    ],
+  }))
+  f.clock.now += 24 * 60 * 60_000
+  await f.receive(inbound(targetKey))
+  // When: she returns to the thread, cold-starting its session
+  await f.receive(inbound(thread))
+  // Then
+  expect(f.session(thread).prompts[0]).toContain('chat="target"')
+})
+
+test('recent thread history fetched on cold start counts as talking here', async () => {
+  // Given: alice spoke in this thread a day ago and again five minutes ago, then in another conversation
+  await using f = await handoffFixture()
+  const thread: ChannelKey = { ...sourceKey, thread: 'busy-thread' }
+  const yesterday = f.clock.now
+  const recent = yesterday + 24 * 60 * 60_000 - 5 * 60_000
+  const message = (externalMessageId: string, ts: number) => ({
+    externalMessageId,
+    authorId: 'alice',
+    authorName: 'Alice',
+    text: 'earlier',
+    ts,
+    isBot: false,
+    replyToBotMessageId: null,
+  })
+  f.router.registerHistory('discord', async () => ({
+    ok: true,
+    messages: [message('yesterday', yesterday), message('recent', recent)],
+  }))
+  f.clock.now = yesterday + 24 * 60 * 60_000
+  await f.receive(inbound(targetKey))
+  // When: she continues in the thread, cold-starting its session
+  await f.receive(inbound(thread))
+  // Then
+  expect(f.session(thread).prompts[0]).not.toContain('chat="target"')
+})
+
+test('someone returning to a conversation after a long gap still gets the origin hint', async () => {
+  // Given: alice talked here long ago, then just now in another conversation
+  await using f = await handoffFixture()
+  await f.receive(inbound(sourceKey))
+  f.clock.now += 31 * 60_000
+  await f.receive(inbound(targetKey))
+  // When
+  await f.receive(inbound(sourceKey))
+  // Then
+  expect(f.session(sourceKey).prompts.at(-1)).toContain('chat="target"')
+})
+
 test('origin hints never link equal author IDs across platform namespaces', async () => {
   // Given
   await using f = await handoffFixture({
@@ -240,11 +317,12 @@ test('a reply that arrives during a turn does not retarget that turn', async () 
 })
 
 test('a reply carrying the participant hint still rebinds the hand-back target', async () => {
-  // Given: bob hands back to Alice's outreach, then speaks in another conversation
+  // Given: bob hands back to Alice's outreach, then later speaks in another conversation
   await using f = await handoffFixture()
   const toAlice = await reachOut(f)
   await f.receive(reply(outreachKey, { replyToBotMessageId: toAlice ?? null }))
   expect(await handBack(f)).toMatchObject({ ok: true })
+  f.clock.now += 31 * 60_000
   await f.receive(inbound(targetKey, { authorId: 'bob', authorName: 'Bob' }))
   // When: his next unanchored reply gets the participant hint and matches no outreach
   await reachOut(f, { ...sourceKey, chat: 'other-source' })
