@@ -887,6 +887,9 @@ type ObservedInbound = {
   // so by primary-vs-observed timestamp comparison they always look
   // "later"). See captureQuoteCandidate.
   source: 'prefetch' | 'observed'
+  // Seeded from the parent channel of a fresh thread: prompt context only,
+  // never evidence that the bot took part in this thread.
+  fromParentChannel?: true
 }
 
 type TimedAttachment = { ts: number; messageIds: readonly string[]; attachment: InboundAttachment; current?: boolean }
@@ -1168,6 +1171,10 @@ type LiveSession = {
   pendingGithubReviewRoundCloseout: string | null
   promptQueue: QueuedInbound[]
   contextBuffer: ObservedInbound[]
+  // A fresh thread opened on our own message, seen before the parent-channel
+  // fetch. Kept off the buffer, which an early follow-up turn can drain
+  // before that fetch returns.
+  threadSeedHasSelf: boolean
   // Attachments of the messages composing the in-flight turn. drain()
   // splices promptQueue/contextBuffer empty BEFORE calling prompt(), but
   // the model only requests an attachment (look_at_channel_attachment /
@@ -3674,6 +3681,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
         backgroundTurnOwnerSessionId: created.sessionId,
         willingnessReminderIteration: false,
         contextBuffer: [],
+        threadSeedHasSelf: false,
         currentTurnAttachments: [],
         historyTimedAttachments: [],
         draining: false,
@@ -3946,8 +3954,8 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
   ): Promise<void> => {
     const prefetch = adapterConfig.history.prefetch
     const isThread = live.key.thread !== null
-    let head = isThread ? prefetch.thread.head : 0
-    let tail = isThread ? prefetch.thread.tail : prefetch.channel.tail
+    const head = isThread ? prefetch.thread.head : 0
+    const tail = isThread ? prefetch.thread.tail : prefetch.channel.tail
     if (head === 0 && tail === 0) return
 
     // One fetch per cold start. We always pass the live thread when present so
@@ -3983,90 +3991,123 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     // "Recent context" and once in "Current message". Adapters typically
     // return the latest channel/thread messages, so this overlap is the
     // common case, not the edge case.
-    let filteredMessages =
+    const threadMessages =
       triggeringMessageId !== undefined
         ? result.messages.filter((m) => m.externalMessageId !== triggeringMessageId)
         : result.messages
-    let fromParentChannel = false
 
-    // A thread rooted at the triggering message (a top-level mention the bot
-    // answers in-thread) has no history of its own yet, so the thread fetch
-    // seeds nothing and the agent starts blind to what was just said in the
-    // channel, including its own recent posts. Seed from the channel tail.
-    if (filteredMessages.length === 0 && isThread && live.key.thread === triggeringMessageId) {
-      tail = prefetch.channel.tail
-      if (tail === 0) return
-      head = 0
-      const channelResult = await fetchHistory(live.key.adapter, {
-        workspace: live.key.workspace,
-        chat: live.key.chat,
-        thread: null,
-        limit: tail + 1,
-        prefetch: true,
-      })
-      if (!channelResult.ok) {
-        logger.info(`[channels] ${live.keyId}: channel prefetch fallback skipped (${channelResult.error})`)
-        return
+    const toObserved = (seeded: ReturnType<typeof sliceHeadTail>, fromParentChannel = false): ObservedInbound[] => {
+      const observed: ObservedInbound[] = []
+      for (const item of seeded) {
+        if (item.kind === 'message') {
+          observed.push({
+            externalMessageId: item.message.externalMessageId,
+            text: item.message.text,
+            ...(item.message.referenceContext !== undefined ? { referenceContext: item.message.referenceContext } : {}),
+            authorId: item.message.authorId,
+            authorName: item.message.authorName,
+            authorIsBot: item.message.isBot,
+            receivedAt: now(),
+            ts: item.message.ts,
+            source: 'prefetch',
+            ...(item.message.attachments !== undefined ? { attachments: item.message.attachments } : {}),
+            ...(fromParentChannel ? { fromParentChannel: true as const } : {}),
+          })
+        } else {
+          observed.push(
+            prefetchNote(`[… ${item.elidedCount} earlier messages elided; call channel_history for full thread …]`),
+          )
+        }
       }
-      filteredMessages = channelResult.messages.filter((m) => m.externalMessageId !== triggeringMessageId)
-      fromParentChannel = true
+      return observed
     }
-    if (filteredMessages.length === 0) return
-
-    const seeded = sliceHeadTail(filteredMessages, head, tail)
-    const observed: ObservedInbound[] = []
-    for (const item of seeded) {
-      if (item.kind === 'message') {
-        observed.push({
-          externalMessageId: item.message.externalMessageId,
-          text: item.message.text,
-          ...(item.message.referenceContext !== undefined ? { referenceContext: item.message.referenceContext } : {}),
-          authorId: item.message.authorId,
-          authorName: item.message.authorName,
-          authorIsBot: item.message.isBot,
-          receivedAt: now(),
-          ts: item.message.ts,
-          source: 'prefetch',
-          ...(item.message.attachments !== undefined ? { attachments: item.message.attachments } : {}),
-        })
-      } else {
-        observed.push({
-          text: `[… ${item.elidedCount} earlier messages elided; call channel_history for full thread …]`,
-          authorId: '__typeclaw_system__',
-          authorName: 'TypeClaw',
-          authorIsBot: true,
-          receivedAt: now(),
-          ts: 0,
-          source: 'prefetch',
-        })
-      }
-    }
-
-    if (observed.length === 0) return
+    const prefetchNote = (text: string): ObservedInbound => ({
+      text,
+      authorId: '__typeclaw_system__',
+      authorName: 'TypeClaw',
+      authorIsBot: true,
+      receivedAt: now(),
+      ts: 0,
+      source: 'prefetch',
+    })
 
     // Cold-start prefetch is one-shot and may exceed CONTEXT_BUFFER_SIZE — the
     // 20-message cap exists to bound *runtime* observation drift, not the
     // initial seed. Subsequent observe() calls will trim back to the cap as
     // normal. We push into contextBuffer (not promptQueue) because these are
     // background context for the model, not turns it must respond to.
-    live.contextBuffer.push(...observed)
+    // Published before the parent fetch below, so a follow-up routed while that
+    // fetch is pending already sees the thread's own history and participants.
+    const threadObserved = toObserved(sliceHeadTail(threadMessages, head, tail))
+    live.contextBuffer.push(...threadObserved)
     // Persisted participants only include authors routed since the session went
     // live, so a cold-started thread would undercount humans who spoke earlier
     // and lose them once the context buffer drains. Record the thread's own
     // historical human speakers; parent-channel seeds are not thread members.
-    if ((isThread || live.room?.kind === 'thread') && !fromParentChannel) {
+    if (isThread || live.room?.kind === 'thread') {
       // Stamp a recent speaker with their message time so origin hints see real
       // freshness; older or unknown times sit just past the origin window, which
       // keeps the 7-day membership they had when stamped at cold start.
       const notRecent = now() - CONVERSATION_ORIGIN_WINDOW_MS - 1
       // Newest first, so each speaker is stamped with their latest message.
-      for (const item of observed.toReversed()) {
+      for (const item of threadObserved.toReversed()) {
         if (item.authorIsBot || live.participants.some((p) => p.authorId === item.authorId)) continue
         const at = Math.min(now(), Math.max(item.ts, notRecent))
         live.participants = updateParticipants(live.participants, item.authorId, item.authorName, at, false)
       }
     }
-    logger.info(`[channels] ${live.keyId}: prefetched ${observed.length} context messages`)
+
+    // A thread with no conversation of its own yet (only the message that
+    // opened it, or nothing when the trigger is the root) leaves the agent blind
+    // to the channel it grew out of: its own recent posts, or an earlier ask the
+    // thread is answering. Seed the parent channel tail ahead of the thread.
+    // Slack-style threads share their channel's chat; a native thread (Discord)
+    // is its own chat whose parent the inbound room names. Only a page shorter
+    // than requested with no continuation cursor is the whole thread; anything
+    // else may hide earlier replies.
+    const parentChat = isThread ? live.key.chat : live.room?.kind === 'thread' ? live.room.parentChat : undefined
+    const wholeThread = result.messages.length < requested && result.nextCursor === undefined
+    let parentObserved: ObservedInbound[] = []
+    if (parentChat !== undefined && wholeThread && threadMessages.length <= 1 && prefetch.channel.tail > 0) {
+      const selfId = resolveSelfIdentity(live.key)?.id
+      live.threadSeedHasSelf = selfId !== undefined && threadObserved.some((item) => item.authorId === selfId)
+      const channelResult = await fetchHistory(live.key.adapter, {
+        workspace: live.key.workspace,
+        chat: parentChat,
+        thread: null,
+        limit: prefetch.channel.tail + 1,
+        prefetch: true,
+      })
+      if (channelResult.ok) {
+        // A native thread's id is the id of the parent message that opened it,
+        // which the thread history already carries as its starter.
+        const inThread = new Set([live.key.chat, ...threadMessages.map((m) => m.externalMessageId)])
+        parentObserved = toObserved(
+          sliceHeadTail(
+            channelResult.messages.filter(
+              (m) => m.externalMessageId !== triggeringMessageId && !inThread.has(m.externalMessageId),
+            ),
+            0,
+            prefetch.channel.tail,
+          ),
+          true,
+        )
+      } else {
+        logger.info(`[channels] ${live.keyId}: channel prefetch fallback skipped (${channelResult.error})`)
+      }
+    }
+    if (parentObserved.length > 0) {
+      // Ahead of the thread seed, or at the front once a turn drained it.
+      const at = Math.max(0, live.contextBuffer.indexOf(threadObserved[0]!))
+      live.contextBuffer.splice(
+        at,
+        0,
+        ...parentObserved,
+        prefetchNote('[… messages above are from the parent channel; this thread starts below …]'),
+      )
+    }
+    const seededCount = threadObserved.length + parentObserved.length
+    if (seededCount > 0) logger.info(`[channels] ${live.keyId}: prefetched ${seededCount} context messages`)
   }
 
   const persistParticipants = async (live: LiveSession): Promise<void> => {
@@ -7838,7 +7879,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
   }
 
   const hasBotParticipated = (live: LiveSession): boolean => {
-    if (live.botParticipated || live.successfulChannelSends > 0) return true
+    if (live.botParticipated || live.successfulChannelSends > 0 || live.threadSeedHasSelf) return true
     // Only OUR own prefetched history counts as participation — matching any
     // bot here let a PEER bot's buffered message flip botInThread=true,
     // neutralizing the replyToOtherMessageId suppressor and engaging us in a
@@ -7848,7 +7889,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     const selfId = resolveSelfIdentity(live.key)?.id
     if (selfId === undefined) return false
     for (const item of live.contextBuffer) {
-      if (item.authorId === selfId) return true
+      if (item.authorId === selfId && !item.fromParentChannel) return true
     }
     return false
   }

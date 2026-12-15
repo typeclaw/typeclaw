@@ -142,6 +142,7 @@ import type {
   ChannelHistoryMessage,
   ChannelKey,
   FetchHistoryArgs,
+  FetchHistoryResult,
   GetMessageArgs,
   HistoryCallback,
   InboundMessage,
@@ -15245,6 +15246,283 @@ describe('ChannelRouter cold-start prefetch', () => {
     expect(prompt.split('축하해줘')).toHaveLength(2)
   })
 
+  test('a fresh Discord thread opened on a bot post seeds the parent channel ask it answers', async () => {
+    // given: the thread holds only its starter (the bot post); the parent channel
+    // holds that post under the thread id and the bot's later ask for names
+    const dir = await tempDir()
+    const { router, sessions } = makeRouter(dir)
+    const requests: string[] = []
+    const opener = 'STT 완료: 14-55-45-vendor-rfp — 벤더 RFP 미팅'
+    router.registerHistory('discord-bot', async (req) => {
+      requests.push(req.chat)
+      return req.chat === 'parent-c1'
+        ? {
+            ok: true,
+            messages: [
+              historyMessage({ externalMessageId: 'thread-t1', text: opener, authorName: 'Bot', isBot: true }),
+              historyMessage({
+                externalMessageId: 'ask',
+                text: '참석자 이름 알려주면 회의록에 채워 넣을게',
+                authorName: 'Bot',
+                isBot: true,
+              }),
+            ],
+          }
+        : {
+            ok: true,
+            messages: [historyMessage({ externalMessageId: 'starter', text: opener, authorName: 'Bot', isBot: true })],
+          }
+    })
+
+    // when: the user answers inside the new thread
+    await router.route(
+      inbound({
+        chat: 'thread-t1',
+        thread: null,
+        room: { kind: 'thread', parentChat: 'parent-c1' },
+        externalMessageId: 'names',
+        text: '참석자: Alice, Bob',
+      }),
+    )
+    await router.__testing!.flushDebounce({ adapter: 'discord-bot', workspace: 'g1', chat: 'thread-t1', thread: null })
+
+    // then: the parent ask is in recent context, marked as the parent channel,
+    // and the opener appears once
+    expect(requests).toEqual(['thread-t1', 'parent-c1'])
+    const prompt = sessions[0]!.prompts[0]!
+    expect(prompt).toContain('참석자 이름 알려주면 회의록에 채워 넣을게')
+    expect(prompt).toContain('messages above are from the parent channel')
+    expect(prompt.split(opener)).toHaveLength(2)
+  })
+
+  test('our own post in the parent channel does not count as taking part in a fresh thread', async () => {
+    // given: a fresh thread with no history of its own whose parent channel holds our recent post
+    const dir = await tempDir()
+    const { router, sessions } = makeRouter(dir)
+    router.registerSelfIdentity('discord-bot', () => ({ id: 'BOT_SELF_ID' }))
+    router.registerHistory('discord-bot', async (req) => ({
+      ok: true,
+      messages:
+        req.thread === null
+          ? [
+              historyMessage({
+                externalMessageId: 'own-post',
+                text: 'daily digest',
+                authorId: 'BOT_SELF_ID',
+                authorName: 'Bot',
+                isBot: true,
+              }),
+            ]
+          : [],
+    }))
+
+    // when: another human follows up to the root without addressing the bot
+    await router.route(
+      inboundForSelf('BOT_SELF_ID', {
+        thread: 't-A',
+        externalMessageId: 'human-followup',
+        text: 'follow-up between others',
+        authorId: 'human-asker',
+        authorName: 'human-asker',
+        isBotMention: false,
+        replyToBotMessageId: null,
+        replyToOtherMessageId: 't-A',
+      }),
+    )
+    await router.__testing!.flushDebounce({ adapter: 'discord-bot', workspace: 'g1', chat: 'c1', thread: 't-A' })
+
+    // then: observed, not engaged
+    expect(sessions[0]!.prompts).toHaveLength(0)
+  })
+
+  test('a full thread history page does not count as a fresh thread', async () => {
+    // given: a one-message window whose page is full, so earlier replies may exist
+    const dir = await tempDir()
+    const { router } = makeRouter(dir, {
+      config: {
+        engagement: { trigger: ['mention', 'reply', 'dm'], stickiness: { perReply: { window: 60_000 } } },
+        enabled: true,
+        history: { prefetch: { thread: { head: 0, tail: 1 }, channel: { tail: 1 } } },
+      },
+    })
+    const requests: string[] = []
+    router.registerHistory('discord-bot', async (req) => {
+      requests.push(req.chat)
+      return {
+        ok: true,
+        messages: [
+          historyMessage({ externalMessageId: 'reply9', text: 'ninth reply', authorName: 'Bob' }),
+          historyMessage({ externalMessageId: 'engage1', text: 'hey bot', authorName: 'Alice' }),
+        ],
+      }
+    })
+
+    // when: a new message lands in an existing Discord thread
+    await router.route(
+      inbound({
+        chat: 'thread-t1',
+        thread: null,
+        room: { kind: 'thread', parentChat: 'parent-c1' },
+        externalMessageId: 'engage1',
+        text: 'hey bot',
+      }),
+    )
+    await router.__testing!.flushDebounce({ adapter: 'discord-bot', workspace: 'g1', chat: 'thread-t1', thread: null })
+
+    // then: the parent channel is not read
+    expect(requests).toEqual(['thread-t1'])
+  })
+
+  test('a short thread history page with a continuation cursor does not count as a fresh thread', async () => {
+    // given: an adapter that filtered its page but says more history remains
+    const dir = await tempDir()
+    const { router } = makeRouter(dir)
+    const requests: string[] = []
+    router.registerHistory('discord-bot', async (req) => {
+      requests.push(req.chat)
+      return {
+        ok: true,
+        messages: [historyMessage({ externalMessageId: 'reply9', text: 'ninth reply', authorName: 'Bob' })],
+        nextCursor: 'more',
+      }
+    })
+
+    // when: a new message lands in the thread on a cold start
+    await router.route(
+      inbound({
+        chat: 'thread-t1',
+        thread: null,
+        room: { kind: 'thread', parentChat: 'parent-c1' },
+        externalMessageId: 'engage1',
+        text: 'hey bot',
+      }),
+    )
+    await router.__testing!.flushDebounce({ adapter: 'discord-bot', workspace: 'g1', chat: 'thread-t1', thread: null })
+
+    // then: the parent channel is not read
+    expect(requests).toEqual(['thread-t1'])
+  })
+
+  test('a follow-up routed while the parent fetch is pending sees our thread starter', async () => {
+    // given: a fresh Discord thread opened on our own post, with the parent fetch held open
+    const dir = await tempDir()
+    const { router } = makeRouter(dir)
+    router.registerSelfIdentity('discord-bot', () => ({ id: 'BOT_SELF_ID' }))
+    const parentRequested = Promise.withResolvers<void>()
+    const parentResponse = Promise.withResolvers<FetchHistoryResult>()
+    router.registerHistory('discord-bot', async (req) => {
+      if (req.chat === 'parent-c1') {
+        parentRequested.resolve()
+        return parentResponse.promise
+      }
+      return {
+        ok: true,
+        messages: [
+          historyMessage({
+            externalMessageId: 'starter',
+            text: '회의록 정리 완료',
+            authorId: 'BOT_SELF_ID',
+            authorName: 'Bot',
+            isBot: true,
+          }),
+        ],
+      }
+    })
+    const threadInbound = (externalMessageId: string, text: string) =>
+      inboundForSelf('BOT_SELF_ID', {
+        chat: 'thread-t1',
+        thread: null,
+        room: { kind: 'thread', parentChat: 'parent-c1' },
+        externalMessageId,
+        text,
+        authorId: 'human-a',
+        authorName: 'human-a',
+        isBotMention: false,
+        replyToBotMessageId: null,
+        replyToOtherMessageId: null,
+      })
+
+    // when: a second unaddressed message arrives and drains as its own turn
+    // (no reply sent) before the parent fetch returns
+    const first = router.route(threadInbound('m1', '참석자: Alice'))
+    await parentRequested.promise
+    const second = await router.route(threadInbound('m2', 'Bob도 있었어'))
+    await router.__testing!.flushDebounce({ adapter: 'discord-bot', workspace: 'g1', chat: 'thread-t1', thread: null })
+    parentResponse.resolve({ ok: true, messages: [] })
+
+    // then: the starter counts as our participation for both messages
+    expect(second.kind).not.toBe('observed')
+    expect((await first).kind).not.toBe('observed')
+  })
+
+  test('our prefetched message stops counting once drained in a thread outside the parent fallback', async () => {
+    // given: a thread with its own conversation, including our earlier message
+    const dir = await tempDir()
+    const { router, sessions } = makeRouter(dir)
+    router.registerSelfIdentity('discord-bot', () => ({ id: 'BOT_SELF_ID' }))
+    router.registerHistory('discord-bot', async () => ({
+      ok: true,
+      messages: [
+        historyMessage({ externalMessageId: 'own1', text: 'earlier answer', authorId: 'BOT_SELF_ID', isBot: true }),
+        historyMessage({ externalMessageId: 'own2', text: 'more detail', authorId: 'BOT_SELF_ID', isBot: true }),
+      ],
+    }))
+    const key = { adapter: 'discord-bot' as const, workspace: 'g1', chat: 'c1', thread: 't-A' }
+    const followUp = (externalMessageId: string, isBotMention: boolean) =>
+      inboundForSelf('BOT_SELF_ID', {
+        thread: 't-A',
+        externalMessageId,
+        text: 'follow-up',
+        authorId: 'human-asker',
+        authorName: 'human-asker',
+        isBotMention,
+        replyToBotMessageId: null,
+        replyToOtherMessageId: isBotMention ? null : 't-A',
+      })
+
+    // when: a mention drains the seed in a silent turn, then a reply to someone else arrives
+    await router.route(followUp('m1', true))
+    await router.__testing!.flushDebounce(key)
+    const later = await router.route(followUp('m2', false))
+
+    // then: the drained seed no longer counts as taking part, as before this change
+    expect(sessions[0]!.prompts).toHaveLength(1)
+    expect(later.kind).toBe('observed')
+  })
+
+  test('a Discord thread with its own conversation does not seed the parent channel', async () => {
+    // given: the thread already has replies beyond its starter
+    const dir = await tempDir()
+    const { router, sessions } = makeRouter(dir)
+    const requests: string[] = []
+    router.registerHistory('discord-bot', async (req) => {
+      requests.push(req.chat)
+      return {
+        ok: true,
+        messages: [
+          historyMessage({ externalMessageId: 'starter', text: 'thread-opener', authorName: 'Alice' }),
+          historyMessage({ externalMessageId: 'reply1', text: 'first reply', authorName: 'Bob' }),
+        ],
+      }
+    })
+
+    // when: a new message lands in the thread on a cold start
+    await router.route(
+      inbound({
+        chat: 'thread-t1',
+        thread: null,
+        room: { kind: 'thread', parentChat: 'parent-c1' },
+        externalMessageId: 'engage1',
+        text: 'hey bot',
+      }),
+    )
+    await router.__testing!.flushDebounce({ adapter: 'discord-bot', workspace: 'g1', chat: 'thread-t1', thread: null })
+
+    // then: only the thread's own history was read
+    expect(requests).toEqual(['thread-t1'])
+    expect(sessions[0]!.prompts[0]!).not.toContain('parent channel')
+  })
+
   test('a peer bot in prefetched history does NOT make botInThread true (stays quiet on a human-rooted reply-to-other)', async () => {
     // Incident: dobby woke on a fresh thread cold-start whose prefetched
     // history held a PEER bot's message. `hasBotParticipated` counted that
@@ -15962,7 +16240,11 @@ describe('ChannelRouter cold-start prefetch', () => {
     await router.route(inbound({ thread: 't-A', externalMessageId: 'engage', text: 'hi' }))
     await router.__testing!.flushDebounce(THREAD_KEY)
 
-    expect(captured).toEqual([{ workspace: 'g1', chat: 'c1', thread: 't-A', limit: 8, prefetch: true }])
+    // an empty thread has no conversation of its own, so the channel tail seeds it
+    expect(captured).toEqual([
+      { workspace: 'g1', chat: 'c1', thread: 't-A', limit: 8, prefetch: true },
+      { workspace: 'g1', chat: 'c1', thread: null, limit: 9, prefetch: true },
+    ])
   })
 })
 
