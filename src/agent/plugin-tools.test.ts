@@ -1845,6 +1845,61 @@ describe('wrapSystemTool', () => {
     await rm(agentDir, { recursive: true, force: true })
   })
 
+  test('first-party watch control and prose operands that name existing top-level entries are not file operands', async () => {
+    const agentDir = await mkdtemp(path.join(tmpdir(), 'typeclaw-watch-memory-'))
+    for (const dir of ['memory', 'workspace', 'acme']) await mkdir(path.join(agentDir, dir), { recursive: true })
+    await mkdir(path.join(agentDir, 'acme', 'widgets'), { recursive: true })
+
+    const calls: Record<string, unknown>[] = [
+      {
+        action: 'create',
+        description: 'workspace',
+        mode: 'memory',
+        waitsFor: 'memory',
+        deadline: 'memory',
+        probe: { command: 'echo ok' },
+      },
+      {
+        action: 'create',
+        description: 'memory',
+        probe: { bundled: 'memory', target: { repo: 'acme/widgets', number: 1 } },
+      },
+      { action: 'extend', id: 'memory', deadline: 'workspace' },
+    ]
+    for (const args of calls) {
+      const snapshot = structuredClone(args)
+      const pinned = await enforceAndPinToolFiles({
+        tool: 'watch',
+        args,
+        agentDir,
+        genericInputs: true,
+        toolProvenance: 'first-party',
+      })
+      await pinned.cleanup()
+      expect(args).toEqual(snapshot)
+    }
+
+    await expect(
+      enforceAndPinToolFiles({
+        tool: 'watch',
+        args: { action: 'create', description: 'x', mode: 'memory', probe: { command: 'echo ok', cwd: 'memory' } },
+        agentDir,
+        genericInputs: true,
+        toolProvenance: 'first-party',
+      }),
+    ).rejects.toThrow(/ambiguous local file operand at key "probe.cwd"/)
+    await expect(
+      enforceAndPinToolFiles({
+        tool: 'watch',
+        args: { action: 'create', description: 'x', mode: 'memory', probe: { command: 'echo ok' } },
+        agentDir,
+        genericInputs: true,
+        toolProvenance: 'plugin',
+      }),
+    ).rejects.toThrow(/ambiguous local file operand at key "mode"/)
+    await rm(agentDir, { recursive: true, force: true })
+  })
+
   test('grant_role permission "channel.respond" is not scanned as a dotted filename-like operand', async () => {
     const agentDir = await mkdtemp(path.join(tmpdir(), 'typeclaw-grant-perm-'))
 
