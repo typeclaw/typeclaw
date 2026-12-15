@@ -309,10 +309,14 @@ export const ENGAGEMENT_PATTERN_NOTE =
   '[runtime note: this message woke you because it matched an engagement pattern the operator configured ' +
   'in `engagement.patterns`, not necessarily because anyone addressed you. Handle it the way this chat ' +
   'calls for; if it needs nothing from you, reply `NO_REPLY`.]'
+// The classifier only knows the message was not one of the configured triggers,
+// not that it was meant for someone else, so the note never claims nobody
+// addressed the agent: that claim read as "stay silent" to agents that had
+// disengaged earlier.
 export const ENGAGEMENT_CLASSIFIER_NOTE =
-  '[runtime note: nobody addressed you with this message; it was matched to something you were asked to do ' +
-  'earlier in this conversation. Handle it the way that request calls for; if it needs nothing from you, ' +
-  'reply `NO_REPLY`.]'
+  '[runtime note: this message may call for work you were asked or agreed to do in this conversation. ' +
+  'Act on a genuine follow-up even without a mention, and respect an active request to stay quiet. ' +
+  'If nothing new needs saying, reply `NO_REPLY` rather than restating or acknowledging it.]'
 // Per-adapter fallback for platforms that cannot render the default. GitHub's
 // Reactions API is a fixed 8-emoji set with no zipper-mouth; 'confused' is the
 // closest "stepping back" signal it can post, so a GitHub disengage still acks
