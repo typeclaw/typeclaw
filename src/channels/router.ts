@@ -2278,6 +2278,7 @@ type ClassifierPending = {
   identity: InboundAdmission
   accountIdentity: string | undefined
   effectiveHumans: number
+  authorRecentlyHere: boolean
 }
 
 export type RestartCommandContext = {
@@ -4050,9 +4051,15 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     // and lose them once the context buffer drains. Record the thread's own
     // historical human speakers; parent-channel seeds are not thread members.
     if ((isThread || live.room?.kind === 'thread') && !fromParentChannel) {
-      for (const item of observed) {
+      // Stamp a recent speaker with their message time so origin hints see real
+      // freshness; older or unknown times sit just past the origin window, which
+      // keeps the 7-day membership they had when stamped at cold start.
+      const notRecent = now() - CONVERSATION_ORIGIN_WINDOW_MS - 1
+      // Newest first, so each speaker is stamped with their latest message.
+      for (const item of observed.toReversed()) {
         if (item.authorIsBot || live.participants.some((p) => p.authorId === item.authorId)) continue
-        live.participants = updateParticipants(live.participants, item.authorId, item.authorName, now(), false)
+        const at = Math.min(now(), Math.max(item.ts, notRecent))
+        live.participants = updateParticipants(live.participants, item.authorId, item.authorName, at, false)
       }
     }
     logger.info(`[channels] ${live.keyId}: prefetched ${observed.length} context messages`)
@@ -7256,6 +7263,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
           synthetic: false,
           wake: 'classifier',
           effectiveHumans: p.effectiveHumans,
+          authorRecentlyHere: p.authorRecentlyHere,
           cancelled: abort.signal,
         })
         if (receipt.kind === 'observed') observe(live, p.event)
@@ -7558,6 +7566,11 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     live.room = event.room
 
     const isNewAuthor = !synthetic && !live.participants.some((p) => p.authorId === event.authorId)
+    // Read before this message is recorded: someone already talking here is
+    // continuing this conversation, not arriving from another one.
+    const authorRecentlyHere = live.participants.some(
+      (p) => p.authorId === event.authorId && now() - p.lastMessageAt <= CONVERSATION_ORIGIN_WINDOW_MS,
+    )
     // A delegated note is not evidence that its author joined this conversation.
     if (!synthetic) {
       live.participants = updateParticipants(
@@ -7614,7 +7627,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
       // shape mirrors `prompting batch=` so log scraping can pair them.
       logger.info(`[channels] ${live.keyId} observed id=${event.externalMessageId}`)
       observe(live, event)
-      queueForClassifier(live, { event, identity, accountIdentity, effectiveHumans }, botInThread)
+      queueForClassifier(live, { event, identity, accountIdentity, effectiveHumans, authorRecentlyHere }, botInThread)
       return { kind: 'observed' }
     }
 
@@ -7627,6 +7640,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
       synthetic,
       wake: decision === 'pattern' ? 'pattern' : 'engage',
       effectiveHumans,
+      authorRecentlyHere,
       onAdmitted,
     })
   }
@@ -7643,11 +7657,12 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     synthetic: boolean
     wake: 'engage' | 'pattern' | 'classifier'
     effectiveHumans: number
+    authorRecentlyHere: boolean
     onAdmitted?: () => Promise<void>
     // A classifier upgrade cancelled (e.g. by /stop) while it waited for the lane.
     cancelled?: AbortSignal
   }): Promise<RouteReceipt> => {
-    const { key, event, identity, synthetic, wake, effectiveHumans, onAdmitted } = args
+    const { key, event, identity, synthetic, wake, effectiveHumans, authorRecentlyHere, onAdmitted } = args
     let live = args.live
     await ready
     if (!args.accountIdentity) {
@@ -7693,7 +7708,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
 
       updateLoopGuard(live, event)
 
-      const participantNote = !synthetic ? takeConversationOriginNote(live, event) : undefined
+      const participantNote = !synthetic && !authorRecentlyHere ? takeConversationOriginNote(live, event) : undefined
       // Selected even when the participant hint wins, so the reply never
       // inherits an earlier turn's hand-back target.
       const outreach = !synthetic ? (selectOutreach(live, event) ?? null) : undefined
