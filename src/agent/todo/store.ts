@@ -145,6 +145,11 @@ async function renameWithRetry(from: string, to: string, attempts = 10): Promise
   }
 }
 
+// A todo's identity across writes: its id when it has one, else its content.
+export function todoKey(todo: Todo): string {
+  return todo.id ?? todo.content
+}
+
 export function incompleteTodos(todos: readonly Todo[]): Todo[] {
   return todos.filter((t) => t.status !== 'completed' && t.status !== 'cancelled')
 }

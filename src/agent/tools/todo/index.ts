@@ -3,7 +3,15 @@ import { Type } from 'typebox'
 
 import type { SessionOrigin } from '@/agent/session-origin'
 import { resolveTodoScope, type TodoScope } from '@/agent/todo/scope'
-import { incompleteTodos, type Todo, TODO_PRIORITIES, TODO_STATUSES, readTodos, writeTodos } from '@/agent/todo/store'
+import {
+  incompleteTodos,
+  type Todo,
+  todoKey,
+  TODO_PRIORITIES,
+  TODO_STATUSES,
+  readTodos,
+  writeTodos,
+} from '@/agent/todo/store'
 
 export type CreateTodoToolsOptions = {
   agentDir: string
@@ -19,6 +27,10 @@ type TodoToolDetails = {
   reason?: string
   total?: number
   remaining?: number
+  // Keys of the items this write marked completed or cancelled. A write that
+  // finishes its last item clears the stored list, so reflection reads this to
+  // tell an item closed in that write from one the write left out.
+  closed?: string[]
 }
 
 // Resolve the scope for the current origin, or null when this session owns no
@@ -62,7 +74,9 @@ export function createTodoTools({ agentDir, getOrigin }: CreateTodoToolsOptions)
         return { content: [{ type: 'text' as const, text: NO_SCOPE_NOTICE }], details }
       }
       const todos = params.todos as Todo[]
-      const remaining = incompleteTodos(todos).length
+      const incomplete = incompleteTodos(todos)
+      const remaining = incomplete.length
+      const closed = todos.filter((todo) => !incomplete.includes(todo)).map(todoKey)
 
       // Collapse a fully-resolved list to empty in the SAME write that
       // completed it, rather than relying on a follow-up todo_clear. That
@@ -71,7 +85,7 @@ export function createTodoTools({ agentDir, getOrigin }: CreateTodoToolsOptions)
       // cleaned up). Clearing here makes the cleanup race-free by construction.
       if (remaining === 0 && todos.length > 0) {
         await writeTodos(agentDir, scope, [])
-        const details: TodoToolDetails = { ok: true, total: todos.length, remaining: 0 }
+        const details: TodoToolDetails = { ok: true, total: todos.length, remaining: 0, closed }
         return {
           content: [
             {
@@ -84,7 +98,7 @@ export function createTodoTools({ agentDir, getOrigin }: CreateTodoToolsOptions)
       }
 
       await writeTodos(agentDir, scope, todos)
-      const details: TodoToolDetails = { ok: true, total: todos.length, remaining }
+      const details: TodoToolDetails = { ok: true, total: todos.length, remaining, closed }
       return {
         content: [
           {
