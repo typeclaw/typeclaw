@@ -425,7 +425,10 @@ function fileTargets(
 // still hits the scan.
 //
 // `watch.probe.command` is shell text that the watch runner later executes
-// through the sandboxed bash override, never a host-side read. `probe.cwd` is
+// through the sandboxed bash override, never a host-side read. The other watch
+// strings are control tokens or prose: `mode` (`memory` names the agent's own
+// memory/ folder), `action`, `id`, `deadline`, `description`, `waitsFor`, the
+// bundled probe kind, and its GitHub `owner/repo` slug. `probe.cwd` is
 // deliberately absent: it selects a directory outside that sandbox's view, so
 // it stays scanned here and by the private-surface guard.
 const NON_FILE_OPERANDS: Readonly<Record<string, ReadonlySet<string>>> = {
@@ -433,7 +436,17 @@ const NON_FILE_OPERANDS: Readonly<Record<string, ReadonlySet<string>>> = {
   web_search: new Set(['query']),
   web_fetch: new Set(['url', 'query', 'selector', 'pattern']),
   todo_write: new Set(['todos.content']),
-  watch: new Set(['probe.command']),
+  watch: new Set([
+    'action',
+    'id',
+    'mode',
+    'deadline',
+    'description',
+    'waitsFor',
+    'probe.command',
+    'probe.bundled',
+    'probe.target.repo',
+  ]),
 }
 
 // Detection trims first: a leading-whitespace `  file://…` is still a file
