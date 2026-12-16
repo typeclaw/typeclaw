@@ -18,6 +18,7 @@ import { isChannelAdapterHaltedError } from './adapter-halt'
 import { createDiscordAdapter, type DiscordAdapter } from './adapters/discord'
 import { createDiscordBotAdapter, type DiscordBotAdapter } from './adapters/discord-bot'
 import { createGithubAdapter, type GithubAdapter } from './adapters/github'
+import { resolveAgentId } from './adapters/github/managed-path'
 import { createInstagramAdapter, type InstagramAdapter } from './adapters/instagram'
 import { createKakaotalkAdapter, type KakaotalkAdapter } from './adapters/kakaotalk'
 import { createLineAdapter, type LineAdapter } from './adapters/line'
@@ -263,6 +264,7 @@ export function createChannelManager(options: ChannelManagerOptions): ChannelMan
     onHumanInbound: options.onHumanInbound,
     isWatchVerdictPending: options.isWatchVerdictPending,
     agentDir: options.agentDir,
+    agentName: resolveAgentId({ containerName: env.TYPECLAW_CONTAINER_NAME, agentDir: options.agentDir }),
     ...(options.backgroundObligations ? { backgroundObligations: options.backgroundObligations } : {}),
     ...(options.inboundJournal ? { inboundJournal: options.inboundJournal } : {}),
     ...(options.recoveryOutbox ? { recoveryOutbox: options.recoveryOutbox } : {}),
