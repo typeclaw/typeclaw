@@ -842,6 +842,7 @@ type QueuedInbound = {
   isBotMentionOnly?: boolean
   replyToBotMessageId: string | null
   isDm: boolean
+  dmWorkspace?: InboundMessage['dmWorkspace']
   typingThread?: string
   receivedAt: number
   // Original platform timestamp (Slack/Discord), in ms since epoch. Used
@@ -1255,6 +1256,9 @@ type LiveSession = {
   parkedCoverage?: { inboundCoverage: string[]; backgroundCoverage: string[] }
   // Whether the most recent inbound was private, for handoff context framing.
   lastInboundIsDm: boolean
+  // A DM author's verified Slack team, applied to the origin only while that
+  // author is the turn's principal: retries keep it, other actors never borrow it.
+  dmAuthorWorkspace: { authorId: string; workspace: string } | undefined
   // Hint each recently visited conversation only once in this session.
   originHintedKeys: Set<string>
   // Typing-status anchor of the inbound that triggered THIS turn (last item in
@@ -3372,6 +3376,8 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     // parent-scoped from the first fetch (Discord threads resolve `chat` to the
     // thread id, so an unscoped warm would prime the cache against the thread).
     room?: InboundMessage['room'],
+    // The triggering DM author's team, for the same reason as triggeringAuthorId.
+    dmWorkspace?: InboundMessage['dmWorkspace'],
     // route captures this before journal/account precreation awaits, so a reload
     // during initialization cannot make a pre-reload inbound look newly arrived.
     generation = liveGeneration,
@@ -3555,6 +3561,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
         kind: 'channel',
         adapter: key.adapter,
         workspace: key.workspace,
+        ...(dmWorkspace !== undefined ? { dmWorkspace } : {}),
         ...(resolvedNames.workspaceName !== undefined ? { workspaceName: resolvedNames.workspaceName } : {}),
         chat: key.chat,
         ...(resolvedNames.chatName !== undefined ? { chatName: resolvedNames.chatName } : {}),
@@ -3706,6 +3713,10 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
         currentTurnClassifierOnly: false,
         currentTurnHandoff: false,
         lastInboundIsDm: false,
+        dmAuthorWorkspace:
+          dmWorkspace !== undefined && triggeringAuthorId !== undefined
+            ? { authorId: triggeringAuthorId, workspace: dmWorkspace }
+            : undefined,
         originHintedKeys: new Set(),
         currentTurnTypingThread: null,
         dirtyTypingThreads: new Set(),
@@ -4734,6 +4745,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
       actor && current.kind === 'channel'
         ? {
             ...current,
+            dmWorkspace: dmWorkspaceFor(live, actor.authorId),
             parentChat: actor.parentChat,
             lastInboundAuthorId: actor.authorId,
             lastInboundAuthorAdapter: actor.authorAdapter,
@@ -5139,10 +5151,14 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     }
   }
 
+  const dmWorkspaceFor = (live: LiveSession, authorId: string | null | undefined): string | undefined =>
+    live.dmAuthorWorkspace?.authorId === authorId ? live.dmAuthorWorkspace?.workspace : undefined
+
   const buildLiveOrigin = (live: LiveSession): SessionOrigin => {
     const membership = readMembership(live.key, live.room)
     const self = resolveSelfIdentity(live.key)
     const parentChat = live.reminderActor ? live.reminderActor.parentChat : live.room?.parentChat
+    const dmWorkspace = dmWorkspaceFor(live, live.currentTurnAuthorId)
     return {
       kind: 'channel',
       adapter: live.key.adapter,
@@ -5152,6 +5168,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
       ...(live.resolvedNames.chatName !== undefined ? { chatName: live.resolvedNames.chatName } : {}),
       thread: live.key.thread,
       isDm: live.lastInboundIsDm,
+      ...(dmWorkspace !== undefined ? { dmWorkspace } : {}),
       ...(live.room ? { room: live.room } : {}),
       ...(live.githubReviewRound !== null ? { githubReviewRound: live.githubReviewRound } : {}),
       ...(parentChat !== undefined ? { parentChat } : {}),
@@ -6358,6 +6375,8 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
           const trigger = batch[batch.length - 1]!
           live.room = trigger.room
           live.lastInboundIsDm = trigger.isDm
+          if (trigger.dmWorkspace !== undefined)
+            live.dmAuthorWorkspace = { authorId: trigger.authorId, workspace: trigger.dmWorkspace }
           if (trigger.githubReviewRound !== undefined) {
             live.githubReviewRound = registerGithubReviewRound(trigger.githubReviewRound, now(), now)
           }
@@ -7567,7 +7586,15 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     if (reservation !== undefined && !event.watch) reservation.sawInbound = true
 
     const triggeringAuthor = event.watch ? undefined : event.authorId
-    let live = await ensureLive(key, event.externalMessageId, triggeringAuthor, undefined, event.room, generation)
+    let live = await ensureLive(
+      key,
+      event.externalMessageId,
+      triggeringAuthor,
+      undefined,
+      event.room,
+      event.watch ? undefined : event.dmWorkspace,
+      generation,
+    )
     if (event.watch && event.watchResult) {
       const result = event.watchResult
       return backgroundObligations.withTargetLane(key, async () => {
@@ -7718,7 +7745,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     }
     return backgroundObligations.withTargetLane(key, async (): Promise<RouteReceipt> => {
       if (live.destroyed || liveSessions.get(live.keyId) !== live) {
-        live = await ensureLive(key, event.externalMessageId, event.authorId, undefined, event.room)
+        live = await ensureLive(key, event.externalMessageId, event.authorId, undefined, event.room, event.dmWorkspace)
         live.room = event.room
       }
       if (args.cancelled?.aborted === true) return { kind: 'observed' }
@@ -7810,6 +7837,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     kind: 'channel',
     adapter: event.adapter,
     workspace: event.workspace,
+    ...(event.dmWorkspace !== undefined ? { dmWorkspace: event.dmWorkspace } : {}),
     chat: event.chat,
     thread: event.thread,
     ...(event.room?.parentChat !== undefined ? { parentChat: event.room.parentChat } : {}),
@@ -7969,6 +7997,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
       ...(event.isBotMentionOnly !== undefined ? { isBotMentionOnly: event.isBotMentionOnly } : {}),
       replyToBotMessageId: event.replyToBotMessageId,
       isDm: event.isDm,
+      ...(event.dmWorkspace !== undefined ? { dmWorkspace: event.dmWorkspace } : {}),
       ...(event.typingThread !== undefined ? { typingThread: event.typingThread } : {}),
       ...(event.githubReviewRound !== undefined ? { githubReviewRound: event.githubReviewRound } : {}),
       ...(event.githubReviewThreadCloseout !== undefined

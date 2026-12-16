@@ -16663,6 +16663,82 @@ describe('ChannelRouter channel.respond gate', () => {
     expect(sessions).toHaveLength(1)
   })
 
+  test("slack workspace role covers a DM from that workspace, not an external author's DM", async () => {
+    const dir = await tempDir()
+    const permissions = createPermissionService({
+      roles: { member: { match: [{ kind: 'channel', platform: 'slack', workspace: 'T0ACME' }] } },
+    })
+    const originRefs: SessionOriginRef[] = []
+    const { router, sessions, origins } = makeRouter(dir, { permissions, originRefs })
+    const dm = { adapter: 'slack-bot', workspace: '@dm', chat: 'D0DM', isDm: true } as const
+
+    const external = await router.route(
+      inbound({ ...dm, authorId: 'U0EXT', dmWorkspace: 'T0EXTERNAL', externalMessageId: 'm-ext' }),
+    )
+    await router.route(inbound({ ...dm, authorId: 'U0MEMBER', dmWorkspace: 'T0ACME', externalMessageId: 'm-member' }))
+    await router.__testing!.flushDebounce({ ...dm, thread: null })
+
+    expect(external.kind).toBe('denied')
+    expect(sessions).toHaveLength(1)
+    expect(sessions[0]!.prompts).toHaveLength(1)
+    expect(permissions.resolveRole(origins[0]!)).toBe('member')
+    expect(permissions.resolveRole(originRefs[0]!.current)).toBe('member')
+  })
+
+  test("a Slack DM's workspace role follows its author into actor turns, never to another requester", async () => {
+    const dir = await tempDir()
+    const permissions = createPermissionService({
+      roles: {
+        trusted: { match: [{ kind: 'channel', platform: 'slack', workspace: 'T0ACME' }] },
+        member: { match: [{ kind: 'channel', platform: 'slack', bucket: 'dm' }] },
+      },
+    })
+    const originRefs: SessionOriginRef[] = []
+    const { router, sessions } = makeRouter(dir, {
+      permissions,
+      originRefs,
+      onSessionCreated: (s) => {
+        s.onPrompt = () => s.setAssistantText('NO_REPLY')
+      },
+    })
+    const key = { adapter: 'slack-bot', workspace: '@dm', chat: 'D0DM', thread: null } as const
+    router.registerSelfIdentity(key.adapter, () => ({ id: 'bot' }))
+    await router.route(
+      inbound({
+        ...key,
+        isDm: true,
+        dmWorkspace: 'T0ACME',
+        authorId: 'U0MEMBER',
+        accountIdentity: fallbackChannelAccountIdentity(key.adapter, key.workspace, 'bot'),
+      }),
+    )
+    await router.__testing!.flushDebounce(key)
+    expect(permissions.resolveRole(originRefs[0]!.current)).toBe('trusted')
+
+    const watchRoleFor = async (requester: string) => {
+      const role = Promise.withResolvers<string>()
+      sessions[0]!.onPrompt = () => {
+        role.resolve(permissions.resolveRole(originRefs[0]!.current))
+        sessions[0]!.setAssistantText('NO_REPLY')
+      }
+      const target = {
+        kind: 'channel',
+        key,
+        requester: { authorId: requester, authorAdapter: key.adapter },
+        isDm: true,
+      } as const
+      await deliverChannelWakes(router, target, [
+        { watchId: `job-${requester}`, description: 'Check', summary: 'Ready', key: 'run', final: false },
+      ])
+      await router.__testing!.flushDebounce(key)
+      return role.promise
+    }
+
+    expect(await watchRoleFor('U0WATCH')).toBe('member')
+    expect(await watchRoleFor('U0MEMBER')).toBe('trusted')
+    await router.stop()
+  })
+
   test('author lacks channel.respond → inbound dropped, no session created', async () => {
     const dir = await tempDir()
     const logs: string[] = []
