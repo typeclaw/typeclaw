@@ -241,7 +241,7 @@ function validateJob(
   if (timingError !== null) return timingError
 
   if (job.scheduledByRole === undefined) {
-    return `missing 'scheduledByRole'. Add "scheduledByRole": "owner" if you authored this entry manually.`
+    return `missing 'scheduledByRole'. Set it to the role you are acting as (your <your-role> tag, "owner" from the TUI or host); a role above yours is rejected.`
   }
 
   if (job.kind === 'prompt' && job.subagent !== undefined && subagents !== undefined) {

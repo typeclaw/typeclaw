@@ -464,6 +464,11 @@ function buildBlockReason(tool: string, targetPath: string, findings: readonly C
   return [
     `Guard \`${GUARD_CRON_PROMOTION}\` blocked ${tool} on ${sanitizeForReason(targetPath)}: this change schedules deferred work above your role — ${lines.join('; ')}.`,
     'Cron jobs carry `scheduledByRole`, which the runtime stamps into the firing session\'s origin. Adding a job, raising its scheduledByRole, or rewriting/re-enabling a job that already fires above your role is the deferred form of the `rolePromotion` attack: "schedule a privileged prompt now, the cron consumer runs it as that role later." A change that fires at or below your own role grants nothing new and is allowed; this block means the resulting (or prior) role outranks yours.',
+    ...(findings.every((f) => f.kind === 'job-added')
+      ? [
+          'To schedule the job yourself, stamp it with `scheduledByRole` set to your own role (your `<your-role>` tag) or lower and retry; that write passes without any acknowledgement.',
+        ]
+      : []),
     'This cannot be acknowledged away from an under-privileged session. The operator must make the change from a session that already resolves to a role at least as high as the cron job — TUI (owner), or a role granted `security.bypass.medium` — or claim the role out-of-band via `typeclaw role claim`.',
   ].join(' ')
 }
