@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { existsSync } from 'node:fs'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -1524,6 +1524,76 @@ describe('channel manager — reload detects missing tokens and stops adapter', 
     const promptsAfterAlias = prompts.length
     expect(promptsAfterAlias - promptsBeforeAlias).toBe(1)
     expect(prompts[prompts.length - 1]).toContain('모모야')
+
+    await mgr.stop()
+  })
+
+  test('uses the container name, not the /agent mount basename, as the implicit alias', async () => {
+    // given: the container stage, where the agent folder is mounted at `.../agent`
+    //   and TYPECLAW_CONTAINER_NAME carries the folder name; no configured
+    //   aliases, and two humans so the implicit alias is the only engagement gate
+    const containerAgentDir = join(agentDir, 'agent')
+    await mkdir(containerAgentDir)
+    cfg['slack-bot'] = {
+      enabled: true,
+      engagement: { trigger: ['mention'], stickiness: 'off' },
+      history: defaultHistoryConfig(),
+    }
+    const prompts: string[] = []
+    const fakeSession = {
+      prompt: async (text: string) => {
+        prompts.push(text)
+      },
+      abort: async () => {},
+      agent: { streamFunction: () => undefined, abort: () => {} },
+      sessionManager: { getLeafEntry: () => undefined, appendCustomEntry: () => 'custom' },
+      subscribe: () => () => {},
+    } as unknown as AgentSession
+    const mgr = createChannelManager({
+      agentDir: containerAgentDir,
+      channelsConfigRef: () => cfg,
+      env: { SLACK_BOT_TOKEN: 'xoxb-a', SLACK_APP_TOKEN: 'xapp-b', TYPECLAW_CONTAINER_NAME: 'kestrel' },
+      createSlackAdapter: () => makeFakeAdapter(),
+      createSessionForChannel: async () => ({
+        session: fakeSession,
+        sessionId: 'ses_test_container_name',
+        dispose: async () => {},
+      }),
+    })
+    const key: ChannelKey = { adapter: 'slack-bot', workspace: 'TXXX', chat: 'C111', thread: '1.0' }
+    const inbound = (over: Partial<InboundMessage>): InboundMessage => ({
+      ...key,
+      text: '',
+      externalMessageId: 'm0',
+      authorId: 'U_A',
+      authorName: 'A',
+      authorIsBot: false,
+      isBotMention: false,
+      replyToBotMessageId: null,
+      mentionsOthers: false,
+      replyToOtherMessageId: null,
+      isDm: false,
+      ts: Date.parse('2026-05-01T00:00:00.000Z'),
+      ...over,
+    })
+    await mgr.router.route(inbound({ externalMessageId: 'm1', text: 'hello bot', isBotMention: true }))
+    await mgr.router.__testing!.flushDebounce(key)
+    await mgr.router.route(inbound({ externalMessageId: 'm2', text: 'side comment', authorId: 'U_B', authorName: 'B' }))
+    await mgr.router.__testing!.flushDebounce(key)
+    const before = prompts.length
+
+    // when: one message contains the mount basename as an ordinary word, then
+    //   one names the agent
+    await mgr.router.route(inbound({ externalMessageId: 'm3', text: 'agent-messenger 업데이트 했어요' }))
+    await mgr.router.__testing!.flushDebounce(key)
+    const afterMountWord = prompts.length
+    await mgr.router.route(inbound({ externalMessageId: 'm4', text: 'kestrel 이거 봐줄래?' }))
+    await mgr.router.__testing!.flushDebounce(key)
+
+    // then: only the message naming the agent engages
+    expect(afterMountWord).toBe(before)
+    expect(prompts.length - afterMountWord).toBe(1)
+    expect(prompts.at(-1)).toContain('kestrel 이거 봐줄래?')
 
     await mgr.stop()
   })

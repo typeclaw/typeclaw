@@ -2171,6 +2171,10 @@ export type CreateChannelRouterOptions = {
   onHumanInbound?: (origin: SessionOrigin) => void
   isWatchVerdictPending?: (watchId: string, runId: string) => boolean
   agentDir: string
+  // The agent's own name: its implicit alias and the name the engagement
+  // classifier sees. Inside the container agentDir is `/agent`, so the manager
+  // passes the container name; omitted means basename(agentDir).
+  agentName?: string
   bootEpoch?: string
   backgroundObligations?: BackgroundObligationStore
   inboundJournal?: InboundJournal
@@ -2490,13 +2494,14 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
   }
   const commands = createCommandRegistry<ChannelCommandContext>(channelCommands)
 
-  // Implicit dir-name alias: agent folder basename matches Docker
-  // container name (per AGENTS.md), the typical Discord/Slack bot
-  // username, and the natural way the operator refers to the agent.
-  // Lowered once at construction since basename(agentDir) doesn't change
-  // over the router's lifetime; configured aliases are lowered per-call
-  // because they're read from live config.
-  const dirAlias = basename(options.agentDir).toLocaleLowerCase()
+  // Implicit dir-name alias: the agent folder name, which is also the Docker
+  // container name (per AGENTS.md), the typical Discord/Slack bot username,
+  // and the natural way the operator refers to the agent. Lowered once at
+  // construction since it doesn't change over the router's lifetime;
+  // configured aliases are lowered per-call because they're read from live
+  // config.
+  const agentName = options.agentName ?? basename(options.agentDir)
+  const dirAlias = agentName.toLocaleLowerCase()
   const computeSelfAliases = (): readonly string[] => {
     const configured = options.configuredAliases?.() ?? []
     const set = new Set<string>([dirAlias])
@@ -7263,7 +7268,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     const verdict = await classifier.classify(
       origin,
       buildEngagementClassifierContext({
-        agentName: basename(options.agentDir),
+        agentName,
         aliases: options.configuredAliases?.() ?? [],
         conversation: classifierConversation(live, batchIds),
         newMessages: batch.map((p) => ({
@@ -9075,7 +9080,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     if (live) {
       live.successfulChannelSends++
       if (outputKind !== 'meta' && text !== undefined) {
-        rememberConversation(live, { author: 'agent', name: basename(options.agentDir), text })
+        rememberConversation(live, { author: 'agent', name: agentName, text })
       }
       if (watchRequester) {
         if (outputKind !== 'meta') watchRequester.deliveredReply = true
