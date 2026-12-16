@@ -27,6 +27,8 @@ export type MatchableOrigin =
       kind: 'channel'
       adapter: AdapterId
       workspace: string
+      // A Slack DM author's team; see InboundMessage.dmWorkspace.
+      dmWorkspace?: string
       chat: string
       parentChat?: string
       lastInboundAuthorId?: string
@@ -58,7 +60,8 @@ function matchesChannel(rule: Extract<MatchRule, { kind: 'channel' }>, origin: M
     if (!matchesBucket(rule.bucket, origin)) return false
     if (rule.chat !== undefined && !matchesChat(rule.chat, origin)) return false
   } else {
-    if (rule.workspace !== undefined && rule.workspace !== origin.workspace) return false
+    if (rule.workspace !== undefined && rule.workspace !== origin.workspace && rule.workspace !== origin.dmWorkspace)
+      return false
     if (rule.chat !== undefined && !matchesChat(rule.chat, origin)) return false
   }
 

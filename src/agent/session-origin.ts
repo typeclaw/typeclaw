@@ -40,6 +40,8 @@ export type SessionOrigin =
       chatName?: string
       thread: string | null
       isDm?: boolean
+      // A Slack DM author's own team, so workspace role rules cover the DM.
+      dmWorkspace?: string
       room?: InboundMessage['room']
       githubReviewRound?: GithubReviewFollowupRound
       parentChat?: string

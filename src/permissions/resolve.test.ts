@@ -129,6 +129,14 @@ describe('matchesOrigin — channel coordinates', () => {
     expect(matchesOrigin(SLACK_WS, { ...slackChat, workspace: 'T_OTHER' })).toBe(false)
   })
 
+  test('slack workspace rule covers DMs from authors in that workspace only', () => {
+    expect(matchesOrigin(SLACK_WS, { ...slackDm, dmWorkspace: 'T0123' })).toBe(true)
+    expect(matchesOrigin(SLACK_WS_AUTHOR, { ...slackDm, dmWorkspace: 'T0123', lastInboundAuthorId: 'U_ME' })).toBe(true)
+    expect(matchesOrigin(SLACK_WS, { ...slackDm, dmWorkspace: 'T_EXTERNAL' })).toBe(false)
+    expect(matchesOrigin(SLACK_WS, slackDm)).toBe(false)
+    expect(matchesOrigin(SLACK_CHAT, { ...slackDm, dmWorkspace: 'T0123' })).toBe(false)
+  })
+
   test('chat narrows to one chat in one workspace', () => {
     expect(matchesOrigin(SLACK_CHAT, slackChat)).toBe(true)
     expect(matchesOrigin(SLACK_CHAT, { ...slackChat, chat: 'C_OTHER' })).toBe(false)
