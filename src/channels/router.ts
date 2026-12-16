@@ -1426,6 +1426,10 @@ type LiveSession = {
   // cleared by the router's own retry prompts) so a silent retry after a
   // progress reply is not read as handing the turn back.
   deliveredOutputsAtRenewal: number | null
+  // `deliveredOutputs` when the model called skip_response after output had
+  // already reached the person in this logical turn, or null. See
+  // `continuationDeclinedAfterSkip`.
+  deliveredOutputsAtSkip: number | null
   // Per-send-target count of tool-source sends with a reservation currently
   // in flight (slot reserved, outbound callback not yet settled). Lets the
   // policy-denial guard tell a legitimate parallel send-burst (denials that
@@ -1608,6 +1612,10 @@ type LiveSession = {
   // retry iterations that end the turn. Reset ONLY on a real user batch,
   // beside `githubReviewOutputTurn`.
   toolExecutionThisLogicalTurn: boolean
+  // `turnSeq` of the latest prompt iteration that started a tool execution.
+  // Unlike a branch scan, it is not cut short by a user-role steer injected
+  // mid-run.
+  toolExecutionTurnSeq: number | null
   // True while the logical turn was opened by background work (a completed
   // subagent's wakeup) rather than a user message. Only a turn answering a user
   // may error out in the channel: a failure here is logged for the operator and
@@ -3761,6 +3769,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
         deliveredOutputsAtLogicalTurnStart: 0,
         deliveredOutputsAtLastTodoWrite: 0,
         deliveredOutputsAtRenewal: null,
+        deliveredOutputsAtSkip: null,
         inFlightToolSends: new Map(),
         policyDeniedToolSendsThisTurn: new Map(),
         emptyTurnRetries: 0,
@@ -3784,6 +3793,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
         stagedFallbackCause: null,
         githubReviewOutputTurn: null,
         toolExecutionThisLogicalTurn: false,
+        toolExecutionTurnSeq: null,
         backgroundWakeLogicalTurn: false,
         providerErrorSilencedThisLogicalTurn: null,
         qualifyingWorkThisLogicalTurn: false,
@@ -4472,6 +4482,15 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     if (live.deliveredOutputs <= mark) return false
     return live.deliveredOutputsAtRenewal !== live.deliveredOutputs
   }
+
+  // A todo-continuation iteration that ran no tool after the model had answered
+  // and then explicitly skipped, with nothing delivered since. It changed
+  // nothing, so its prose answers the reminder, not the person, and the list
+  // stays with the person until they speak or it is rewritten.
+  const continuationDeclinedAfterSkip = (live: LiveSession): boolean =>
+    live.todoContinuationTurnSeq === live.turnSeq &&
+    live.deliveredOutputsAtSkip === live.deliveredOutputs &&
+    live.toolExecutionTurnSeq !== live.turnSeq
 
   const promisesUnfinishedWork = (live: LiveSession, text: unknown): boolean =>
     typeof text === 'string' && detectContinuationWillingness(text) && !githubCloseoutOwnsTurn(live)
@@ -5894,6 +5913,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     live.githubReviewOutputTurn = null
     live.deliveredOutputsAtLogicalTurnStart = live.deliveredOutputs
     live.deliveredOutputsAtRenewal = null
+    live.deliveredOutputsAtSkip = null
     live.toolExecutionThisLogicalTurn = false
     live.backgroundWakeLogicalTurn = true
     live.providerErrorSilencedThisLogicalTurn = null
@@ -6488,6 +6508,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
           live.githubReviewOutputTurn = null
           live.deliveredOutputsAtLogicalTurnStart = live.deliveredOutputs
           live.deliveredOutputsAtRenewal = null
+          live.deliveredOutputsAtSkip = null
           live.toolExecutionThisLogicalTurn = false
           live.backgroundWakeLogicalTurn = false
           live.providerErrorSilencedThisLogicalTurn = null
@@ -6754,6 +6775,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
             },
             onToolExecutionStarted: () => {
               live.toolExecutionThisLogicalTurn = true
+              live.toolExecutionTurnSeq = live.turnSeq
             },
           })
           if (result.success) live.activeModelRef = result.refUsed
@@ -6957,7 +6979,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
           handedBackBeforeCompletion &&
           !live.qualifyingWorkThisLogicalTurn &&
           live.successfulChannelSends === successfulSendsBeforePrompt
-        await runOrdinaryTodoIdle(live, undefined, bookkeepingOnly)
+        await runOrdinaryTodoIdle(live, undefined, bookkeepingOnly || continuationDeclinedAfterSkip(live))
         if (!isAwaitingBackgroundChild(live, 'staged-fallback')) {
           await resolveStagedFallback(live)
         }
@@ -9912,6 +9934,13 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     // so reject the byte-identical re-post here. No-op on the zero-send path:
     // `lastSentText` is cleared at batch start and only filled by this turn's
     // sends, so it never matches when nothing was sent.
+    if (continuationDeclinedAfterSkip(live)) {
+      logger.info(
+        `[channels] ${live.keyId} continuation_prose_suppressed cause=no_op_after_skip text_len=${assistantText.length}`,
+      )
+      return
+    }
+
     const sendKey = consecutiveSendKey(live.key.chat, live.key.thread)
     if (live.lastSentText.get(sendKey) === normalizeSendText(assistantText)) {
       logger.info(`[channels] ${live.keyId}: suppressed recovery (duplicate of reply already sent this turn)`)
@@ -11315,6 +11344,9 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
       if (live.destroyed) continue
       if (live.sessionId !== args.parentSessionId) continue
       await settleBackgroundCoverage(live, 'intentionally-suppressed', 'explicit-skip')
+      if (live.deliveredOutputs > live.deliveredOutputsAtLogicalTurnStart) {
+        live.deliveredOutputsAtSkip = live.deliveredOutputs
+      }
       if (live.successfulChannelSends > live.successfulSendsAtTurnStart) {
         // Reply-first skip ("acked, now going quiet"): accept as a terminal
         // no-op, never stamp `skippedTurn`. The delivered reply stands and must
