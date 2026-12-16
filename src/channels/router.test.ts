@@ -19569,6 +19569,160 @@ describe('ChannelRouter post-tool follow-up suppression', () => {
     expect(outcomeWrites).toBe(2)
     expect(continuationRuns).toBe(1)
   })
+
+  // Runs an answered turn that leaves a todo pending, optionally skips, then
+  // lets one todo continuation answer through `continuation`.
+  async function continuationAfterAnswer(opts: {
+    answer: string
+    skip: boolean
+    continuation: (session: FakeSession) => void
+  }) {
+    const dir = await tempDir()
+    const scope = resolveTodoScope({ kind: 'channel', ...KEY, participants: [] })!
+    await writeTodos(dir, scope, [{ content: 'fill in the follow-up once the person replies', status: 'pending' }])
+    const sent: string[] = []
+    const logs: string[] = []
+    let continuationRuns = 0
+    const { router, sessions } = makeRouter(dir, {
+      logs,
+      runIdleContinuation: async ({ deliver }) => {
+        continuationRuns++
+        if (continuationRuns > 1) return false
+        deliver('keep working through the list')
+        return true
+      },
+    })
+    router.registerOutbound('discord-bot', async (msg) => {
+      sent.push(msg.text ?? '')
+      return { ok: true }
+    })
+    await router.route(inbound())
+    let prompts = 0
+    sessions[0]!.onPrompt = async () => {
+      prompts++
+      const session = sessions[0]!
+      if (prompts > 1) {
+        opts.continuation(session)
+        return
+      }
+      await router.send({ adapter: 'discord-bot', workspace: 'g1', chat: 'c1', text: opts.answer })
+      await session.agent.afterToolCall!(afterToolContext('todo_write', { ok: true }, false))
+      if (opts.skip) await router.markTurnSkipped({ parentSessionId: 'ses_fake_1', reason: 'waiting on the person' })
+      session.setAssistantText('')
+    }
+    await router.__testing!.flushDebounce(KEY)
+    const state = await readContinuationState(dir, scope)
+    return {
+      sent,
+      logs,
+      continuationRuns,
+      prompts: sessions[0]!.prompts,
+      handedBack: state.handedBackList !== undefined,
+    }
+  }
+
+  function answerContinuation(session: FakeSession, text: string, tool?: { name: string; steerAfter?: boolean }): void {
+    session.sessionManager.appendMessage({
+      role: 'user',
+      content: [{ type: 'text', text: 'keep working through the list' }],
+      timestamp: 1,
+    })
+    if (tool !== undefined) {
+      session.emit({ type: 'tool_execution_start' })
+      session.sessionManager.appendMessage({
+        ...assistantMessage(''),
+        content: [{ type: 'toolCall', id: 'tc-continuation', name: tool.name, arguments: {} }],
+        stopReason: 'toolUse',
+      })
+      session.sessionManager.appendMessage({
+        role: 'toolResult',
+        toolCallId: 'tc-continuation',
+        toolName: tool.name,
+        content: [{ type: 'text', text: 'state changed' }],
+        isError: false,
+        timestamp: 1,
+      })
+      if (tool.steerAfter) {
+        session.sessionManager.appendMessage({
+          role: 'user',
+          content: [{ type: 'text', text: 'Reflect on what this request still needs.' }],
+          timestamp: 1,
+        })
+      }
+    }
+    session.sessionManager.appendMessage(assistantMessage(text))
+  }
+
+  test('drops the prose of a no-op continuation after the model answered and skipped, and hands the list back', async () => {
+    // given: an answer that waits on the person, then an explicit skip
+    const result = await continuationAfterAnswer({
+      answer: '회의록 추가했어. 참석자 이름 알려주면 채워 넣을게.',
+      skip: true,
+      // when: the continuation runs no tool and only comments on the reminder
+      continuation: (session) =>
+        answerContinuation(session, 'The only open item is the attendee names, so it stays pending.'),
+    })
+
+    // then: the comment never reaches the channel and the list waits for the person
+    expect(result.prompts).toHaveLength(2)
+    expect(result.sent).toEqual(['회의록 추가했어. 참석자 이름 알려주면 채워 넣을게.'])
+    expect(result.logs.some((m) => m.includes('continuation_prose_suppressed cause=no_op_after_skip'))).toBe(true)
+    expect(result.continuationRuns).toBe(1)
+    expect(result.handedBack).toBe(true)
+  })
+
+  test('delivers a continuation that did work after the skip', async () => {
+    const result = await continuationAfterAnswer({
+      answer: 'Resubmitting needs the task reopened by the reviewer.',
+      skip: true,
+      continuation: (session) =>
+        answerContinuation(session, 'The task is open again, so I resubmitted it.', { name: 'bash' }),
+    })
+
+    expect(result.sent).toEqual([
+      'Resubmitting needs the task reopened by the reviewer.',
+      'The task is open again, so I resubmitted it.',
+    ])
+  })
+
+  test('delivers a continuation that did work even when a steer arrived after the tool', async () => {
+    const result = await continuationAfterAnswer({
+      answer: 'Resubmitting needs the task reopened by the reviewer.',
+      skip: true,
+      continuation: (session) =>
+        answerContinuation(session, 'The task is open again, so I resubmitted it.', {
+          name: 'bash',
+          steerAfter: true,
+        }),
+    })
+
+    expect(result.sent).toEqual([
+      'Resubmitting needs the task reopened by the reviewer.',
+      'The task is open again, so I resubmitted it.',
+    ])
+  })
+
+  test('hands the list back when a no-op continuation after a skip answers NO_REPLY', async () => {
+    const result = await continuationAfterAnswer({
+      answer: 'Tell me the build number and I will check it.',
+      skip: true,
+      continuation: (session) => answerContinuation(session, 'NO_REPLY'),
+    })
+
+    expect(result.sent).toEqual(['Tell me the build number and I will check it.'])
+    expect(result.continuationRuns).toBe(1)
+    expect(result.handedBack).toBe(true)
+  })
+
+  test('delivers a no-tool continuation report when the model never skipped', async () => {
+    const result = await continuationAfterAnswer({
+      answer: 'On it, checking the build now.',
+      skip: false,
+      continuation: (session) => answerContinuation(session, 'The build passed on the second run.'),
+    })
+
+    expect(result.sent).toEqual(['On it, checking the build now.', 'The build passed on the second run.'])
+  })
 })
 
 describe('ChannelRouter continuation willingness nudge', () => {
