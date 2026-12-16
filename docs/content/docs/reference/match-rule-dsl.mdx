@@ -21,7 +21,7 @@ Compact strings parsed at config load. AND within a rule (whitespace-separated t
 | --------------------------- | --------------------------------- |
 | `*`                         | any channel session, any platform |
 | `slack:*`                   | any Slack chat, any workspace     |
-| `slack:T0123`               | one Slack workspace               |
+| `slack:T0123`               | one Slack workspace, and its DMs  |
 | `slack:T0123/C0ABCDE`       | one specific Slack chat           |
 | `slack:dm/*`                | any Slack DM                      |
 | `discord:9999`              | one Discord guild                 |
@@ -32,6 +32,8 @@ Compact strings parsed at config load. AND within a rule (whitespace-separated t
 | `kakao:group/<chat-id>`     | one specific group chat           |
 
 Discord threads inherit their parent channel's scope. A rule for `discord:<guild-id>/<parent-channel-id>` therefore matches both the parent channel and its resolved child threads. A rule that names a thread ID still matches only that thread, and a thread whose parent cannot be resolved does not inherit a parent rule.
+
+A Slack DM matches its author's own workspace. `slack:T0123` covers DMs from people in workspace `T0123`, but not a Slack Connect DM from someone in another organization. `slack:T0123/<chat-id>` never matches a DM; use `slack:dm/*` or an `author:` qualifier for that.
 
 ## Author qualifier
 

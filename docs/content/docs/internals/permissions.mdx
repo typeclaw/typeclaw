@@ -56,7 +56,7 @@ subagent
 subagent:memory-logger
 *                                # any channel session
 slack:*                          # any Slack chat
-slack:T0123                      # one workspace
+slack:T0123                      # one workspace, plus DMs from its members
 slack:T0123/C0ABCDE              # one chat
 slack:T0123 author:U_ME          # author qualifier
 slack:dm/*                       # any Slack DM
@@ -64,7 +64,7 @@ discord:9999 author:U_MOD
 kakao:group/*
 ```
 
-Within one rule, tokens AND. Across rules on the same role, OR. Coordinates use strict equality — no regex, no glob beyond listed `*` shapes — with one Discord-specific inheritance rule: a resolved thread may also match its `parentChat`. Its own `chat` remains the thread ID, so a rule naming that ID is still exact; missing parent metadata fails closed. The parser owns precise typo errors, rejection of redundant forms (`slack:*/*` etc.), and rejection of legacy prefixes (`team:`, `guild:`, `tg:`) with a hint to use the canonical form (`slack:`, `discord:`, `telegram:`).
+Within one rule, tokens AND. Across rules on the same role, OR. Coordinates use strict equality — no regex, no glob beyond listed `*` shapes — with one Discord-specific inheritance rule: a resolved thread may also match its `parentChat`. Its own `chat` remains the thread ID, so a rule naming that ID is still exact; missing parent metadata fails closed. A Slack DM keeps the `@dm` workspace marker but also carries its author's own team (`dmWorkspace`, from the event's `user_team` or `team`, never the bot's), so a workspace rule matches DMs from that workspace's members; a Slack Connect author from another organization does not match. The parser owns precise typo errors, rejection of redundant forms (`slack:*/*` etc.), and rejection of legacy prefixes (`team:`, `guild:`, `tg:`) with a hint to use the canonical form (`slack:`, `discord:`, `telegram:`).
 
 ## Cron and subagent provenance
 
