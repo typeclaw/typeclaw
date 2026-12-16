@@ -78,6 +78,8 @@ kakao:open/*                       # any KakaoTalk open chat
 
 `cron`, `subagent`, and `subagent:<name>` are also valid parser shapes (they parse without error), but they do **not** grant a role to a running cron or subagent session — those resolve from stamped provenance (`scheduledByRole` / `spawnedByRole`) instead. Don't write those rules expecting them to admit traffic the way channel rules do.
 
+A Slack workspace rule (`slack:T0123`) also covers DMs from people in that workspace; Slack Connect DMs from another organization don't match it.
+
 Within a single string, tokens are **AND**'d. Across multiple strings in `match[]`, they're **OR**'d. The platform names are exactly `slack | discord | telegram | line | kakao`. Workspace and chat coordinates are platform-native IDs (Slack team `T0123`, Discord guild `123456789012345678`, Telegram chat `42`, LINE chat ID, KakaoTalk chat hash) — **never** display names. If the user gives you a name, you need to resolve it to an ID before writing the match rule.
 
 Things the DSL rejects (the parser emits actionable errors at boot, but you should not write these in the first place):

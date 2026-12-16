@@ -174,6 +174,11 @@ export type InboundMessage = {
   // author MUST leave this null rather than guessing.
   replyToOtherMessageId: string | null
   isDm: boolean
+  // Slack keys every DM under the `@dm` workspace marker, but a DM still
+  // belongs to its author's Slack team. Carries that team (never the bot's) so
+  // `slack:<teamId>` role rules cover DMs from the same workspace. Unset for
+  // non-DMs and when Slack omits the author's team.
+  dmWorkspace?: string
   // Original platform-side timestamp in milliseconds since epoch. Sourced
   // from Slack's `event.ts` or Discord's `event.timestamp` (via the
   // adapter classifier), NOT the local time the router observed it. Zero

@@ -102,7 +102,7 @@ Slack chats fall into two internal workspace shapes:
 | `@dm`              | 1:1 direct messages (`D…` ids)  |
 | `<teamId>`         | Workspace channels (Slack team) |
 
-In role match rules, DMs are addressed by the canonical `dm` **bucket** scope, not the internal `@dm` workspace value: `slack:*` for everything, `slack:dm/*` for any DM, `slack:<teamId>` for one workspace, or `slack:<teamId>/<channelId>` for a concrete channel. See the [match-rule DSL](/docs/reference/match-rule-dsl).
+In role match rules, DMs are addressed by the canonical `dm` **bucket** scope, not the internal `@dm` workspace value: `slack:*` for everything, `slack:dm/*` for any DM, `slack:<teamId>` for one workspace (including DMs from people in that workspace, but not Slack Connect DMs from another organization), or `slack:<teamId>/<channelId>` for a concrete channel. See the [match-rule DSL](/docs/reference/match-rule-dsl).
 
 ## Quirks
 

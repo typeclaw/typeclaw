@@ -398,7 +398,7 @@ function resolveOne(
 // kinds worth caching:
 //   - tui: verdict depends only on kind (matchesOrigin's tui rule ignores
 //     sessionId), so every tui origin shares one entry.
-//   - channel: verdict depends on adapter + workspace + chat + parentChat + lastInboundAuthorId
+//   - channel: verdict depends on adapter + workspace + dmWorkspace + chat + parentChat + lastInboundAuthorId
 //     (the exact inputs matchesChannel/matchesBucket/matchesAuthor read).
 // The `c` prefix + NUL separators keep channel keys unambiguous even if a field
 // contained the delimiter of another.
@@ -411,6 +411,7 @@ function roleCacheKey(origin: SessionOrigin): string | null {
         'c',
         origin.adapter,
         origin.workspace,
+        origin.dmWorkspace ?? '',
         origin.chat,
         origin.parentChat ?? '',
         origin.lastInboundAuthorId ?? '',
@@ -430,6 +431,7 @@ function toMatchable(origin: SessionOrigin): Parameters<typeof matchesOrigin>[1]
         kind: 'channel',
         adapter: origin.adapter,
         workspace: origin.workspace,
+        ...(origin.dmWorkspace !== undefined ? { dmWorkspace: origin.dmWorkspace } : {}),
         chat: origin.chat,
         ...(origin.parentChat !== undefined ? { parentChat: origin.parentChat } : {}),
         ...(origin.lastInboundAuthorId !== undefined ? { lastInboundAuthorId: origin.lastInboundAuthorId } : {}),
