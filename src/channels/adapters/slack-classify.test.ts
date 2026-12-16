@@ -60,6 +60,25 @@ describe('classifyInbound (slack user)', () => {
     expect(verdict.payload.thread).toBeNull()
   })
 
+  test("DMs carry the author's own team; channels do not", () => {
+    const dm = classifyInbound(
+      event({ channel: 'D0123456789', team: 'T0123456789', text: '안녕하세요' }),
+      config,
+      context,
+    )
+    const external = classifyInbound(
+      event({ channel: 'D0123456789', team: 'T0123456789', user_team: 'T0EXTERNAL' }),
+      config,
+      context,
+    )
+    const channel = classifyInbound(event({ team: 'T0123456789' }), config, context)
+
+    if (dm.kind !== 'route' || external.kind !== 'route' || channel.kind !== 'route') throw new Error('expected route')
+    expect(dm.payload.dmWorkspace).toBe('T0123456789')
+    expect(external.payload.dmWorkspace).toBe('T0EXTERNAL')
+    expect(channel.payload.dmWorkspace).toBeUndefined()
+  })
+
   test('routes captionless subtype-less RTM file messages with addressable attachment descriptors', () => {
     const verdict = classifyInbound(event({ text: '', files: [file()] }), config, context)
 

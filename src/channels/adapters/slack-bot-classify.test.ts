@@ -641,6 +641,33 @@ describe('slack-bot classifyInbound — route path', () => {
     expect(verdict.payload).toMatchObject({ workspace: '@dm', chat: 'D0DMID', isDm: true })
   })
 
+  test("DMs carry the author's own team, preferring user_team over the bot's team", () => {
+    const dm = (overrides: Partial<SlackInboundMessageEvent>) =>
+      classifyInbound(
+        buildEvent({ channel_type: 'im', channel: 'D0DMID', text: '저녁 뭐 먹어요', ...overrides }),
+        baseConfig,
+        {
+          teamId: TEAM_ID,
+          botUserId: BOT_USER_ID,
+        },
+      )
+
+    const sameTeam = dm({ team: TEAM_ID })
+    const external = dm({ team: TEAM_ID, user_team: 'T0EXTERNAL' })
+    const unknown = dm({})
+    const channel = classifyInbound(buildEvent({ team: TEAM_ID }), baseConfig, {
+      teamId: TEAM_ID,
+      botUserId: BOT_USER_ID,
+    })
+
+    if (sameTeam.kind !== 'route' || external.kind !== 'route' || unknown.kind !== 'route' || channel.kind !== 'route')
+      throw new Error('expected route')
+    expect(sameTeam.payload.dmWorkspace).toBe(TEAM_ID)
+    expect(external.payload.dmWorkspace).toBe('T0EXTERNAL')
+    expect(unknown.payload.dmWorkspace).toBeUndefined()
+    expect(channel.payload.dmWorkspace).toBeUndefined()
+  })
+
   test('MPIM group DMs retain team, grant, and multi-human engagement semantics', () => {
     const event = buildEvent({ channel_type: 'mpim', channel: 'G0MPIM', text: '여러분 안녕하세요' })
 

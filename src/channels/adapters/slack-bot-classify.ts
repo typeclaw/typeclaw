@@ -85,6 +85,7 @@ export function classifyInbound(
 
   const isDm = event.channel_type === 'im'
   const workspace = isDm ? '@dm' : context.teamId
+  const dmWorkspace = isDm ? slackAuthorTeam(event.user_team, event.team) : undefined
 
   if (context.botUserId === null) {
     return { kind: 'drop', reason: 'pre_connect' }
@@ -171,9 +172,17 @@ export function classifyInbound(
       mentionsOthers,
       replyToOtherMessageId,
       isDm,
+      ...(dmWorkspace !== undefined ? { dmWorkspace } : {}),
       ts: slackTsToMillis(event.ts),
     },
   }
+}
+
+// The author's own Slack team. In a Slack Connect DM the bot's team differs
+// from an external author's, so never substitute the bot's team here.
+export function slackAuthorTeam(userTeam: unknown, team: unknown): string | undefined {
+  for (const candidate of [userTeam, team]) if (typeof candidate === 'string' && candidate !== '') return candidate
+  return undefined
 }
 
 export function isRouteableSlackMessageSubtype(subtype: string | undefined): boolean {

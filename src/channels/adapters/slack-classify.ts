@@ -4,6 +4,7 @@ import { matchesAnyAlias } from '@/channels/engagement'
 import type { ChannelAdapterConfig } from '@/channels/schema'
 import type { InboundAttachment, InboundMessage } from '@/channels/types'
 
+import { slackAuthorTeam } from './slack-bot-classify'
 import { slackTsToMillis } from './slack-bot-time'
 import { encodeSlackReactionRef } from './slack-reactions'
 
@@ -12,6 +13,8 @@ export type SlackInboundMessageEvent = SlackRTMMessageEvent & {
   // Modern RTM file messages are subtype-less but retain the `files` array.
   files?: SlackFile[]
   is_mpim?: boolean
+  team?: string
+  user_team?: string
   // `message_changed` envelopes carry the edited message and its previous body;
   // admitSlackInbound validates both before anything reads them.
   message?: unknown
@@ -64,6 +67,7 @@ export function classifyInbound(
   const conversationType = classifyConversation(event, context.conversationType)
   const isDm = conversationType === 'im'
   const workspace = isDm ? '@dm' : context.teamId
+  const dmWorkspace = isDm ? slackAuthorTeam(event.user_team, event.team) : undefined
   const isBotMention = addressesSlackSelf(rawText, context.selfUserId)
   const aliasMatched = !isBotMention && matchesAnyAlias(rawText, context.selfAliases ?? [])
   const thread = event.thread_ts ?? (!isDm && (isBotMention || aliasMatched) ? event.ts : null)
@@ -96,6 +100,7 @@ export function classifyInbound(
       mentionsOthers,
       replyToOtherMessageId: null,
       isDm,
+      ...(dmWorkspace !== undefined ? { dmWorkspace } : {}),
       ts: slackTsToMillis(event.ts),
     },
   }
