@@ -206,11 +206,25 @@ describe('channel_fetch_attachment', () => {
 
     const result = await runTool(tool, { attachment_id: 1 })
 
-    expect(result.details).toEqual({
-      ok: false,
-      error:
-        'no attachment with id=1 (resolvable attachment_ids: 2). For an attachment from an earlier message, call channel_history first to make it resolvable; otherwise do not invent ids that are not in the inbound message.',
-    })
+    expect(result.details?.ok).toBe(false)
+    expect(result.details?.error).toContain('resolvable attachment_ids: 2')
+  })
+
+  test('a message-scoped miss does not list bare ids that restart per message', async () => {
+    // given #1 resolves on some other message, not the one the agent named
+    const router = {
+      ...makeRouter({ attachments: [{ id: 1, kind: 'file', ref: 'F1', filename: 'one.txt' }] }),
+      lookupInboundAttachment: () => null,
+    }
+    const tool = createChannelFetchAttachmentTool({ router, origin, inboxDir })
+
+    // when
+    const result = await runTool(tool, { attachment_id: 1, message_id: '1700000000.000100' })
+
+    // then
+    expect(result.details?.ok).toBe(false)
+    expect(result.details?.error).not.toContain('resolvable attachment_ids')
+    expect(result.details?.error).toContain('message_id=1700000000.000100')
   })
 
   test('rejects empty-ref attachments with a clear unfetchable-media error', async () => {
