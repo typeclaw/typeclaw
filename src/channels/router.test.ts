@@ -6309,7 +6309,9 @@ describe('ChannelRouter drop-eyes-after-reply', () => {
         })
         try {
           await waitFor(() => removing)
-          await waitFor(() => firstTurnDone, { timeoutMs: 1000 })
+          // Cleanup stays pending until `finally`, so a turn that waits on it
+          // never finishes; the default bound fails it without racing slow CI.
+          await waitFor(() => firstTurnDone)
           if (output === 'response') {
             sessions[0]!.onPrompt = async () => {
               await router.send({ ...KEY, text: 'Second answer.' })
@@ -6317,11 +6319,11 @@ describe('ChannelRouter drop-eyes-after-reply', () => {
             }
             await router.route(inbound({ externalMessageId: 'm2' }))
             const secondTurn = router.__testing!.flushDebounce(KEY)
-            await waitFor(() => sent.includes('Second answer.'), { timeoutMs: 1000 })
+            await waitFor(() => sent.includes('Second answer.'))
             await secondTurn
           } else {
             await router.route(inbound({ externalMessageId: 'm-stop', text: '/stop' }))
-            await waitFor(() => sent.includes('Stopped the current turn.'), { timeoutMs: 1000 })
+            await waitFor(() => sent.includes('Stopped the current turn.'))
           }
           expect(sent).toContain(output === 'response' ? 'Second answer.' : 'Stopped the current turn.')
         } finally {
