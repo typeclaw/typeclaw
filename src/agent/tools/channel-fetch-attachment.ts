@@ -61,7 +61,7 @@ export function createChannelFetchAttachmentTool({
       'messages with attachments show `[<Platform> attachment #N: <kind> <metadata>]` in the text. Pass `N` as ' +
       '`attachment_id`; do not invent ids that are not present in the message. The router resolves the private ' +
       'platform ref itself. Attachments on messages already shown in this turn resolve directly; for an older ' +
-      'message not shown here, call channel_history first. Numbers restart per message: pass its `message_id` when numbers repeat. ' +
+      'message, read it first with channel_read (mode "message") or channel_history. Numbers restart per message: pass its `message_id` when numbers repeat. ' +
       'On Slack, pass the exact file_id when named. Returns the selected file identity, saved path, mimetype and size.',
     parameters: Type.Object({
       attachment_id: Type.Integer({
@@ -103,13 +103,7 @@ export function createChannelFetchAttachmentTool({
           chat: origin.chat,
           thread: origin.thread,
         })
-        const validMsg =
-          validIds.length === 0
-            ? 'no attachments are resolvable right now'
-            : `resolvable attachment_ids: ${validIds.join(', ')}`
-        return errorResult(
-          `no attachment with id=${params.attachment_id} (${validMsg}). For an attachment from an earlier message, call channel_history first to make it resolvable; otherwise do not invent ids that are not in the inbound message.`,
-        )
+        return errorResult(formatAttachmentMiss(params, validIds))
       }
       if (found.ref === '') {
         return errorResult(
@@ -162,6 +156,30 @@ export function createChannelFetchAttachmentTool({
       return { content: [{ type: 'text' as const, text }], details }
     },
   })
+}
+
+// Shared by channel_fetch_attachment and look_at_channel_attachment. Numbers
+// restart per message, so listing bare ids against a message-scoped miss
+// ("no id=1; resolvable: 1, 2") reads as a contradiction; list them only for
+// an unscoped miss. Each read keeps the files it rendered, so the recovery is
+// a re-read of that message: channel_read where the adapter supports a
+// single-message read, otherwise a channel_history page containing it.
+export function formatAttachmentMiss(
+  params: { attachment_id: number; message_id?: string; file_id?: string },
+  validIds: readonly number[],
+): string {
+  const scoped = params.message_id !== undefined || params.file_id !== undefined
+  const target = [
+    `#${params.attachment_id}`,
+    ...(params.message_id !== undefined ? [`on message_id=${params.message_id}`] : []),
+    ...(params.file_id !== undefined ? [`with file_id=${params.file_id}`] : []),
+  ].join(' ')
+  const known = scoped
+    ? ''
+    : validIds.length === 0
+      ? ' (no attachments are resolvable right now)'
+      : ` (resolvable attachment_ids: ${validIds.join(', ')})`
+  return `no attachment ${target} is resolvable${known}. For an attachment on an earlier message, call channel_read with mode "message" and that message_id to make it resolvable (if this adapter does not support single-message reads, page channel_history with a small limit until that message appears), then retry with the same attachment_id and message_id; do not invent ids that are not in a message you were shown.`
 }
 
 // Picks the inbox root for the caller's live role. Reuses the guard's own

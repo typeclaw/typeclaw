@@ -1119,6 +1119,7 @@ export function buildChannelTools(
     tools.push(
       createChannelReadTool({
         router: channelRouter,
+        origin: channelOrigin,
         ...(sessionId !== undefined ? { sessionId } : {}),
         ...(canRead !== undefined ? { canRead } : {}),
       }),

@@ -6,6 +6,7 @@ import { Type } from 'typebox'
 
 import { createSessionWithDispose, type SessionOrigin } from '@/agent'
 import { readResponseBodyBounded } from '@/agent/network/response-body'
+import { formatAttachmentMiss } from '@/agent/tools/channel-fetch-attachment'
 import type { ChannelRouter } from '@/channels/router'
 import type { AdapterId } from '@/channels/schema'
 import { getConfig, resolveModel, resolveProfile } from '@/config'
@@ -116,7 +117,7 @@ export function createChannelLookAtTool(
     description:
       'View an image attached to a channel message. Inbound messages show ' +
       '`[<Platform> attachment #N: <kind> <metadata>]`; pass `N` as `attachment_id`. Do not invent ids. ' +
-      'Images on messages already shown in this turn resolve directly; for an older message not shown here call channel_history first. ' +
+      'Images on messages already shown in this turn resolve directly; for an older message, read it first with channel_read (mode "message") or channel_history. ' +
       'Numbers restart per message: pass its `message_id` when numbers repeat. On Slack, pass the exact file_id when named.',
     parameters: Type.Object({
       attachment_id: Type.Integer({
@@ -143,15 +144,10 @@ export function createChannelLookAtTool(
         ...(params.file_id !== undefined ? { ref: params.file_id } : {}),
       })
       if (found === null) {
-        const validIds = router.listInboundAttachmentIds(origin)
-        const validMsg =
-          validIds.length === 0
-            ? 'no attachments are resolvable right now'
-            : `resolvable attachment_ids: ${validIds.join(', ')}`
-        return errorResult(
-          `no attachment with id=${params.attachment_id} (${validMsg}). For an attachment from an earlier message, call channel_history first to make it resolvable; otherwise do not invent ids that are not in the inbound message.`,
-          { count: 0, prompt: params.prompt },
-        )
+        return errorResult(formatAttachmentMiss(params, router.listInboundAttachmentIds(origin)), {
+          count: 0,
+          prompt: params.prompt,
+        })
       }
       if (found.ref === '') {
         return errorResult(
