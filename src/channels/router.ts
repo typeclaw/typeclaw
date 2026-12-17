@@ -73,6 +73,7 @@ import {
   grantStickyForReplyTargets,
   isClassifierCandidate,
   isMultiHumanGroup,
+  matchesAnyAlias,
   StickyLedger,
   type EngagementDecision,
 } from './engagement'
@@ -230,12 +231,11 @@ export const MAX_DEBOUNCE_MS = 4000
 export const HOT_THRESHOLD_MS = 3000
 export const MAX_CONSECUTIVE_ABORTS = 3
 export const CONTEXT_BUFFER_SIZE = 20
-// Observed ("Recent context") messages are awareness-only and replayed in full
-// on every turn (uncached), so one long paste would otherwise re-bloat every
-// subsequent turn until it ages out. Cap each observed message's text; the
-// addressed current message is never capped (it's the actual request), and
-// neither is the observed message an explicit mention points at
-// (`mentionReferent`).
+// Observed messages are replayed in the turn's `## Conversation` block (uncached),
+// so one long paste would otherwise re-bloat every subsequent turn until it ages
+// out. Cap each observed message's text; a message that woke the agent is never
+// capped (it's the actual request), and neither is the observed message an
+// explicit mention points at (`mentionReferent`).
 export const OBSERVED_MESSAGE_MAX_CHARS = 800
 // A bare @mention (no text of its own) is a "wake up and look" ping, not a
 // question — the user is signalling that a recent un-responded message is what
@@ -879,7 +879,7 @@ type ObservedInbound = {
   // (`prefetch`) from messages that actually arrived in the channel after
   // the session went live (`observed`). Both share the same in-memory
   // shape because the model sees them identically in the prompt's
-  // "Recent context" block, but the quote-anchor decision must treat them
+  // `## Conversation` block, but the quote-anchor decision must treat them
   // differently: prefetched scrollback is HISTORICAL context, not new
   // chatter that happened between the primary inbound and the agent's
   // reply. Counting prefetch entries as "intervening" would fire the
@@ -4020,7 +4020,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
 
     // Drop the engaging message itself if it appears in the history result.
     // Without this, the model would see the same message twice — once in
-    // "Recent context" and once in "Current message". Adapters typically
+    // as observed context and once as the waking message. Adapters typically
     // return the latest channel/thread messages, so this overlap is the
     // common case, not the edge case.
     const threadMessages =
@@ -6580,6 +6580,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
           continuesChatResponse: batch.length === 0 && live.answeringChat,
           systemReminders: reminders.map((r) => r.text),
           role: liveRole,
+          selfAliases: computeSelfAliases(),
         })
 
         const repairedToolCalls = repairDanglingToolUseBranch(live.session, now())
@@ -7232,7 +7233,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     live.promptQueue.length > 0 || live.pendingSystemReminders.length > 0
 
   // Queued work always wins: the pending observed messages already sit in
-  // contextBuffer and reach that turn as Recent context, so no call is needed.
+  // contextBuffer and reach that turn's conversation, so no call is needed.
   const onDebounceElapsed = (live: LiveSession): void => {
     if (hasQueuedWork(live)) cancelClassifier(live)
     else if (classifierReady(live)) {
@@ -7343,7 +7344,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
       : batch.filter((p) => live.contextBuffer.some((i) => i.externalMessageId === p.event.externalMessageId))
     if (upgraded.length === 0) return log('observed', 'stale', detail)
     // Leave contextBuffer before any await, so a drain starting meanwhile
-    // cannot show these messages both as Recent context and as the request.
+    // cannot show these messages both as observed context and as the request.
     const upgradedIds = new Set<string | undefined>(upgraded.map((p) => p.event.externalMessageId))
     for (let i = live.contextBuffer.length - 1; i >= 0; i--) {
       if (upgradedIds.has(live.contextBuffer[i]!.externalMessageId)) live.contextBuffer.splice(i, 1)
@@ -11895,6 +11896,9 @@ export function composeTurnPrompt(
     systemReminders?: readonly string[]
     now?: Date
     role?: string
+    // Lowercased names the agent answers to; a batch message naming one is
+    // marked as addressed to the agent, like a mention.
+    selfAliases?: readonly string[]
   } = {
     loopGuardActive: false,
   },
@@ -11928,8 +11932,8 @@ export function composeTurnPrompt(
   // `**[SYSTEM MESSAGE — not from a human]**` framing fenced by
   // horizontal rules (`---`) — the loop-guard block below is the
   // canonical example. This is structurally distinct from the H2
-  // sections used for actual conversation content (`## Recent context`,
-  // `## Current message`). Without the fencing, models — especially
+  // section used for actual conversation content (`## Conversation`).
+  // Without the fencing, models — especially
   // persona-rich ones like Kimi — read the heading as a human-authored
   // instruction and reply to it (e.g. "Understood, I'll stop here"). The
   // bracketed marker plus the explicit "Do not acknowledge or reply to
@@ -11995,12 +11999,13 @@ export function composeTurnPrompt(
       '**Do not acknowledge or reply to this notice.**',
       '',
       'You are in a group chat and are woken on every message from anyone you recently',
-      'talked with, so most turns you should stay quiet. The target shifts every message:',
-      'before replying, identify who THIS latest message is aimed at. Reply ONLY if it is',
-      'addressed to you (by name, @-mention, or reply), or clearly continues your own last',
-      'exchange and wants an answer. If it is aimed at someone else — another person or',
-      'another bot — or is chatter not actually waiting on you, reply `NO_REPLY` (or call',
-      '`skip_response`) to stay silent and keep watching. When unsure, prefer silence.',
+      'talked with, so most turns you should stay quiet. People here also talk to each',
+      'other: read the conversation below in order and work out who each new message is',
+      'aimed at. Reply ONLY to a message marked [to you], or one that clearly continues your',
+      'own last exchange and wants an answer from you. A message answering someone else —',
+      'another person or another bot, even the person you were just talking with — or',
+      'chatter not actually waiting on you gets `NO_REPLY` (or call `skip_response`) to',
+      'stay silent and keep watching. When unsure, prefer silence.',
       '',
       '---',
       '',
@@ -12009,11 +12014,10 @@ export function composeTurnPrompt(
   // Wake-request nudge: same SYSTEM MESSAGE convention as the loop guard and
   // group nudge. The trigger is a bare ping (mention with no text of its own),
   // which the model would otherwise answer with "what do you need?" while the
-  // real request sits under "Recent context". This
-  // re-licenses the model to act on that recent conversation. Placed
-  // immediately BEFORE the Recent context block, and the nudge text points at
-  // that section BY NAME (the "Recent context" section below) rather than by
-  // position, so the reference is unambiguous regardless of render order.
+  // real request sits just before the ping in the conversation. This
+  // re-licenses the model to act on that recent conversation. The nudge points
+  // at the `## Conversation` section BY NAME rather than by position, so the
+  // reference is unambiguous regardless of render order.
   // Cache-neutral (user-turn suffix), and skipped when the loop guard already
   // fired to avoid stacking two notices in one turn.
   if (batch.length === 1 && !state.loopGuardActive && isWakeRequest(observed, batch[0]!, adapter)) {
@@ -12026,61 +12030,96 @@ export function composeTurnPrompt(
       '',
       'You were @-mentioned with little or no text — a "wake up and look" ping, not a',
       'question in itself. It almost always means "respond to what was just said". Look',
-      'at the "Recent context" section below (it shows who sent each message): if a recent',
-      'message wants a response and is relevant to you — whether the pinger sent it or is',
-      'looping you in — treat THAT as the real request and answer it directly rather than',
-      'asking "what do you need?". If several are relevant, address the substantive one(s).',
+      'at the messages before the ping in the "Conversation" section below (it shows who',
+      'sent each message): if a recent message wants a response and is relevant to you —',
+      'whether the pinger sent it or is looping you in — treat THAT as the real request and',
+      'answer it directly rather than asking "what do you need?". If several are relevant,',
+      'address the substantive one(s).',
       'If nothing there actually needs you, a brief "what\'s up?" is fine.',
       '',
       '---',
       '',
     )
   }
-  if (observed.length > 0) {
-    parts.push('## Recent context (for awareness only)')
-    const referent = mentionReferent(observed, batch)
-    for (const o of observed) {
-      parts.push(formatInboundPromptLines(o, adapter, o === referent ? undefined : OBSERVED_MESSAGE_MAX_CHARS))
-    }
-    parts.push('')
-  }
-  // Emit the `## Current message(s)` header whenever the batch is non-empty.
-  // It is batch-gated (a reminder-only wakeup with an empty promptQueue must
-  // not print a header with zero lines under it — persona-rich models read
-  // the dangling header as a message they're failing to see and hallucinate a
-  // reply). It must NOT also be gated on observed context: a turn carrying
-  // only the current message then rendered the batch line bare, or flush under
-  // the `## Recent context` header — mislabeling the
-  // one line the model is supposed to answer as context it should ignore.
-  if (batch.length > 0) {
-    // The `## Current message` header is a WITHIN-turn label, but it also gets
-    // persisted into the transcript — so after many turns the model sees a
-    // chain of turns each headed "addressed to you" and a weak model collapses
-    // that into "only the latest turn exists", denying it can see what the user
-    // said earlier (those turns are in its own message history). This note
-    // re-anchors the header as turn-local. Conditional "if earlier turns
-    // appear" wording so it is not a false premise on turn 1 (a fresh session
-    // has no history). No leading `>` — that is this repo's quote-anchor syntax
-    // and would read as quoted content. Worded to NOT contain the literal
-    // `## Current message` heading — a pinned test asserts its absence on
-    // reminder-only drains, so it must stay batch-gated and substring-free.
+  // Everything new since the last turn renders as ONE conversation, in posting
+  // order: what other people said and the messages that woke the agent sit side
+  // by side, so the model can see who is answering whom. Why the router woke the
+  // agent (sticky credit, classifier) is routing state, not who the speaker
+  // addressed; labelling every waking message "addressed to you" made the agent
+  // treat a multi-person thread as a 1:1 with its last requester and answer
+  // lines people sent to each other. Only explicit address is marked.
+  // The block is omitted when empty: a dangling heading with no lines under it
+  // reads as a message the model is failing to see.
+  const conversation = renderConversation(observed, batch, adapter, state.selfAliases ?? [])
+  if (conversation.length > 0) {
+    // The block also gets persisted into the transcript, and a weak model can
+    // collapse a chain of per-turn blocks into "only the latest turn exists",
+    // denying it can see what was said earlier. This note re-anchors the block
+    // as turn-local. Conditional "if earlier turns appear" wording so it is not
+    // a false premise on turn 1. No leading `>` — that is this repo's
+    // quote-anchor syntax and would read as quoted content.
     parts.push(
       'Note: if earlier turns appear above, they are real conversation history you can use.',
-      "The heading below marks this turn's new message, not the only message that may exist.",
+      'The section below holds only what is new since your last turn, in posting order. [to you] marks a',
+      'message addressed to you directly (DM, mention, reply to you, or your name); unmarked messages may be',
+      'aimed at anyone.',
       '',
+      '## Conversation',
+      ...conversation,
     )
-    parts.push(batch.length === 1 ? '## Current message (addressed to you)' : '## Current messages (addressed to you)')
-    for (const b of batch) {
-      parts.push(formatInboundPromptLines(b, adapter))
-    }
   }
   return parts.join('\n')
 }
 
+// Arrival order is not posting order (an adapter can deliver an older message
+// after a newer one), so timestamped rows are sorted by platform timestamp.
+// Unknown-time rows (the parent-channel boundary, elision markers) stay where
+// they arrived and split the sort into segments, so nothing crosses them: a
+// thread message never lands above the boundary that says the thread starts
+// below. The sort is stable, so ties keep arrival order.
+function renderConversation(
+  observed: readonly ObservedInbound[],
+  batch: readonly QueuedInbound[],
+  adapter: AdapterId,
+  selfAliases: readonly string[],
+): string[] {
+  const referent = mentionReferent(observed, batch)
+  const rows = [
+    ...observed.map((o) => ({
+      ts: o.ts,
+      line: formatInboundPromptLines(o, adapter, {
+        maxTextChars: o === referent ? undefined : OBSERVED_MESSAGE_MAX_CHARS,
+      }),
+    })),
+    ...batch.map((b) => ({
+      ts: b.ts,
+      line: formatInboundPromptLines(b, adapter, {
+        addressed: b.isDm || b.isBotMention || b.replyToBotMessageId !== null || matchesAnyAlias(b.text, selfAliases),
+      }),
+    })),
+  ]
+  const lines: string[] = []
+  let segment: typeof rows = []
+  const flush = (): void => {
+    lines.push(...segment.sort((a, b) => a.ts - b.ts).map((r) => r.line))
+    segment = []
+  }
+  for (const row of rows) {
+    if (row.ts > 0) {
+      segment.push(row)
+      continue
+    }
+    flush()
+    lines.push(row.line)
+  }
+  flush()
+  return lines
+}
+
 // The per-turn memory hook must query on ONLY what the human typed this turn,
 // not the composeTurnPrompt envelope (time anchor, system reminders, and the
-// "## Recent context" block). That envelope dwarfs the actual message, so
-// embedding it lets recent-context drift dominate both retrieval lanes and the
+// observed lines of the `## Conversation` block). That envelope dwarfs the
+// actual message, so embedding it lets recent-context drift dominate both retrieval lanes and the
 // injected memory tracks the scrollback topic instead of the current question.
 // Strip all framing — headings, author attribution, quote anchors — down to raw
 // text, one batch entry per line. A reminder-only drain yields '', which
@@ -12120,11 +12159,12 @@ function formatAuthorLine(
   authorId: string,
   authorName: string,
   authorIsBot: boolean,
+  addressed: boolean,
   text: string,
   maxChars?: number,
   messageId?: string,
 ): string {
-  const tag = authorIsBot ? ' [bot]' : ''
+  const tag = `${authorIsBot ? ' [bot]' : ''}${addressed ? ' [to you]' : ''}`
   const stamp = ts > 0 ? `[${new Date(ts).toISOString()}] ` : ''
   // Defuse the whole composed line, not just the body: a display name is
   // attacker-chosen too, so a forged marker can arrive through either half.
@@ -12166,7 +12206,7 @@ function formatInboundPromptLines(
     classifierWake?: true
   },
   adapter: AdapterId,
-  maxTextChars?: number,
+  options: { maxTextChars?: number; addressed?: boolean } = {},
 ): string {
   const lines = inbound.routingNote !== undefined ? [inbound.routingNote] : []
   if (inbound.patternWake === true) lines.push(ENGAGEMENT_PATTERN_NOTE)
@@ -12180,8 +12220,9 @@ function formatInboundPromptLines(
       inbound.authorId,
       inbound.authorName,
       inbound.authorIsBot,
+      options.addressed === true,
       inbound.text,
-      maxTextChars,
+      options.maxTextChars,
       inbound.externalMessageId,
     ),
   )

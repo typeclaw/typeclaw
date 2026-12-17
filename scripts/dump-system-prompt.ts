@@ -311,8 +311,7 @@ export function dumpTurnPromptWithBreakdown(kind: OriginKind): DumpResult {
     // Anchored on the fence, not the notice's prose: the fence is the invariant
     // every runtime notice carries, so rewording a notice can't break the dump.
     ['Group-chat nudge', '---\n**[SYSTEM MESSAGE — not from a human]**'],
-    ['Recent context', '## Recent context ('],
-    ['Current message', 'Note: if earlier turns appear above, they are real conversation history you can use.'],
+    ['Conversation', 'Note: if earlier turns appear above, they are real conversation history you can use.'],
     ['Memory block (channel headings only)', '# Memory'],
   ])
 }

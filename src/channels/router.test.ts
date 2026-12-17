@@ -3062,7 +3062,7 @@ describe('ChannelRouter engagement and prompt composition', () => {
     await router.route(inbound({ text: 'what time is it?' }))
     await router.__testing!.flushDebounce(KEY)
     expect(sessions[0]!.prompts).toHaveLength(1)
-    expect(sessions[0]!.prompts[0]).toContain('alice <@alice>: what time is it?')
+    expect(sessions[0]!.prompts[0]).toContain('alice <@alice> [to you]: what time is it?')
   })
 
   test('prompt line is prefixed with the platform-side ISO 8601 timestamp from event.ts', async () => {
@@ -3070,7 +3070,7 @@ describe('ChannelRouter engagement and prompt composition', () => {
     const { router, sessions } = makeRouter(dir)
     await router.route(inbound({ text: 'hello there', ts: FIXED_INBOUND_TS }))
     await router.__testing!.flushDebounce(KEY)
-    expect(sessions[0]!.prompts[0]).toContain(`[${FIXED_INBOUND_ISO}] alice <@alice>: hello there`)
+    expect(sessions[0]!.prompts[0]).toContain(`[${FIXED_INBOUND_ISO}] alice <@alice> [to you]: hello there`)
   })
 
   test('prompt line omits the timestamp prefix when ts is unknown (0)', async () => {
@@ -3079,7 +3079,7 @@ describe('ChannelRouter engagement and prompt composition', () => {
     await router.route(inbound({ text: 'hello there', ts: 0 }))
     await router.__testing!.flushDebounce(KEY)
     const line = sessions[0]!.prompts[0]!
-    expect(line).toContain('alice <@alice>: hello there')
+    expect(line).toContain('alice <@alice> [to you]: hello there')
     expect(line).not.toMatch(/\[\d{4}-\d{2}-\d{2}T/)
   })
 
@@ -3100,7 +3100,7 @@ describe('ChannelRouter engagement and prompt composition', () => {
     )
     await router.__testing!.flushDebounce(key)
 
-    expect(sessions[0]!.prompts[0]).toContain('@octocat: @typeey can you review this PR')
+    expect(sessions[0]!.prompts[0]).toContain('@octocat [to you]: @typeey can you review this PR')
     expect(sessions[0]!.prompts[0]).not.toContain('<@12345>')
   })
 
@@ -3131,12 +3131,12 @@ describe('ChannelRouter engagement and prompt composition', () => {
     expect(sessions[0]!.prompts[0]).toContain('are you')
   })
 
-  test('drains observed messages as "Recent context" before engaged messages', async () => {
+  test('drains observed and engaged messages as one conversation, marking only the addressed one', async () => {
     const dir = await tempDir()
     const { router, sessions } = makeRouter(dir)
     // Prime participants with carol so bob's later non-mention message
     // doesn't trigger the solo-human fallback. We need bob's message to
-    // observe so we can verify the Recent context prefix.
+    // observe so we can verify it renders unmarked.
     await router.route(inbound({ isBotMention: true, authorId: 'carol', authorName: 'carol', text: 'hi bot' }))
     await router.__testing!.flushDebounce(KEY)
     sessions[0]!.prompts.length = 0
@@ -3144,11 +3144,9 @@ describe('ChannelRouter engagement and prompt composition', () => {
     await router.route(inbound({ text: 'hey bot' }))
     await router.__testing!.flushDebounce(KEY)
     const prompt = sessions[0]!.prompts[0]!
-    expect(prompt).toContain('Recent context (for awareness only)')
-    expect(prompt).not.toContain('not addressed to you')
+    expect(prompt).toContain('## Conversation')
     expect(prompt).toContain('bob <@bob>: unrelated')
-    expect(prompt).toContain('Current message')
-    expect(prompt).toContain('alice <@alice>: hey bot')
+    expect(prompt).toContain('alice <@alice> [to you]: hey bot')
     expect(prompt.indexOf('unrelated')).toBeLessThan(prompt.indexOf('hey bot'))
   })
 
@@ -3173,8 +3171,8 @@ describe('ChannelRouter engagement and prompt composition', () => {
 
     const prompt = sessions[0]!.prompts[0]!
     expectFencedRuntimeNotice(prompt, 'You were @-mentioned with little or no text')
-    expect(prompt).toContain('rather than\nasking "what do you need?"')
-    // the real question is still visible above under Recent context
+    expect(prompt).toContain('rather than asking "what do you need?"')
+    // the real question is still visible in the conversation before the ping
     expect(prompt).toContain('3분기에 종료한다는 내용을 3분기에 보내는게 말이 돼?')
   })
 
@@ -3569,21 +3567,19 @@ describe('ChannelRouter engagement and prompt composition', () => {
     expect(turnStartPrompts[0]!).toBe('first line\nsecond line')
   })
 
-  test('engaged turn carries the history-interpretation note above the current-message header', async () => {
-    // Regression: the persisted `## Current message (addressed to you)` header
-    // is turn-local, but a chain of such turns made weak models believe only
-    // the latest turn existed (they denied seeing earlier user messages that
-    // were in their own transcript). The note re-anchors the header. It must
-    // sit ABOVE the header so the model reads it before the addressed line.
+  test('engaged turn carries the history-interpretation note above the conversation header', async () => {
+    // Regression: the persisted per-turn header is turn-local, but a chain of
+    // such turns made weak models believe only the latest turn existed (they
+    // denied seeing earlier user messages that were in their own transcript).
+    // The note re-anchors the header. It must sit ABOVE the header so the model
+    // reads it before the messages.
     const dir = await tempDir()
     const { router, sessions } = makeRouter(dir)
     await router.route(inbound({ text: 'hey bot' }))
     await router.__testing!.flushDebounce(KEY)
     const prompt = sessions[0]!.prompts[0]!
     expect(prompt).toContain('if earlier turns appear above, they are real conversation history')
-    expect(prompt.indexOf('if earlier turns appear above')).toBeLessThan(
-      prompt.indexOf('## Current message (addressed to you)'),
-    )
+    expect(prompt.indexOf('if earlier turns appear above')).toBeLessThan(prompt.indexOf('## Conversation'))
   })
 
   test('empty allow rules + observed-only burst produces no prompt and no crash', async () => {
@@ -14395,6 +14391,92 @@ describe('ChannelRouter peer-bot loop guard', () => {
     expect(lastPrompt).not.toContain('You are in a group chat and are woken on every message')
   })
 
+  type ObservedRow = Parameters<typeof composeTurnPrompt>[0][number]
+  type QueuedRow = Parameters<typeof composeTurnPrompt>[1][number]
+  const observedRow = (authorId: string, ts: number, text: string): ObservedRow => ({
+    externalMessageId: `m${ts}`,
+    text,
+    authorId,
+    authorName: authorId,
+    authorIsBot: false,
+    receivedAt: ts,
+    ts,
+    source: 'observed',
+  })
+  const queuedRow = (ts: number, text: string, over: Partial<QueuedRow> = {}): QueuedRow => ({
+    inputId: `in${ts}`,
+    text,
+    authorId: 'alice',
+    authorName: 'alice',
+    authorIsBot: false,
+    externalMessageId: `m${ts}`,
+    isBotMention: false,
+    replyToBotMessageId: null,
+    isDm: false,
+    receivedAt: ts,
+    ts,
+    ...over,
+  })
+  const conversationTexts = (prompt: string): string[] =>
+    prompt
+      .slice(prompt.indexOf('## Conversation'))
+      .split('\n')
+      .slice(1)
+      .map((l) => l.slice(l.indexOf(': ') + 2))
+
+  test('renders a multi-person thread in posting order and marks only explicit address', () => {
+    // given a thread where the person the agent last answered (alice) is mostly
+    // talking to the others: her sticky follow-ups wake the agent, the others'
+    // lines are only observed, and one line names the agent by alias
+    const observed = observedRow
+    const queued = queuedRow
+
+    // when the turn drains alice's batch alongside what the others said in between
+    const prompt = composeTurnPrompt(
+      [observed('bob', 2000, '도입부에 요약을 넣으면 어때요'), observed('carol', 4000, 'ㅇㅇ 동의')],
+      [
+        queued(1000, '이건 초안이에요'),
+        queued(3000, '요약은 이미 끝에 있어요'),
+        queued(5000, '토토야 너는 어때?'),
+        queued(6000, 'and you, what do you think?', { replyToBotMessageId: 'bot-1' }),
+      ],
+      { adapter: 'slack-bot', loopGuardActive: false, groupChatNudge: true, selfAliases: ['토토'] },
+    )
+
+    // then every line sits in posting order under one block, and only the
+    // alias line and the reply to the agent are marked as addressed
+    const block = prompt.slice(prompt.indexOf('## Conversation')).split('\n').slice(1)
+    expect(block.map((l) => l.slice(l.indexOf('Z] ') + 3))).toEqual([
+      'alice <@alice>: 이건 초안이에요',
+      'bob <@bob>: 도입부에 요약을 넣으면 어때요',
+      'alice <@alice>: 요약은 이미 끝에 있어요',
+      'carol <@carol>: ㅇㅇ 동의',
+      'alice <@alice> [to you]: 토토야 너는 어때?',
+      'alice <@alice> [to you]: and you, what do you think?',
+    ])
+    expect(prompt).not.toContain('addressed to you)')
+  })
+
+  test('sorts out-of-order arrivals by posting time without crossing an unknown-time boundary', () => {
+    // given observed rows that arrived newest-first, and a fresh thread whose
+    // parent-channel prelude holds a post newer than the waking thread message
+    const outOfOrder = composeTurnPrompt(
+      [observedRow('bob', 3000, '답변'), observedRow('carol', 1000, '질문')],
+      [queuedRow(2000, '중간')],
+      { loopGuardActive: false },
+    )
+    const boundary: ObservedRow = { ...observedRow('system', 0, '[thread starts below]'), authorIsBot: true }
+    const threaded = composeTurnPrompt(
+      [observedRow('bob', 5000, 'parent post'), boundary],
+      [queuedRow(2000, 'thread wake', { isBotMention: true })],
+      { loopGuardActive: false },
+    )
+
+    // then rows read in posting order, and the boundary still separates parent from thread
+    expect(conversationTexts(outOfOrder)).toEqual(['질문', '중간', '답변'])
+    expect(conversationTexts(threaded)).toEqual(['parent post', '[thread starts below]', 'thread wake'])
+  })
+
   test('a reminder-only turn carries neither silence notice, even in a looping multi-human group', () => {
     // given a subagent completion waking a group session whose loop guard is active
     const reminder = '<system-reminder>\nSubagent `operator` (bg_1) completed.\n</system-reminder>'
@@ -14673,7 +14755,7 @@ describe('ChannelRouter peer-bot loop guard', () => {
     await router.__testing!.flushDebounce(KEY)
 
     // then
-    expect(sessions[0]!.prompts[0]).toContain('PeerBot <@peer1> [bot]: hi from a bot')
+    expect(sessions[0]!.prompts[0]).toContain('PeerBot <@peer1> [bot] [to you]: hi from a bot')
   })
 
   test('human author lines are NOT tagged with [bot]', async () => {
@@ -14686,7 +14768,7 @@ describe('ChannelRouter peer-bot loop guard', () => {
     await router.__testing!.flushDebounce(KEY)
 
     // then
-    expect(sessions[0]!.prompts[0]).toContain('alice <@alice>: hi from alice')
+    expect(sessions[0]!.prompts[0]).toContain('alice <@alice> [to you]: hi from alice')
     expect(sessions[0]!.prompts[0]).not.toContain('[bot]')
   })
 
@@ -15225,7 +15307,7 @@ describe('ChannelRouter cold-start prefetch', () => {
 
     // then: the empty replacement session still sees the thread's earlier messages
     const prompt = sessions[0]!.prompts[0]!
-    expect(prompt).toContain('## Recent context')
+    expect(prompt).toContain('## Conversation')
     expect(prompt).toContain('송장번호 JJD-0001 추적해줘')
   })
 
@@ -15267,14 +15349,13 @@ describe('ChannelRouter cold-start prefetch', () => {
     await router.route(inbound({ thread: 't-A', externalMessageId: 'engage1', text: 'hey bot' }))
     await router.__testing!.flushDebounce(THREAD_KEY)
 
-    // then: the composed prompt includes prefetched messages under "Recent context"
+    // then: the composed prompt includes prefetched messages ahead of the engaging one
     expect(sessions[0]!.prompts).toHaveLength(1)
     const prompt = sessions[0]!.prompts[0]!
-    expect(prompt).toContain('## Recent context')
+    expect(prompt).toContain('## Conversation')
     expect(prompt).toContain('thread-opener')
     expect(prompt).toContain('recent')
-    expect(prompt).toContain('## Current message')
-    expect(prompt).toContain('hey bot')
+    expect(prompt.indexOf('thread-opener')).toBeLessThan(prompt.indexOf('[to you]: hey bot'))
   })
 
   test('a fresh thread rooted at the triggering message seeds from the channel tail', async () => {
@@ -15307,7 +15388,7 @@ describe('ChannelRouter cold-start prefetch', () => {
     // then: the channel post is in recent context and the trigger is not duplicated
     expect(requests).toEqual(['root', null])
     const prompt = sessions[0]!.prompts[0]!
-    expect(prompt).toContain('## Recent context')
+    expect(prompt).toContain('## Conversation')
     expect(prompt).toContain('팔로워 10만 달성')
     expect(prompt.split('축하해줘')).toHaveLength(2)
   })
@@ -15868,7 +15949,7 @@ describe('ChannelRouter cold-start prefetch', () => {
     await router.__testing!.flushDebounce(KEY)
 
     const prompt = sessions[0]!.prompts[0]!
-    expect(prompt).toContain('## Recent context')
+    expect(prompt).toContain('## Conversation')
     expect(prompt).toContain('channel-msg-1')
     expect(prompt).toContain('channel-msg-2')
   })
@@ -18095,13 +18176,12 @@ describe('ChannelRouter injectSubagentCompletionReminder', () => {
     expect(combined.indexOf('<system-reminder>')).toBeLessThan(combined.indexOf('follow up'))
   })
 
-  test('reminder-only drain with non-empty contextBuffer never emits an EMPTY `## Current message` header', async () => {
+  test('reminder-only drain with non-empty contextBuffer marks no message as addressed', async () => {
     // Regression: when a reminder woke drain() with an empty promptQueue
-    // and a non-empty contextBuffer, composeTurnPrompt used to print
-    // `## Current message (addressed to you)` with zero lines under it.
-    // Persona-rich models read the dangling header as proof there was a
-    // new user message they were failing to see and hallucinated content
-    // to reply to. The header is now batch-gated.
+    // and a non-empty contextBuffer, composeTurnPrompt used to print an
+    // addressed-message header with zero lines under it. Persona-rich models
+    // read it as proof there was a new user message they were failing to see
+    // and hallucinated content to reply to.
     const dir = await tempDir()
     const { router, sessions } = makeRouter(dir)
 
@@ -18123,18 +18203,13 @@ describe('ChannelRouter injectSubagentCompletionReminder', () => {
     })
     await waitFor(() => sessions[0]!.prompts.length > promptsBeforeReminder)
 
-    // then: the reminder prompt carries the reminder + observed context,
-    // but the `## Current message` header is absent because there is no
-    // queued inbound to live under it
+    // then: the reminder prompt carries the reminder + observed context, and
+    // nothing is marked as addressed because no queued inbound woke the turn
     const reminderPrompt = sessions[0]!.prompts[sessions[0]!.prompts.length - 1] ?? ''
     expect(reminderPrompt).toContain('<system-reminder>')
     expect(reminderPrompt).toContain('bg_empty_current')
-    expect(reminderPrompt).toContain('## Recent context')
-    expect(reminderPrompt).toContain('side chatter')
-    expect(reminderPrompt).not.toContain('## Current message')
-    // The history-interpretation note is batch-gated like the header: a
-    // reminder-only drain has an empty promptQueue, so it must stay absent.
-    expect(reminderPrompt).not.toContain('if earlier turns appear above')
+    expect(reminderPrompt).toContain('bob <@bob>: side chatter')
+    expect(reminderPrompt).not.toContain('[to you]:')
   })
 
   test('referenceContext renders quote lines above the current author line and truncates at render time', async () => {
@@ -18160,7 +18235,7 @@ describe('ChannelRouter injectSubagentCompletionReminder', () => {
     expect(prompt).toContain(`> <@bob>: ${'x'.repeat(QUOTED_REPLY_EXCERPT_MAX_CHARS - 1)}…`)
     expect(prompt).not.toContain('tail')
     expect(prompt).toContain('> <@carol>: linked context')
-    expect(prompt.indexOf('> <@bob>:')).toBeLessThan(prompt.indexOf(`alice <@alice>: actual reply`))
+    expect(prompt.indexOf('> <@bob>:')).toBeLessThan(prompt.indexOf(`alice <@alice> [to you]: actual reply`))
   })
 
   test('share-only Slack referenceContext renders even when raw text is empty', async () => {
@@ -18188,8 +18263,8 @@ describe('ChannelRouter injectSubagentCompletionReminder', () => {
 
     const prompt = sessions[0]!.prompts[0] ?? ''
     expect(prompt).toContain('> <@UBOB>: shared message body')
-    expect(prompt).toContain('alice <@alice>: ')
-    expect(prompt.indexOf('> <@UBOB>: shared message body')).toBeLessThan(prompt.indexOf('alice <@alice>: '))
+    expect(prompt).toContain('alice <@alice> [to you]: ')
+    expect(prompt.indexOf('> <@UBOB>: shared message body')).toBeLessThan(prompt.indexOf('alice <@alice> [to you]: '))
   })
 
   test("reminder lookup skips destroyed sessions (channels GC'd while subagent was running drops the reminder)", async () => {
@@ -27960,7 +28035,8 @@ describe('engagement classifier upgrade', () => {
     expect(room.calls).toHaveLength(0)
     expect(room.sessions[0]!.prompts).toHaveLength(1)
     const prompt = room.sessions[0]!.prompts[0]!
-    expect(prompt).toContain('Recent context (for awareness only)')
+    expect(prompt).toContain(`bob <@bob>: ${STATUS}`)
+    expect(prompt).not.toContain(ENGAGEMENT_CLASSIFIER_NOTE)
     expect(prompt.indexOf(STATUS)).toBeLessThan(prompt.indexOf('status please'))
   })
 
@@ -27980,7 +28056,8 @@ describe('engagement classifier upgrade', () => {
 
     // then only the mention runs a turn, with the status as context
     expect(room.sessions[0]!.prompts).toHaveLength(1)
-    expect(room.sessions[0]!.prompts[0]!).toContain('Recent context (for awareness only)')
+    expect(room.sessions[0]!.prompts[0]!).toContain(`bob <@bob>: ${STATUS}`)
+    expect(room.sessions[0]!.prompts[0]!).not.toContain(ENGAGEMENT_CLASSIFIER_NOTE)
     expect(room.logs.some((l) => l.includes('classifier outcome=observed reason=stale'))).toBe(true)
   })
 
@@ -28013,11 +28090,12 @@ describe('engagement classifier upgrade', () => {
     for (let i = 0; i < 11; i++) await room.router.route(unaddressed({ text: `burst-${i}-end` }))
     await room.router.__testing!.flushDebounce(KEY)
 
-    const prompt = room.sessions[0]!.prompts[0]!
-    const current = prompt.indexOf('Current message')
-    expect(prompt.indexOf('burst-0-end')).toBeLessThan(current)
-    expect(prompt.indexOf('burst-1-end')).toBeGreaterThan(current)
-    expect(prompt.indexOf('burst-10-end')).toBeGreaterThan(current)
+    const lines = room.sessions[0]!.prompts[0]!.split('\n')
+    const upgraded = (text: string): boolean =>
+      lines[lines.findIndex((l) => l.endsWith(`: ${text}`)) - 1] === ENGAGEMENT_CLASSIFIER_NOTE
+    expect(upgraded('burst-0-end')).toBe(false)
+    expect(upgraded('burst-1-end')).toBe(true)
+    expect(upgraded('burst-10-end')).toBe(true)
   })
 
   test('an upgrade cancelled by /stop while it waits for the lane stays observed', async () => {
@@ -28056,8 +28134,8 @@ describe('engagement classifier upgrade', () => {
     expect(room.sessions[0]!.prompts).toHaveLength(0)
     await room.router.route(inbound({ authorId: 'carol', authorName: 'carol', text: 'status please' }))
     await room.router.__testing!.flushDebounce(KEY)
-    expect(room.sessions[0]!.prompts.at(-1)!).toContain('Recent context (for awareness only)')
-    expect(room.sessions[0]!.prompts.at(-1)!).toContain(STATUS)
+    expect(room.sessions[0]!.prompts.at(-1)!).toContain(`bob <@bob>: ${STATUS}`)
+    expect(room.sessions[0]!.prompts.at(-1)!).not.toContain(ENGAGEMENT_CLASSIFIER_NOTE)
   })
 
   test('a failed classifier-only turn settles its journal row silently', async () => {

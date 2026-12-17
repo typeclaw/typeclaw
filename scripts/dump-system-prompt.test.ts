@@ -125,8 +125,8 @@ describe('dumpSystemPrompt', () => {
     expect(out).toContain('<current-time>')
     expect(out).toContain('<your-role authority="current-speaker">member</your-role>')
     expect(out).toContain('**[SYSTEM MESSAGE — not from a human]**')
-    expect(out).toContain('## Recent context (for awareness only)')
-    expect(out).toContain('## Current message (addressed to you)')
+    expect(out).toContain('## Conversation')
+    expect(out).toContain('[to you]: ')
     expect(out).toContain('memory_search({ topic:')
     expect(out).not.toContain('<PLACEHOLDER: full memory excerpt')
   })
@@ -157,8 +157,7 @@ describe('dumpSystemPrompt', () => {
       'Time anchor',
       'Role anchor',
       'Group-chat nudge',
-      'Recent context',
-      'Current message',
+      'Conversation',
       'Memory block (channel headings only)',
     ])
   })
@@ -169,6 +168,6 @@ describe('dumpSystemPrompt', () => {
     dumpTurnPromptWithBreakdown('channel')
 
     expect(dumpSystemPrompt('channel')).toBe(before)
-    expect(before).not.toContain('## Recent context (for awareness only)')
+    expect(before).not.toContain('## Conversation')
   })
 })
