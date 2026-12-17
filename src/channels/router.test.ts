@@ -19804,7 +19804,7 @@ describe('ChannelRouter continuation willingness nudge', () => {
     sessions[0]!.onPrompt = async (text) => {
       attempt++
       if (attempt === 1) {
-        await replyTurn(sessions[0]!, router, '시간 골라주시면 확인해볼게요.')
+        await replyTurn(sessions[0]!, router, '지금 바로 확인해볼게요.')
         return
       }
       expect(text).toContain(WILLINGNESS_NUDGE)
@@ -19822,9 +19822,27 @@ describe('ChannelRouter continuation willingness nudge', () => {
     await router.__testing!.flushDebounce(KEY)
 
     expect(sessions[0]!.prompts).toHaveLength(2)
-    expect(sent).toEqual(['시간 골라주시면 확인해볼게요.'])
+    expect(sent).toEqual(['지금 바로 확인해볼게요.'])
     expect(logs.some((m) => /LLM call failed: The server had an error/.test(m))).toBe(true)
     expect(logs.some((m) => /provider_error_notice_suppressed reason=explicit_skip_response/.test(m))).toBe(true)
+  })
+
+  test('does not nudge a reply whose promise waits on the person', async () => {
+    const dir = await tempDir()
+    const logs: string[] = []
+    const { router, sessions } = makeRouter(dir, { logs })
+    router.registerOutbound('discord-bot', async () => ({ ok: true }))
+
+    await router.route(inbound({ text: '렌트카 알아봐줘' }))
+    sessions[0]!.onPrompt = async () => {
+      // given: a terminal reply that offers more work only after the person answers
+      await replyTurn(sessions[0]!, router, '항공편 도착 시간도 알려주면 맞춰서 찾아볼게.')
+    }
+    await router.__testing!.flushDebounce(KEY)
+
+    // then: no reminder-only re-prompt follows
+    expect(sessions[0]!.prompts).toHaveLength(1)
+    expect(logs.some((m) => m.includes('willingness_nudge'))).toBe(false)
   })
 
   test('does not post a fallback for NO_REPLY from a later unrelated reminder after the promised result', async () => {
@@ -20288,6 +20306,30 @@ describe('ChannelRouter channel_send willingness nudge', () => {
     expect(sessions[0]!.prompts).toHaveLength(2)
     expect(sent).toEqual(['확인해볼게요. 먼저 볼게요.', '크레딧 하향 조정으로 하시면 돼요.'])
     expect(logs.some((m) => m.includes('send_willingness_nudge attempt=1'))).toBe(true)
+  })
+
+  test('does NOT nudge when the channel_send ack only offers work that waits on the person', async () => {
+    const dir = await tempDir()
+    const logs: string[] = []
+    const { router, sessions } = makeRouter(dir, { logs })
+    router.registerOutbound('discord-bot', async () => ({ ok: true }))
+
+    await router.route(inbound({ text: '렌트카 알아봐줘' }))
+    sessions[0]!.onPrompt = async () => {
+      // given: an ack whose follow-up depends on the person's answer, then an empty stop
+      await router.send({
+        adapter: 'discord-bot',
+        workspace: 'g1',
+        chat: 'c1',
+        text: '도착 시간 알려주면 맞춰서 찾아볼게.',
+      })
+      endWithFreshEmptyStop(sessions[0]!, 1)
+    }
+    await router.__testing!.flushDebounce(KEY)
+
+    // then: the turn handed back to the person; no reminder-only re-prompt
+    expect(sessions[0]!.prompts).toHaveLength(1)
+    expect(logs.some((m) => m.includes('send_willingness_nudge'))).toBe(false)
   })
 
   test('does NOT nudge when the channel_send delivered a substantive answer before the empty stop', async () => {
@@ -26724,6 +26766,24 @@ describe('ChannelRouter durable background response coverage', () => {
       await rm(f.dir, { recursive: true, force: true })
     })
   }
+
+  test('a reply whose promise waits on the person settles fetched background coverage', async () => {
+    // given: a terminal reply that offers more work only once the person answers
+    const f = await fixture()
+    const ref = await f.accept('answered')
+    f.sessions[0]!.onPrompt = async () => {
+      await f.router.attachBackgroundResultCoverage({ parentSessionId: 'ses_fake_1', taskId: 'answered' })
+      await reply(f.sessions[0]!, f.router, KEY, "Found two candidates. Tell me which one, and I'll set it up.")
+      f.sessions[0]!.setAssistantText('NO_REPLY')
+    }
+    await f.router.route(inbound({ externalMessageId: 'followup' }))
+    await f.router.__testing!.flushDebounce(KEY)
+
+    // then: the turn handed back to the person, so the fetched result counts as delivered
+    expect((await f.store.get(ref.obligationId))?.phase).toBe('closed')
+    expect((await f.store.get(ref.obligationId))?.outcome?.kind).toBe('delivered')
+    await rm(f.dir, { recursive: true, force: true })
+  })
 
   test('consumed completion settles only its task after a healthy terminal reply', async () => {
     const f = await fixture()

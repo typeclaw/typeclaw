@@ -379,3 +379,73 @@ describe('detectContinuationWillingness — negative (casual-register false-posi
     })
   }
 })
+
+describe('detectContinuationWillingness — promises that wait on the person or a later turn', () => {
+  // A promise the speaker cannot act on this turn hands the turn back: a condition the
+  // person must meet, a standing policy, or a question. Each pair keeps the same promise
+  // and moves only the dependency, so a regression in either direction shows up.
+  const waits: readonly string[] = [
+    "Tell me which one, and I'll set it up.",
+    "Once you send the file, I'll check it.",
+    "If you approve, I'll check and I'll fix it.",
+    "From now on I'll check the logs first.",
+    '이름 알려주면 채워 넣을게. 알려주시면 바로 확인할게요.',
+    '수정본 올리시면 다시 확인할게요.',
+    '승인해 주시면 확인하고 바로 처리할게요.',
+    'revise를 실행해 주세요. 그러면 바로 제출할게요.',
+    '링크 보내 주세요. 그때 확인할게요.',
+    '앞으로는 먼저 확인하겠습니다.',
+    '다음 리뷰에서 다시 볼게요.',
+    'review 상태로 두고 미발행으로 둘게요.',
+    '承認いただければ再確認します。',
+    '如果你给我链接，我来确认。',
+    'Si me pasas el enlace, voy a revisar.',
+    'Dès que vous confirmez, je vais vérifier.',
+    'Se você mandar, vou verificar.',
+    'Wenn du es schickst, ich werde prüfen.',
+    'Если пришлёте ссылку, я проверю.',
+    'إذا أرسلت الرابط سأتحقق.',
+    'अगर आप लिंक भेजें तो मैं चेक करूँगा।',
+    'Gönderirseniz kontrol edeceğim.',
+    'Nếu bạn gửi link, tôi sẽ kiểm tra.',
+    'Kalau kamu kirim link, saya akan cek.',
+    "If you send the logs, I'll check them.",
+    "If you can send the file,\nI'll check it.",
+    '로그 파일 공유 부탁드려요. 그럼 바로 확인해볼게요.',
+  ]
+  const actsNow: readonly string[] = [
+    "After reviewing the logs, I'll fix it.",
+    "I'll check if you already have access.",
+    "I'll check the logs now. Which version are you running?",
+    "If you approve, I'll deploy, but I'll check the logs now.",
+    '나머지까지 확인할게요.',
+    '이대로 진행할게요.',
+    '반영해 둘게요.',
+    '좋아, 그럼 바로 확인해볼게.',
+    '정리하면, 지금 바로 배포할게요.',
+    '끝나면 다시 제출할게요.',
+    '승인해 주시면 배포하지만, 로그는 지금 바로 확인할게요.',
+    '承認いただければデプロイしますが、ログはすぐ確認します。',
+    '次のファイルを確認します。',
+    '如果你批准我就部署，但是我马上检查日志。',
+    'Si apruebas lo despliego, pero voy a revisar ahora.',
+    '좋아. 그럼 바로 확인해볼게.',
+    "Not sure if the deploy failed, so I'll check the logs now.",
+    '배포가 실패했는지 모르겠어요. 그래서 바로 확인할게요.',
+    "I'll\ncheck the logs now.",
+    '네, 부탁하신 내용 이해했어요. 그럼 바로 확인해볼게요.',
+    "Not sure if the deploy failed; I'll check the logs now.",
+    '지금 바로 다음 단계로 진행할게요.',
+  ]
+
+  for (const text of waits) {
+    test(`waits: ${JSON.stringify(text)}`, () => {
+      expect(detectContinuationWillingness(text)).toBe(false)
+    })
+  }
+  for (const text of actsNow) {
+    test(`acts now: ${JSON.stringify(text)}`, () => {
+      expect(detectContinuationWillingness(text)).toBe(true)
+    })
+  }
+})
