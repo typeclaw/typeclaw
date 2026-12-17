@@ -14,30 +14,47 @@ export function previewForHint(origin: MinimalSessionOrigin | null, text: string
   return structuralPreview(text)
 }
 
-// `[ISO] <@authorId> (authorName) [bot]: actual text` — the only line carrying
+// `[ISO] name <@authorId> [bot] [to you]: actual text` — the only line carrying
 // human-typed text in a channel turn. The stamp is omitted when ts<=0, so it is
-// optional here; name and bot tag are also optional.
-const AUTHOR_LINE = /^(?:\[[^\]]+\]\s+)?<[^>]+>(?:\s+\([^)]+\))?(?:\s+\[bot\])?:\s*(.*)$/
+// optional here; the name (before the id, or in parentheses after it in older
+// sessions) and the tags are also optional.
+const AUTHOR_LINE = /^(?:\[[^\]]+\]\s+)?(?:[^<\n]*?\s)?<[^>]+>(?:\s+\([^)]+\))?(\s+\[bot\])?(\s+\[to you\])?:\s*(.*)$/
 
-const CURRENT_MESSAGE_HEADER = /^## Current messages? \(addressed to you\)\s*$/
+const CONVERSATION_HEADER = /^## Conversation\s*$/
+// Sessions written before the `## Conversation` block.
+const LEGACY_CURRENT_MESSAGE_HEADER = /^## Current messages? \(addressed to you\)\s*$/
 
-// Channel preview: extract ONLY from the "## Current message(s) (addressed to
-// you)" section — never the "## Recent context" section above it, which is other
-// people's messages the agent was only made aware of. Returns null if no
-// addressed message is found.
+// Channel preview: the first message marked `[to you]` in the `## Conversation`
+// block, else its newest human message (the block also holds other people's
+// chatter, so the first line is not necessarily what woke the agent). Older
+// sessions: the first message under the legacy current-message header, never
+// the context section above it. The legacy header is checked first: an older
+// transcript can carry a `## Conversation` line pasted into message text.
 function channelPreview(text: string): string | null {
   const lines = text.split('\n')
-  const headerIdx = lines.findIndex((l) => CURRENT_MESSAGE_HEADER.test(l))
-  if (headerIdx === -1) return null
-
-  for (let i = headerIdx + 1; i < lines.length; i++) {
+  const legacyIdx = lines.findIndex((l) => LEGACY_CURRENT_MESSAGE_HEADER.test(l))
+  if (legacyIdx !== -1) {
+    for (let i = legacyIdx + 1; i < lines.length; i++) {
+      if (AUTHOR_LINE.test(lines[i]!)) return messageAt(lines, i)
+    }
+    return null
+  }
+  const conversationIdx = lines.findIndex((l) => CONVERSATION_HEADER.test(l))
+  if (conversationIdx === -1) return null
+  let newestHuman: number | undefined
+  for (let i = conversationIdx + 1; i < lines.length; i++) {
     const match = AUTHOR_LINE.exec(lines[i]!)
     if (match === null) continue
-    const payload = collectMessage(match[1] ?? '', lines, i + 1)
-    const trimmed = payload.trim()
-    return trimmed.length > 0 ? trimmed : null
+    if (match[2] !== undefined) return messageAt(lines, i)
+    if (match[1] === undefined) newestHuman = i
   }
-  return null
+  return newestHuman === undefined ? null : messageAt(lines, newestHuman)
+}
+
+function messageAt(lines: string[], index: number): string | null {
+  const first = AUTHOR_LINE.exec(lines[index]!)?.[3] ?? ''
+  const trimmed = collectMessage(first, lines, index + 1).trim()
+  return trimmed.length > 0 ? trimmed : null
 }
 
 // An author line's text plus any continuation lines (a multi-line message

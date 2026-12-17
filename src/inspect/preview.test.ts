@@ -73,6 +73,42 @@ describe('previewForHint', () => {
       expect(previewForHint(channelOrigin, text)).toBeNull()
     })
 
+    test('prefers the message marked as addressed in the conversation block', () => {
+      const text = [
+        TIME,
+        '',
+        '## Conversation',
+        '[2026-06-04T22:00:00Z] alice <@U1>: someone else chatting',
+        '[2026-06-04T22:36:00Z] bob <@U2> [to you]: is staging still down?',
+        '[2026-06-04T22:37:00Z] carol <@U3>: 저도 궁금해요',
+      ].join('\n')
+      expect(previewForHint(channelOrigin, text)).toBe('is staging still down?')
+    })
+
+    test('falls back to the newest human message when nothing is addressed', () => {
+      const text = [
+        '## Conversation',
+        '[2026-06-04T22:00:00Z] alice <@U1>: 처음 메시지',
+        '[2026-06-04T22:01:00Z] bob <@U2>: 그런데 배포는요?',
+        '[2026-06-04T22:02:00Z] Peer <@U9> [bot]: automated status',
+      ].join('\n')
+      expect(previewForHint(channelOrigin, text)).toBe('그런데 배포는요?')
+    })
+
+    test('a conversation heading pasted into an older transcript falls back to the legacy header', () => {
+      const text = [
+        '## Recent context (for awareness only)',
+        '[2026-06-04T22:00:00Z] alice <@U1>: notes follow',
+        '## Conversation',
+        '[2026-06-04T22:10:00Z] carol <@U3>: pasted line',
+        '',
+        '## Current messages (addressed to you)',
+        '[2026-06-04T22:36:00Z] bob <@U2>: 이 문서 요약해줘',
+        '[2026-06-04T22:37:00Z] bob <@U2>: 짧게',
+      ].join('\n')
+      expect(previewForHint(channelOrigin, text)).toBe('이 문서 요약해줘')
+    })
+
     test('tolerates a missing stamp / bot tag', () => {
       const text = ['## Current message (addressed to you)', '<@U2> (bot-name) [bot]: ping'].join('\n')
       expect(previewForHint(channelOrigin, text)).toBe('ping')
