@@ -318,7 +318,10 @@ and roll over only after a longer gap (`SESSION_FRESHNESS_TTL_MS` in
 `src/channels/router.ts`). Conversation continuity outweighs one cold prefix
 resend, whose size is bounded by compaction. The separate 30-minute in-memory
 eviction (`SESSION_IDLE_MS`) rehydrates the same session file on the next inbound
-within that window. Draining turns and running children still prevent rollover,
+within that window. A session that never ran a turn has no transcript on disk, so
+if a restart lands in that window the factory returns an empty session under a new
+id; the router treats that as a cold start and runs history prefetch, so the
+replacement still sees the thread's earlier messages. Draining turns and running children still prevent rollover,
 subject to the stuck-child backstop.
 
 Stale-session rollover, unlike idle eviction, passes coverage through the bounded reload

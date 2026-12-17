@@ -609,6 +609,8 @@ function makeRouter(
     origins?: SessionOrigin[]
     originRefs?: SessionOriginRef[]
     factoryCalls?: SessionFactoryArgs[]
+    // Mimics a persisted transcript that is gone: the factory starts a new id.
+    reopenMisses?: boolean
     transcriptPathFor?: (sessionId: string) => string | undefined
     configuredAliases?: () => readonly string[]
     ensureLiveTimeoutMs?: number
@@ -696,7 +698,7 @@ function makeRouter(
       const fake = new FakeSession()
       options.onSessionCreated?.(fake)
       sessions.push(fake)
-      const sessionId = existingSessionId ?? `ses_fake_${sessions.length}`
+      const sessionId = (options.reopenMisses ? undefined : existingSessionId) ?? `ses_fake_${sessions.length}`
       return {
         session: fake as unknown as AgentSession,
         sessionId,
@@ -15182,6 +15184,67 @@ describe('sliceHeadTail', () => {
 
 describe('ChannelRouter cold-start prefetch', () => {
   const THREAD_KEY: ChannelKey = { adapter: 'discord-bot', workspace: 'g1', chat: 'c1', thread: 't-A' }
+
+  const seedFreshThreadMapping = async (dir: string): Promise<void> => {
+    await mkdir(join(dir, 'channels'), { recursive: true })
+    await writeFileFs(
+      channelsSessionsPath(dir),
+      JSON.stringify({
+        version: 7,
+        sessions: [
+          {
+            ...THREAD_KEY,
+            sessionId: 'ses_unflushed',
+            sessionFile: 'unflushed.jsonl',
+            lastInboundAt: 1000,
+            participants: [],
+          },
+        ],
+      }),
+    )
+  }
+
+  test('a fresh mapping whose transcript cannot be reopened seeds thread history like a cold start', async () => {
+    // given: a fresh thread mapping (a rollover session restarted before its first turn) whose file is gone
+    const dir = await tempDir()
+    await seedFreshThreadMapping(dir)
+    const { router, sessions } = makeRouter(dir, { reopenMisses: true })
+    router.registerHistory('discord-bot', async () => ({
+      ok: true,
+      messages: [
+        historyMessage({ externalMessageId: 'opener', text: '송장번호 JJD-0001 추적해줘', authorName: 'Alice' }),
+      ],
+    }))
+
+    // when: the follow-up arrives in the same thread
+    await router.route(inbound({ thread: 't-A', externalMessageId: 'follow', text: '다시 걸어봐' }))
+    await router.__testing!.flushDebounce(THREAD_KEY)
+
+    // then: the empty replacement session still sees the thread's earlier messages
+    const prompt = sessions[0]!.prompts[0]!
+    expect(prompt).toContain('## Recent context')
+    expect(prompt).toContain('송장번호 JJD-0001 추적해줘')
+  })
+
+  test('a mapping that reopens its transcript does not prefetch history', async () => {
+    // given: the same fresh mapping, but the factory reopens the recorded session
+    const dir = await tempDir()
+    await seedFreshThreadMapping(dir)
+    const { router, sessions } = makeRouter(dir)
+    let historyReads = 0
+    router.registerHistory('discord-bot', async () => {
+      historyReads++
+      return { ok: true, messages: [historyMessage({ externalMessageId: 'opener', text: 'opener' })] }
+    })
+
+    // when: a follow-up arrives
+    await router.route(inbound({ thread: 't-A', externalMessageId: 'follow', text: 'again' }))
+    await router.__testing!.flushDebounce(THREAD_KEY)
+
+    // then: the reopened transcript already carries the history, so none is fetched
+    expect(historyReads).toBe(0)
+    expect(sessions[0]!.prompts[0]!).not.toContain('## Recent context')
+  })
 
   test('prefetches thread history into contextBuffer on a brand-new thread session', async () => {
     // given: a thread cold start with default windows (head=3, tail=10)
