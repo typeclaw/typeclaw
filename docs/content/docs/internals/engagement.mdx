@@ -175,6 +175,16 @@ A second, milder runtime notice rides the **same** fenced `**[SYSTEM MESSAGE —
 
 This nudge is **load-bearing**, not a backstop. Because sticky now engages every group follow-up (rule #2 is content-blind), the nudge is the **only** thing that keeps the bot from answering chatter in a busy room — the gate gets the bot into the turn; the model decides whether to speak. Removing the nudge would reintroduce group spam. `isMultiHumanGroup` is the single definition shared by `route()` (to set `live.multiHumanGroup`) and the nudge gate, so they never disagree.
 
+## Which replies count as a continuation promise
+
+`detectContinuationWillingness` (`src/channels/continuation-willingness.ts`) decides both the willingness reminder and whether a reply leaves background or inbound work outstanding (`promisesUnfinishedWork`), so the two always agree. It matches self-directed future intent in 15 languages, then keeps a match only when the speaker can act on it this turn. Each matched promise is judged on its own, against the text before it in its sentence. A promise is dropped when that text contains:
+
+- a condition someone else must meet ("tell me which one, and I'll set it up", "알려주시면 확인할게요", "承認いただければ再確認します"). Temporal words count only with a non-speaker subject, so "after reviewing the logs, I'll fix it" still counts, and a condition on the speaker's own finishing step ("끝나면", "once I'm done") is ignored;
+- a later-turn horizon ("from now on", "앞으로", "다음 리뷰에서");
+- an anaphor such as "그러면" or "그때", when an earlier sentence in the same reply asks the person for something or states a condition.
+
+A condition carries over to every promise after it in its sentence until a contrast or result clause ("but", "so", "하지만", "-지만", "그래서", "ますが", "但是") opens an independent clause. A promise inside a question sentence does not count either. Conditions written after the promise are not checked, because "I'll check if you already have access" is immediate work.
+
 ## Continuation promises while a child runs
 
 After a terminal `channel_reply` promises more work without `continue_after_reply: true`, the router normally queues one willingness reminder. An explicit `NO_REPLY` on that reminder triggers empty-turn recovery. Both decisions check for a running background child anywhere in the session, including one started before a later queued user message: the child's completion reminder owns the deferred result, so the router neither re-nudges its status reply nor posts a false stuck-reply warning.

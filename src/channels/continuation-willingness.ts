@@ -8,7 +8,9 @@
 //
 // Design bias: PREFER FALSE NEGATIVES. A miss leaves the status quo (turn ends,
 // recoverable by a later user message); a false positive costs one wasted
-// reminder-only turn that the model ends with NO_REPLY. So the phrase tables are
+// reminder-only turn, which in production the model almost always closes with
+// skip_response. Promises that wait on the person are filtered after matching
+// (promiseIsActionable below). So the phrase tables are
 // deliberately narrow — only self-directed FUTURE intent to act THIS turn, never
 // descriptive ("I checked and it's fine") or other-directed ("you can continue")
 // usage. This is a HINT, not a control-flow authority: the abort still fires
@@ -744,6 +746,176 @@ const JA_VOLITIONAL = /します(?![か？?])|してみます(?![か？?])/
 // Long negation -지 않을게요 needs no entry: 않을게 is not one of the stems.
 const KO_NEGATED_VOLITIONAL = /(?<![가-힣])(?:안|못)(?:\s+[가-힣]{0,6})?(?:(?:할|볼|둘|놓을|드릴)게|(?:하|보|두|놓)겠)/g
 
+// A matched promise only earns the nudge when the speaker can act on it now. Production
+// replay showed the phrase tables alone flagging mostly replies that hand the turn
+// back: offers that wait on the person ("이름 알려주면 채워 넣을게", "Tell me which one,
+// and I'll set it up", "承認いただければ再確認します"), standing policies ("앞으로는 먼저
+// 확인하겠습니다", "from now on…"), and question sentences. So every promise span the
+// tables match is judged on its own, against the text before it in its sentence.
+//
+// Dependency markers name a condition someone ELSE must meet. Temporal words alone do
+// not qualify: "After reviewing the logs, I'll fix it" is work the speaker can do now,
+// so once/when/until/after count only with a non-speaker subject. Every marker uses a
+// Unicode word boundary (JS \b is ASCII-only and misses "se você").
+const UNICODE_BOUNDARY = String.raw`(?:(?<![\p{L}\p{N}'])(?=[\p{L}\p{N}])|(?<=[\p{L}\p{N}])(?![\p{L}\p{N}]))`
+const unicodeWords = (pattern: RegExp, flags = 'u'): RegExp =>
+  new RegExp(pattern.source.replaceAll('\\b', UNICODE_BOUNDARY), flags)
+
+const DEPENDENCY_MARKERS: readonly RegExp[] = [
+  /\b(?:if|unless)\b/,
+  /\b(?:once|when|whenever|as soon as|until|after)\s+(?:you|u|they|he|she|it|that|this|the|your|their|someone)\b/,
+  /\b(?:let me know|tell me|send (?:me|it|us|over)|share (?:it|the|your)|paste|reply with)\b/,
+  /\b(?:si|en cuanto|una vez que|cuando (?:me|tengas|tenga|tengan|lo|la))\b/,
+  /\b(?:s'il|s'ils|dès que|une fois que|quand (?:vous|tu|il|elle))\b/,
+  // IT/PT "se" is also a reflexive pronoun, so it counts only with a listener or request continuation.
+  /\b(?:se (?:mi|me|ci|vuoi|volete|puoi|può|potete|mandi|invii|confermi|hai|avete|você|vocês|tiver|puder|quiser)|quando (?:mi|você|vocês|me)|appena (?:mi|mandi)|assim que (?:você|vocês|me))\b/,
+  /\b(?:wenn|falls|sobald)\b(?!\s+ich\b)/,
+  /(?:если|как только (?:вы|ты)|когда (?:вы|ты))/,
+  /(?:إذا|لو |عندما ت)/,
+  /(?:अगर|यदि|जब आप)/,
+  /(?:\beğer\b|[a-zçğıöşü](?:sanız|seniz)\b)/,
+  /(?:nếu|khi (?:bạn|anh|chị|em)|sau khi (?:bạn|anh|chị|em))/,
+  /\b(?:kalau|kalo|jika|apabila|setelah (?:anda|kamu|bapak|ibu)|begitu (?:anda|kamu))\b/,
+  /(?:如果|要是|的话|一旦|等你|等您)/,
+  /(?:いただけ(?:れば|たら)|頂け(?:れば|たら)|くだされば|くれれば|くれたら|もらえれば|もらえたら|できれば|次第)/,
+].map((pattern) => unicodeWords(pattern))
+
+// Korean marks the conditional with the -(으)면 verb ending, which takes any subject
+// ("수정본 올리면", "푸시하면", "네 하면"), so it is matched generically. Three closed
+// classes share the 면 shape without a condition: one-syllable Sino-Korean 面 nouns
+// (화면, 측면, 반면), metalinguistic frames ("정리하면" = "to sum up"), and 아니면 ("or").
+// 그러면/그렇다면 are anaphors, handled by KO_ANAPHOR below.
+const KO_CONDITIONAL = /([가-힣]+)면(?=[\s,]|$)/g
+const KO_MYEON_NOUN_STEMS = new Set([
+  '화',
+  '측',
+  '반',
+  '전',
+  '표',
+  '정',
+  '방',
+  '내',
+  '외',
+  '대',
+  '수',
+  '국',
+  '단',
+  '평',
+  '지',
+  '장',
+  '라',
+  '도',
+  '서',
+  '양',
+  '앞',
+  '뒷',
+  '이',
+])
+const KO_NON_CONDITIONAL_MYEON = /(?:정리하|요약하|종합하|말하|말씀드리|따지|비교하|아니|그러|그렇다)면$/
+
+// "Then / at that time" pointing back at a request or condition the same reply stated
+// earlier ("…실행해 주세요. 그러면 바로 제출할게요"). Without one it points at the person's
+// own message, which is already satisfied ("좋아. 그럼 바로 확인해볼게").
+const KO_ANAPHOR = /(?:^|\s)(?:그때|그 때|그러면|그럼|그렇다면)(?=[\s,]|$)/
+const KO_REQUEST = /(?:주세요|주십시오|주시겠어요|줘요|줘|부탁(?:드려요|드립니다|드릴게요|해요|합니다|해))/
+
+// A condition on the speaker's own finishing step is not a dependency on anyone else.
+const SELF_COMPLETION =
+  /(?:끝나|마치|끝내|완료되|다 되)면|once (?:i'm|i am|it's) done|when (?:i'm|i am) done|終わったら|完了したら|做完|完成后/g
+
+// The promise is about later turns, not this one.
+const LATER_HORIZON = unicodeWords(
+  /(?:앞으로|이제부터|다음(?:엔|에는|번에)|다음\s+[가-힣]+(?:에서|에|때)|이후(?:에는|로는|부터)|from now on|going forward|\bnext (?:time|run|review|round|cycle)\b|\b(?:in|at|during|on) the next\b|in (?:the )?future|今後|次回|以后|今后|下次|下一次|a partir de ahora|la próxima vez|désormais|à l'avenir|la prochaine fois|d'ora in poi|la prossima volta|daqui (?:para|pra) frente|da próxima vez|ab jetzt|künftig|nächstes mal|впредь|в следующий раз|من الآن فصاعدا|आगे से|bundan sonra|từ giờ|lần sau|ke depannya|lain kali)/,
+)
+
+// A condition governs the promises that follow it in its sentence ("If you approve,
+// I'll check and I'll fix it") until a contrast or a result clause opens an independent
+// clause ("…, but I'll check the logs now", "Not sure if it failed, so I'll check now").
+// Japanese and Korean also contrast with a clause-final conjunctive (ますが, けど,
+// -지만). ただ is left out: it is a substring of いただければ.
+const CLAUSE_BREAK = unicodeWords(
+  /(?:\b(?:but|however|meanwhile|whereas|so|therefore|donc|quindi|então|portanto|deshalb|daher|поэтому|bu yüzden|vì vậy|nên|jadi|maka|इसलिए|لذلك|그래서|따라서|だから|なので|所以|因此|pero|sin embargo|mais|cependant|ma|però|tuttavia|mas|porém|aber|jedoch|но|однако|ama|fakat|ancak|nhưng|tuy nhiên|tapi|namun|लेकिन|पर)\b|다만|하지만|그런데|근데|그렇지만|반면|지만(?=[\s,])|でも|しかし|(?:ます|です|ました|でした)が|けれども|けれど|けど|但是|不过|可是|لكن|ولكن)/,
+  'gu',
+)
+
+// A promise inside a question waits on the answer.
+const QUESTION_END = /(?:[?？؟]|까요|나요|을까|할까|볼까|인가요|でしょうか|吗|呢)\s*$/
+
+// Korean 두다/놓다 written as a separate word after a particle is the main verb
+// "leave/put" ("review에 둘게요" = "I'll leave it in review"), not the auxiliary of
+// "반영해 둘게요". The auxiliary follows the -아/-어 connective, whose last syllable has
+// no final consonant and one of the vowels ㅏ ㅓ ㅐ ㅕ ㅘ ㅝ. Attached spellings are the
+// auxiliary by orthography.
+const KO_LEAVE_VERB = /^(?:둘게|두겠|놓을게|놓겠)/
+const CONNECTIVE_VOWELS = new Set([0, 1, 4, 6, 9, 14])
+const HANGUL_BASE = 0xac00
+function endsInConnective(syllable: string): boolean {
+  const code = syllable.charCodeAt(0) - HANGUL_BASE
+  if (code < 0 || code > 11171 || code % 28 !== 0) return false
+  return CONNECTIVE_VOWELS.has(Math.floor(code / 28) % 21)
+}
+
+const MORPHEME_SPANS = MORPHEME_PATTERNS.map((pattern) => new RegExp(pattern.source, pattern.flags + 'g'))
+const JA_VOLITIONAL_SPANS = new RegExp(JA_VOLITIONAL.source, 'g')
+
+const blank = (text: string, pattern: RegExp): string => text.replace(pattern, (match) => ' '.repeat(match.length))
+
+// Start offsets of every promise the tables match in one sentence. Negated and idiom
+// spans are blanked to equal-length whitespace so offsets stay aligned.
+function promiseStarts(sentence: string): number[] {
+  const starts: number[] = []
+  for (const phrase of ALL_PHRASES) {
+    for (let at = sentence.indexOf(phrase); at >= 0; at = sentence.indexOf(phrase, at + 1)) starts.push(at)
+  }
+  const affirmed = blank(sentence, KO_NEGATED_VOLITIONAL)
+  for (const pattern of MORPHEME_SPANS) for (const match of affirmed.matchAll(pattern)) starts.push(match.index)
+  for (const match of blank(affirmed, JA_VOLITIONAL_IDIOMS).matchAll(JA_VOLITIONAL_SPANS)) starts.push(match.index)
+  return starts
+}
+
+function koreanConditional(text: string): boolean {
+  for (const [, stem] of text.matchAll(KO_CONDITIONAL)) {
+    if (stem!.length === 1 && KO_MYEON_NOUN_STEMS.has(stem!)) continue
+    if (KO_NON_CONDITIONAL_MYEON.test(stem + '면')) continue
+    return true
+  }
+  return false
+}
+
+function asksPerson(sentence: string): boolean {
+  return (
+    KO_REQUEST.test(sentence) ||
+    koreanConditional(sentence) ||
+    DEPENDENCY_MARKERS.some((marker) => marker.test(sentence))
+  )
+}
+
+function promiseIsActionable(sentence: string, priorAsksPerson: boolean, start: number): boolean {
+  const leading = sentence.slice(0, start)
+  const leftWord = /([가-힣])\s+$/.exec(leading)
+  if (leftWord && KO_LEAVE_VERB.test(sentence.slice(start)) && !endsInConnective(leftWord[1]!)) return false
+  let clauseStart = 0
+  for (const match of leading.matchAll(CLAUSE_BREAK)) clauseStart = match.index + match[0].length
+  const before = leading.slice(clauseStart).replace(/when it comes to/g, ' ')
+  if (LATER_HORIZON.test(before)) return false
+  const conditions = before.replace(SELF_COMPLETION, ' ')
+  if (DEPENDENCY_MARKERS.some((marker) => marker.test(conditions))) return false
+  if (koreanConditional(conditions)) return false
+  return !(priorAsksPerson && KO_ANAPHOR.test(conditions))
+}
+
+// Sentences end at terminal punctuation or a semicolon (Latin "." only before whitespace, so 1.5
+// and file.ts stay whole), a blank line, or a list item. A single line break is a soft
+// wrap, so it reads as a space.
+function splitSentences(text: string): string[] {
+  return text
+    .toLowerCase()
+    .split(/\n\s*\n|\n(?=\s*(?:[-*•]|\d+[.)])\s)/)
+    .flatMap((block) => block.replace(/[`*_~]/g, ' ').split(/(?<=[.!?;])\s+|(?<=[。！？؟।；])\s*/))
+    .map((sentence) => sentence.replace(/\s+/g, ' ').trim())
+    .filter(Boolean)
+}
+
 // Reply texts shorter than this are almost always a complete final answer
 // ("네", "ok", "done") where a partial match would be noise. The shortest
 // legitimate intent phrases ("on it now", "확인할게요") clear this floor.
@@ -751,10 +923,13 @@ const MIN_LENGTH = 4
 
 export function detectContinuationWillingness(text: string): boolean {
   if (text.length < MIN_LENGTH) return false
-  const normalized = normalize(text)
-  if (normalized.length < MIN_LENGTH) return false
-  if (ALL_PHRASES.some((phrase) => normalized.includes(phrase))) return true
-  const affirmed = normalized.replace(KO_NEGATED_VOLITIONAL, ' ')
-  if (MORPHEME_PATTERNS.some((pattern) => pattern.test(affirmed))) return true
-  return JA_VOLITIONAL.test(affirmed.replace(JA_VOLITIONAL_IDIOMS, ''))
+  if (normalize(text).length < MIN_LENGTH) return false
+  const sentences = splitSentences(text)
+  return sentences.some(
+    (sentence, index) =>
+      !QUESTION_END.test(sentence) &&
+      promiseStarts(sentence).some((start) =>
+        promiseIsActionable(sentence, sentences.slice(0, index).some(asksPerson), start),
+      ),
+  )
 }
