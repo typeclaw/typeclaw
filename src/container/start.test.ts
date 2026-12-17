@@ -124,7 +124,7 @@ afterEach(async () => {
 // `writePackageJsonPreMigration` instead.
 async function writePackageJson(dir: string, deps: Record<string, string>): Promise<void> {
   const dependencies = {
-    'typeclaw-gws-multi-account': '^0.6.1',
+    'typeclaw-gws-multi-account': '^0.7.0',
     ...deps,
   }
   const pkg = {
@@ -133,7 +133,7 @@ async function writePackageJson(dir: string, deps: Record<string, string>): Prom
     type: 'module',
     workspaces: ['packages/*'],
     dependencies,
-    typeclaw: { managedPlugins: { 'typeclaw-gws-multi-account': '^0.6.1' } },
+    typeclaw: { managedPlugins: { 'typeclaw-gws-multi-account': '^0.7.0' } },
   }
   await writeFile(join(dir, 'package.json'), `${JSON.stringify(pkg, null, 2)}\n`)
   await mkdir(join(dir, 'packages'), { recursive: true })
@@ -146,10 +146,10 @@ async function writePackageJsonPreMigration(dir: string, deps: Record<string, st
     private: true,
     type: 'module',
     dependencies: {
-      'typeclaw-gws-multi-account': '^0.6.1',
+      'typeclaw-gws-multi-account': '^0.7.0',
       ...deps,
     },
-    typeclaw: { managedPlugins: { 'typeclaw-gws-multi-account': '^0.6.1' } },
+    typeclaw: { managedPlugins: { 'typeclaw-gws-multi-account': '^0.7.0' } },
   }
   await writeFile(join(dir, 'package.json'), `${JSON.stringify(pkg, null, 2)}\n`)
 }
@@ -4818,8 +4818,8 @@ process.exit(0)`,
       dependencies: Record<string, string>
       typeclaw?: { managedPlugins?: Record<string, string> }
     }
-    expect(written.dependencies['typeclaw-gws-multi-account']).toBe('^0.6.1')
-    expect(written.typeclaw?.managedPlugins?.['typeclaw-gws-multi-account']).toBe('^0.6.1')
+    expect(written.dependencies['typeclaw-gws-multi-account']).toBe('^0.7.0')
+    expect(written.typeclaw?.managedPlugins?.['typeclaw-gws-multi-account']).toBe('^0.7.0')
   })
 
   test('explicit GWS plugin config overrides the bundled default version', async () => {
