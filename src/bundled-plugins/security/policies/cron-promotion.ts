@@ -469,6 +469,7 @@ function buildBlockReason(tool: string, targetPath: string, findings: readonly C
           'To schedule the job yourself, stamp it with `scheduledByRole` set to your own role (your `<your-role>` tag) or lower and retry; that write passes without any acknowledgement.',
         ]
       : []),
+    'If the request is to keep checking something until it needs attention and no exact cadence was asked for, the `watch` tool can follow it up at your own role without editing cron.json, when your role has `watch.create`; a watch probes right away and then at most hourly. For an explicit cadence, stamp a new job with your own role instead.',
     'This cannot be acknowledged away from an under-privileged session. The operator must make the change from a session that already resolves to a role at least as high as the cron job — TUI (owner), or a role granted `security.bypass.medium` — or claim the role out-of-band via `typeclaw role claim`.',
   ].join(' ')
 }
