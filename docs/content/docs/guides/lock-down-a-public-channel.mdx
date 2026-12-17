@@ -30,7 +30,7 @@ Anyone you haven't explicitly recognized is a `guest`. That's the floor, and it'
 | --------- | ------------- | ------------------ | ------------------------------------------------------------------------- |
 | `owner`   | your terminal | up to `high`       | everything, including actions that could leak data to an outside audience |
 | `trusted` | nothing       | up to `medium`     | respond, schedule cron, read env / riskier-but-reviewable actions         |
-| `member`  | nothing       | up to `low`        | respond in channels                                                       |
+| `member`  | nothing       | up to `low`        | respond in channels, schedule cron jobs that run as `member`              |
 | `guest`   | nothing       | none               | nothing                                                                   |
 
 The "risk it can bypass" tiers (low / medium / high) and the exact per-action list are in the [permissions reference](/docs/reference/permissions); the reasoning is in the [permissions model concept](/docs/concepts/permissions-model).
