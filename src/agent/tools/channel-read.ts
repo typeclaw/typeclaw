@@ -3,7 +3,7 @@ import { Type } from 'typebox'
 
 import type { ChannelRouter } from '@/channels/router'
 import { ADAPTER_IDS, type AdapterId } from '@/channels/schema'
-import type { ChannelKey, ChannelListEntry } from '@/channels/types'
+import type { ChannelHistoryMessage, ChannelKey, ChannelListEntry } from '@/channels/types'
 
 import { renderHistoryMessage, renderHistoryMessages } from './channel-history-render'
 import { type ChannelToolLogger, consoleChannelLogger, formatChannelToolFailure } from './channel-log'
@@ -16,6 +16,11 @@ export type CreateChannelReadToolOptions = {
   router: ChannelRouter
   logger?: ChannelToolLogger
   sessionId?: string
+  // The calling channel session. Attachments rendered from a read of this same
+  // conversation are registered here, so the attachment tools can fetch a file
+  // the agent was just shown. Other chats are not registered: the registry
+  // outlives the turn and lookup does not recheck the speaker's read access.
+  origin?: ChannelKey
   // Decides per call whether the current speaker may read `target`. Absent
   // means no gate (composition tests without a permission service).
   canRead?: (target: ChannelReadTarget) => boolean
@@ -39,8 +44,21 @@ export function createChannelReadTool({
   router,
   logger = consoleChannelLogger,
   sessionId,
+  origin,
   canRead,
 }: CreateChannelReadToolOptions) {
+  // Same boundary as buildChannelTools' sameConversation read gate: another
+  // thread may be addressed as its own channel (Discord reads `thread ?? chat`).
+  const registerAttachments: RegisterAttachments = (adapter, target, messages) => {
+    if (
+      origin?.adapter !== adapter ||
+      origin.workspace !== target.workspace ||
+      origin.chat !== target.chat ||
+      (target.thread !== undefined && target.thread !== origin.thread)
+    )
+      return
+    router.registerHistoryAttachments(origin, messages)
+  }
   return defineTool({
     name: 'channel_read',
     label: 'Channel Read',
@@ -115,10 +133,10 @@ export function createChannelReadTool({
       let result: { content: { type: 'text'; text: string }[]; details: Details }
       switch (params.mode) {
         case 'history':
-          result = await readHistory({ router, logger, adapter, params, limit })
+          result = await readHistory({ router, logger, adapter, params, limit, registerAttachments })
           break
         case 'message':
-          result = await readMessage({ router, logger, adapter, params })
+          result = await readMessage({ router, logger, adapter, params, registerAttachments })
           break
         case 'list':
           result = await readList({ router, logger, adapter, params, limit })
@@ -158,6 +176,12 @@ export function createChannelReadTool({
   })
 }
 
+type RegisterAttachments = (
+  adapter: AdapterId,
+  target: { workspace: string; chat: string; thread?: string },
+  messages: readonly ChannelHistoryMessage[],
+) => void
+
 type Details = {
   ok: boolean
   error?: string
@@ -176,8 +200,9 @@ async function readHistory(args: {
   adapter: AdapterId
   params: { workspace: string; chat?: string; thread?: string; cursor?: string }
   limit: number
+  registerAttachments: RegisterAttachments
 }) {
-  const { router, logger, adapter, params, limit } = args
+  const { router, logger, adapter, params, limit, registerAttachments } = args
   if (params.chat === undefined) {
     logger.warn(formatChannelToolFailure('channel_read', 'history-requires-chat'))
     return fail('mode "history" requires `chat`.')
@@ -193,6 +218,7 @@ async function readHistory(args: {
     logger.warn(formatChannelToolFailure('channel_read', `${adapter}:${params.chat}: ${result.error}`))
     return fail(result.error)
   }
+  registerAttachments(adapter, { ...params, chat: params.chat }, result.messages)
   const rendered = renderHistoryMessages(result.messages, adapter)
   const cursorLine =
     result.nextCursor !== undefined
@@ -211,8 +237,9 @@ async function readMessage(args: {
   logger: ChannelToolLogger
   adapter: AdapterId
   params: { workspace: string; chat?: string; thread?: string; message_id?: string }
+  registerAttachments: RegisterAttachments
 }) {
-  const { router, logger, adapter, params } = args
+  const { router, logger, adapter, params, registerAttachments } = args
   if (params.chat === undefined) {
     logger.warn(formatChannelToolFailure('channel_read', 'message-requires-chat'))
     return fail('mode "message" requires `chat`.')
@@ -230,6 +257,7 @@ async function readMessage(args: {
     logger.warn(formatChannelToolFailure('channel_read', `${adapter}:${params.chat}: ${result.error}`))
     return fail(result.error)
   }
+  registerAttachments(adapter, { ...params, chat: params.chat }, [result.message])
   const header = `## ${adapter}:${params.workspace}/${params.chat} message ${params.message_id}`
   return {
     content: [{ type: 'text' as const, text: `${header}\n${renderHistoryMessage(result.message, adapter)}` }],

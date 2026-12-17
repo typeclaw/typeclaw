@@ -35,6 +35,7 @@ import { resolveTodoScope } from '@/agent/todo/scope'
 import { writeTodos } from '@/agent/todo/store'
 import { createChannelFetchAttachmentTool } from '@/agent/tools/channel-fetch-attachment'
 import { createChannelHistoryTool } from '@/agent/tools/channel-history'
+import { createChannelReadTool } from '@/agent/tools/channel-read'
 import { createChannelReplyTool } from '@/agent/tools/channel-reply'
 import { createPostGithubReviewTool } from '@/agent/tools/post-github-review'
 import { createSpawnSubagentTool } from '@/agent/tools/spawn-subagent'
@@ -22006,6 +22007,79 @@ describe('ChannelRouter history attachment registry', () => {
     expect(resolved?.ref).toBe('https://cdn.discordapp.com/attachments/1/2/image.png')
   })
 
+  // Production failure: a wide channel_history page carried more attachments
+  // than HISTORY_ATTACHMENT_LIMIT, so the oldest one the agent had just been
+  // shown was evicted, and the single-message channel_read the agent then ran
+  // did not register anything. Reading the message must make it fetchable.
+  test('channel_read of a message evicted from the history cap makes its attachment resolvable', async () => {
+    // given the old message's attachment was evicted by a full page of newer ones
+    const { router } = await liveRouter(await tempDir())
+    const old = historyMessage({
+      externalMessageId: 'old',
+      ts: 1,
+      attachments: [{ id: 1, kind: 'file', ref: 'OLD-REF', filename: '첫_스크린샷.png' }],
+    })
+    const newer = Array.from({ length: HISTORY_ATTACHMENT_LIMIT }, (_, i) =>
+      historyMessage({
+        externalMessageId: `new${i}`,
+        ts: 10 + i,
+        attachments: [{ id: 1, kind: 'file', ref: `NEW${i}` }],
+      }),
+    )
+    router.registerHistoryAttachments(KEY, [old, ...newer])
+    expect(router.lookupInboundAttachment({ ...KEY, id: 1, messageId: 'old' })).toBeNull()
+    router.registerMessageGet(KEY.adapter, async () => ({ ok: true, message: old }))
+    const fetched: string[] = []
+    router.registerFetchAttachment(KEY.adapter, async ({ ref }) => {
+      fetched.push(ref)
+      return { ok: false, error: 'stop before disk' }
+    })
+
+    // when the agent reads that one message in its own conversation
+    const read = createChannelReadTool({ router, origin: KEY })
+    const ctx = {} as Parameters<typeof read.execute>[4]
+    await read.execute(
+      'read',
+      { mode: 'message', adapter: KEY.adapter, workspace: KEY.workspace, chat: KEY.chat, message_id: 'old' },
+      undefined,
+      undefined,
+      ctx,
+    )
+    const fetch = createChannelFetchAttachmentTool({ router, origin: KEY })
+    await fetch.execute('fetch', { attachment_id: 1, message_id: 'old' }, undefined, undefined, ctx)
+
+    // then the attachment tools resolve the file it rendered
+    expect(fetched).toEqual(['OLD-REF'])
+  })
+
+  for (const [label, target] of [
+    ['another chat', { chat: 'c9' }],
+    ['another thread of this chat', { chat: KEY.chat, thread: 'protected-thread' }],
+  ] as const) {
+    test(`channel_read of ${label} does not register its attachments in this session`, async () => {
+      // given
+      const { router } = await liveRouter(await tempDir())
+      const elsewhere = historyMessage({
+        externalMessageId: 'other',
+        attachments: [{ id: 1, kind: 'file', ref: 'OTHER-REF' }],
+      })
+      router.registerMessageGet(KEY.adapter, async () => ({ ok: true, message: elsewhere }))
+
+      // when
+      const read = createChannelReadTool({ router, origin: KEY })
+      await read.execute(
+        'read',
+        { mode: 'message', adapter: KEY.adapter, workspace: KEY.workspace, ...target, message_id: 'other' },
+        undefined,
+        undefined,
+        {} as Parameters<typeof read.execute>[4],
+      )
+
+      // then
+      expect(router.lookupInboundAttachment({ ...KEY, id: 1, messageId: 'other' })).toBeNull()
+    })
+  }
+
   test('a live current-turn #1 still wins over a registered history #1', async () => {
     const { router, sessions } = makeRouter(await tempDir())
     router.registerHistory('discord-bot', async () => ({
@@ -22100,11 +22174,11 @@ describe('ChannelRouter history attachment registry', () => {
     expect(router.lookupInboundAttachment({ ...KEY, id: 1, messageId: 'recent' })?.ref).toBe('NEW-REF')
   })
 
-  test('a later older-cursor page is evicted first when the cap is exceeded', async () => {
+  test('a later older-cursor page stays resolvable at the cap, evicting the oldest earlier ref', async () => {
     const { router } = await liveRouter(await tempDir())
 
-    // Fill the cap with the freshest page, then page back: the older refs must
-    // be the ones dropped, never the newer ones already retained.
+    // Fill the cap with the freshest page, then page back: the page the agent
+    // was just shown must stay fetchable, so the oldest earlier ref makes room.
     const recent = Array.from({ length: HISTORY_ATTACHMENT_LIMIT }, (_, i) =>
       historyMessage({
         externalMessageId: `r${i}`,
@@ -22117,8 +22191,9 @@ describe('ChannelRouter history attachment registry', () => {
       historyMessage({ externalMessageId: 'older', ts: 10, attachments: [{ id: 999, kind: 'file', ref: 'OLD' }] }),
     ])
 
-    expect(router.lookupInboundAttachment({ ...KEY, id: 999 })).toBeNull()
-    expect(router.lookupInboundAttachment({ ...KEY, id: 1 })!.ref).toBe('NEW1')
+    expect(router.lookupInboundAttachment({ ...KEY, id: 999 })?.ref).toBe('OLD')
+    expect(router.lookupInboundAttachment({ ...KEY, id: 1 })).toBeNull()
+    expect(router.lookupInboundAttachment({ ...KEY, id: 2 })?.ref).toBe('NEW2')
   })
 
   for (const adapter of ['slack', 'slack-bot'] as const) {

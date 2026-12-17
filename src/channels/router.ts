@@ -8784,9 +8784,11 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     // Reposts can share a ref, and Slack file_id can select a specific ref. A
     // repost keeps one slot under the cap and stays selectable by every message
     // that carried it.
+    const refKey = (entry: TimedAttachment) => JSON.stringify([entry.attachment.id, entry.attachment.ref])
+    const incomingKeys = new Set(incoming.map(refKey))
     const byRef = new Map<string, TimedAttachment>()
     for (const entry of [...live.historyTimedAttachments, ...incoming]) {
-      const key = JSON.stringify([entry.attachment.id, entry.attachment.ref])
+      const key = refKey(entry)
       const existing = byRef.get(key)
       if (existing === undefined) {
         byRef.set(key, entry)
@@ -8795,10 +8797,25 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
       const messageIds = [...new Set([...existing.messageIds, ...entry.messageIds])]
       byRef.set(key, { ...(entry.ts >= existing.ts ? entry : existing), messageIds })
     }
-    const sorted = Array.from(byRef.values()).sort((a, b) => a.ts - b.ts)
-    const kept =
-      sorted.length > HISTORY_ATTACHMENT_LIMIT ? sorted.slice(sorted.length - HISTORY_ATTACHMENT_LIMIT) : sorted
-    live.historyTimedAttachments = kept
+    // The files this call just rendered are what the agent is about to ask for,
+    // so they keep their slots even when older than everything retained (a page
+    // fetched with a cursor, or one message read by id); earlier registrations
+    // fill what is left, freshest first. Lookup still prefers the newest message
+    // for an unscoped id, so an older page never shadows a newer `#1`.
+    const byTs = (a: TimedAttachment, b: TimedAttachment) => a.ts - b.ts
+    const all = Array.from(byRef.entries())
+    const current = all
+      .filter(([key]) => incomingKeys.has(key))
+      .map(([, entry]) => entry)
+      .sort(byTs)
+    const earlier = all
+      .filter(([key]) => !incomingKeys.has(key))
+      .map(([, entry]) => entry)
+      .sort(byTs)
+    const keptCurrent = current.slice(Math.max(0, current.length - HISTORY_ATTACHMENT_LIMIT))
+    const room = HISTORY_ATTACHMENT_LIMIT - keptCurrent.length
+    const keptEarlier = earlier.slice(Math.max(0, earlier.length - room))
+    live.historyTimedAttachments = [...keptEarlier, ...keptCurrent].sort(byTs)
   }
 
   const send = async (msg: OutboundMessage, opts?: SendOptions): Promise<SendResult> => {
