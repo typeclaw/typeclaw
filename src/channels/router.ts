@@ -3588,8 +3588,6 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
         ...(self !== undefined ? { self } : {}),
       }
 
-      const isColdStart = resolvedRecord?.sessionId === undefined
-
       // The router writes into this holder before every prompt() so the
       // tool wrappers' getOrigin() sees the current-turn origin.
       const originRef: { current: SessionOrigin | undefined } = { current: origin }
@@ -3603,6 +3601,14 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
         originRef,
       })
       logger.info(`[channels] ${keyId}: ensureLive session-created sessionId=${created.sessionId}`)
+      // A mapped session reopens under its own id. A different id means the
+      // factory found no transcript to reopen (a session that never ran a turn
+      // is never flushed to disk, so a restart loses it) and started an empty
+      // one; seed it from platform history exactly like a first contact.
+      const reopenMissed = resolvedRecord?.sessionId !== undefined && created.sessionId !== resolvedRecord.sessionId
+      if (reopenMissed)
+        logger.info(`[channels] ${keyId}: ensureLive rehydrate found no transcript; seeding as cold-start`)
+      const isColdStart = resolvedRecord?.sessionId === undefined || reopenMissed
 
       // A watchdog timeout only releases callers; it cannot cancel the factory.
       // Check the durable per-key token before this late attempt can overwrite
