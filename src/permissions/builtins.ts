@@ -132,6 +132,7 @@ export const BUILTIN_ROLES: Readonly<Record<BuiltinRoleName, BuiltinRoleSpec>> =
     permissions: [
       CORE_PERMISSIONS.channelRespond,
       CORE_PERMISSIONS.sessionControl,
+      CORE_PERMISSIONS.cronSchedule,
       CORE_PERMISSIONS.watchCreate,
       CORE_PERMISSIONS.subagentSpawn,
       CORE_PERMISSIONS.subagentCancel,
