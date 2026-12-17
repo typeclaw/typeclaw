@@ -50,11 +50,12 @@ describe('built-in role contract (role-tower model: owner=high, trusted=medium, 
     expect([...BUILTIN_ROLES.trusted.permissions]).not.toContain('security.bypass.high')
   })
 
-  test('member has empty default match and channel.respond + fs.see.private + bypass.low + subagent perms (no operator-specific spawn, no fs.see.secrets)', () => {
+  test('member has empty default match and channel.respond + cron.schedule + fs.see.private + bypass.low + subagent perms (no cron.modify, no operator-specific spawn, no fs.see.secrets)', () => {
     expect(BUILTIN_ROLES.member.match).toEqual([])
     expect([...BUILTIN_ROLES.member.permissions].sort()).toEqual([
       'browser.shared',
       'channel.respond',
+      'cron.schedule',
       'fs.see.private',
       'security.bypass.low',
       'session.control',

@@ -160,14 +160,14 @@ describe('grantRolePermission', () => {
   test('granting to a built-in role preserves its FULL default capability set (member is not narrowed to one perm)', () => {
     const dir = freshAgentDir({ roles: { member: { match: ['slack:T0123'] } } })
 
-    grantRolePermission({ cwd: dir, roleName: 'member', permission: 'cron.schedule' })
+    grantRolePermission({ cwd: dir, roleName: 'member', permission: 'cron.modify' })
 
     const config = readConfig(dir) as { roles: { member: { permissions: string[] } } }
     // every built-in member default must survive the grant
     for (const p of BUILTIN_ROLES.member.permissions) {
       expect(config.roles.member.permissions).toContain(p)
     }
-    expect(config.roles.member.permissions).toContain('cron.schedule')
+    expect(config.roles.member.permissions).toContain('cron.modify')
   })
 
   test('appends to an explicit permissions[] without clobbering it', () => {

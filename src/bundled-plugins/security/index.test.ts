@@ -1078,6 +1078,34 @@ describe('security plugin wiring', () => {
     expect(await hook(tui, hookContext(agentDir))).toBeUndefined()
   })
 
+  test('a member can schedule a member job but not a narrowed higher role that holds a vault tier', async () => {
+    // given: a Slack member, and trusted narrowed to a subset of the member defaults
+    const agentDir = await mkdtemp(join(tmpdir(), 'typeclaw-security-member-cron-'))
+    await writeFile(join(agentDir, 'cron.json'), JSON.stringify({ jobs: [] }))
+    const permissions = prodPermissionService({
+      member: { match: [{ kind: 'channel', platform: 'slack', workspace: 'T0', chat: 'C0' }] },
+      trusted: { match: [], permissions: ['cron.schedule', 'vault.use'] },
+    })
+    const exports = await securityPlugin.plugin({ ...pluginContext(agentDir), permissions })
+    const hook = exports.hooks?.['tool.before']
+    if (!hook) throw new Error('security plugin did not register tool.before')
+    const origin: SessionOrigin = { kind: 'channel', adapter: 'slack-bot', workspace: 'T0', chat: 'C0', thread: null }
+    const addJob = (scheduledByRole: string): ToolBeforeEvent => ({
+      ...toolEvent('write', {
+        path: 'cron.json',
+        content: JSON.stringify({
+          jobs: [{ id: 'track', kind: 'prompt', schedule: '0 */4 * * *', prompt: 'check', scheduledByRole }],
+        }),
+      }),
+      origin,
+    })
+
+    // when / then: a member-stamped job passes
+    expect(await hook(addJob('member'), hookContext(agentDir))).toBeUndefined()
+    // and a trusted-stamped job, which would run with the trusted vault tier, is blocked
+    expect((await hook(addJob('trusted'), hookContext(agentDir)))?.reason).toContain('cronPromotion')
+  })
+
   test('block reason names both the per-guard permission and the tier permission as escape hatches', async () => {
     const hook = await toolBeforeHook()
     const result = await hook(toolEvent('bash', { command: 'env' }), hookContext('/agent'))

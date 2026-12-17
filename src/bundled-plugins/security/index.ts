@@ -2,8 +2,10 @@ import { splitBashCwdPrefix } from '@/agent/bash-cwd'
 import { MAX_SUBAGENT_DEPTH, type SessionOrigin } from '@/agent/session-origin'
 import { getConfig } from '@/config'
 import { readCronJobRunStats } from '@/cron/run-stats'
+import { CORE_PERMISSIONS } from '@/permissions/builtins'
 import { definePlugin, type PluginContext, type PluginLogger, type ToolBeforeEvent } from '@/plugin'
 import { resolveHiddenPaths } from '@/sandbox'
+import { ROLE_TIER_TOWER } from '@/typevault/vault'
 
 import { analyzeGitCommand, createSessionTmpGitResolvers } from '../github-cli-auth/git-command'
 import { recordGrantedPush, resolveGrantedPush } from '../github-cli-auth/granted-push'
@@ -214,7 +216,15 @@ export default definePlugin({
             const targetPermissions = ctx.permissions.permissionsForRole(targetRole)
             if (callerPermissions === undefined || targetPermissions === undefined) return false
             const callerSet = new Set(callerPermissions)
-            return targetPermissions.every((permission) => callerSet.has(permission))
+            if (!targetPermissions.every((permission) => callerSet.has(permission))) return false
+            // A run's TypeVault grant follows the stamped role's name, not its
+            // permission set, so a vault-holding role is schedulable only when
+            // the caller's own tier already includes that role's tier.
+            if (targetRole === callerRole || !targetPermissions.includes(CORE_PERMISSIONS.vaultUse)) return true
+            const tower: readonly string[] = ROLE_TIER_TOWER
+            const callerTier = tower.indexOf(callerRole)
+            const targetTier = tower.indexOf(targetRole)
+            return callerTier !== -1 && targetTier !== -1 && callerTier < targetTier
           }
 
           const rolePromotionResult = canBypass(GUARD_ROLE_PROMOTION_SEVERITY, SECURITY_PERMISSIONS.bypassRolePromotion)
