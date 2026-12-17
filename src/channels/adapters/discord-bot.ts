@@ -718,6 +718,12 @@ export function createDiscordMessageGetCallback(deps: {
   const fetchFn = deps.fetchImpl ?? fetch
   return async (args: GetMessageArgs): Promise<GetMessageResult> => {
     const channelId = args.thread ?? args.chat
+    // channel_read authorizes the chat/thread by exact match but passes the
+    // model's message_id through, so a path like `../../<other>/messages/<id>`
+    // would normalize into another channel. Discord message ids are numeric
+    // snowflakes, and the response must be the message that was asked for.
+    if (!/^\d{1,20}$/.test(args.messageId))
+      return { ok: false, error: 'invalid message_id: Discord message ids are numeric snowflakes' }
     let response: Response
     try {
       response = await fetchFn(`${DISCORD_API_BASE}/channels/${channelId}/messages/${args.messageId}`, {
@@ -738,6 +744,8 @@ export function createDiscordMessageGetCallback(deps: {
       const message = describeError(err)
       return { ok: false, error: `parse failed: ${message}` }
     }
+    if (raw.id !== args.messageId || raw.channel_id !== channelId)
+      return { ok: false, error: 'message not found', code: 'not-found' }
     return { ok: true, message: mapDiscordMessage(raw, botUserIdRef()) }
   }
 }

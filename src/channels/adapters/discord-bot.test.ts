@@ -1485,7 +1485,7 @@ describe('createDiscordMessageGetCallback', () => {
   test('GETs the single-message endpoint and maps the message', async () => {
     // given
     const { fn, calls } = fakeFetch({
-      id: 'M1',
+      id: '111',
       channel_id: 'C0',
       author: { id: 'u1', username: 'Alice', bot: false },
       content: 'the one message',
@@ -1498,19 +1498,19 @@ describe('createDiscordMessageGetCallback', () => {
       fetchImpl: fn,
     })
     // when
-    const result = await cb({ chat: 'C0', thread: null, messageId: 'M1' })
+    const result = await cb({ chat: 'C0', thread: null, messageId: '111' })
     // then
-    expect(calls[0]!.url).toBe('https://discord.com/api/v10/channels/C0/messages/M1')
+    expect(calls[0]!.url).toBe('https://discord.com/api/v10/channels/C0/messages/111')
     expect((calls[0]!.init.headers as Record<string, string>).Authorization).toBe('Bot tok')
     if (!result.ok) throw new Error('expected ok')
-    expect(result.message.externalMessageId).toBe('M1')
+    expect(result.message.externalMessageId).toBe('111')
     expect(result.message.text).toBe('the one message')
   })
 
   test('uses thread as the channel id when given', async () => {
     // given
     const { fn, calls } = fakeFetch({
-      id: 'M2',
+      id: '222',
       channel_id: 'TH1',
       author: { id: 'u1', username: 'A', bot: false },
       content: 'in thread',
@@ -1523,9 +1523,53 @@ describe('createDiscordMessageGetCallback', () => {
       fetchImpl: fn,
     })
     // when
-    await cb({ chat: 'C0', thread: 'TH1', messageId: 'M2' })
+    await cb({ chat: 'C0', thread: 'TH1', messageId: '222' })
     // then
-    expect(calls[0]!.url).toBe('https://discord.com/api/v10/channels/TH1/messages/M2')
+    expect(calls[0]!.url).toBe('https://discord.com/api/v10/channels/TH1/messages/222')
+  })
+
+  test('a non-snowflake message_id never reaches the authenticated request', async () => {
+    // given a traversal that would normalize into another channel
+    const { fn, calls } = fakeFetch({
+      id: '333',
+      channel_id: 'OTHER',
+      author: { id: 'u1' },
+      content: 'x',
+      timestamp: '',
+    })
+    const cb = createDiscordMessageGetCallback({
+      token: 'tok',
+      logger: silentLogger(),
+      botUserIdRef: () => null,
+      fetchImpl: fn,
+    })
+    // when
+    const result = await cb({ chat: 'C0', thread: null, messageId: '../../OTHER/messages/333' })
+    // then
+    expect(calls).toEqual([])
+    expect(result.ok).toBe(false)
+  })
+
+  test('a response for a different channel or message is not returned', async () => {
+    // given
+    const { fn } = fakeFetch({
+      id: '444',
+      channel_id: 'OTHER',
+      author: { id: 'u1', username: 'A', bot: false },
+      content: 'elsewhere',
+      timestamp: '2026-04-27T00:00:01Z',
+      attachments: [{ id: '9', filename: 'secret.png', size: 1, url: 'https://cdn.example/secret.png' }],
+    })
+    const cb = createDiscordMessageGetCallback({
+      token: 'tok',
+      logger: silentLogger(),
+      botUserIdRef: () => null,
+      fetchImpl: fn,
+    })
+    // when
+    const result = await cb({ chat: 'C0', thread: null, messageId: '444' })
+    // then
+    expect(result).toEqual({ ok: false, error: 'message not found', code: 'not-found' })
   })
 
   test('maps a 404 to a soft not-found', async () => {
@@ -1538,7 +1582,7 @@ describe('createDiscordMessageGetCallback', () => {
       fetchImpl: fn,
     })
     // when
-    const result = await cb({ chat: 'C0', thread: null, messageId: 'GONE' })
+    const result = await cb({ chat: 'C0', thread: null, messageId: '555' })
     // then
     expect(result).toEqual({ ok: false, error: 'message not found', code: 'not-found' })
   })
@@ -1553,7 +1597,7 @@ describe('createDiscordMessageGetCallback', () => {
       fetchImpl: fn,
     })
     // when
-    const result = await cb({ chat: 'C0', thread: null, messageId: 'M1' })
+    const result = await cb({ chat: 'C0', thread: null, messageId: '111' })
     // then
     expect(result).toEqual({ ok: false, error: 'http 403' })
   })
