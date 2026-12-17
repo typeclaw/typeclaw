@@ -815,6 +815,13 @@ const OUTREACH_ORIGIN_WINDOW_MS = 24 * 60 * 60_000
 // Kept past the window so an explicit reply to an expired outreach is still
 // recognized and hands back nowhere, instead of falling to a newer one.
 const OUTREACH_ORIGIN_RETENTION_MS = 7 * 24 * 60 * 60_000
+// Posts another session (a cron job, a subagent, another conversation) made
+// into a conversation. Its own session never sees them otherwise: adapters drop
+// the bot's own messages inbound, and cold-start prefetch is a short tail.
+const CROSS_SESSION_POST_RETENTION_MS = 24 * 60 * 60_000
+const MAX_CROSS_SESSION_POSTS_PER_CONVERSATION = 5
+const MAX_CROSS_SESSION_POST_CONVERSATIONS = 200
+type CrossSessionPost = { at: number; text: string; messageId?: string; origin?: ChannelOutboundOrigin }
 type OutreachOrigin = {
   // Checked against the replier's access when the source session is gone.
   readonly source: HandoffSession
@@ -2378,6 +2385,8 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
   // Keyed by conversation (thread ignored): a reply may land in a thread under
   // the agent's root post.
   const outreachOrigins = new Map<string, OutreachOrigin[]>()
+  // Keyed by the live session key the posts landed in.
+  const crossSessionPosts = new Map<string, CrossSessionPost[]>()
   // The outreach a conversation's note referred to, by live session key, so
   // `channel_handoff` can resolve the `outreach` target at call time.
   const notedOutreach = new Map<string, OutreachOrigin>()
@@ -6573,7 +6582,12 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
         else if (reminders.some((r) => r.kind !== 'retry' || r.todoContinuation === true || r.completionCheck === true))
           live.answeringChat = false
         const shownOutreachKeys: string[] = []
-        const text = composeTurnPrompt(observed, bindTurnOutreach(live, batch, shownOutreachKeys), {
+        // Shown once on a turn that answers a message; the transcript keeps
+        // them for later turns.
+        const shownCrossSessionPosts: CrossSessionPost[] = []
+        const promptObserved =
+          batch.length > 0 && !watch ? withCrossSessionPosts(live, observed, shownCrossSessionPosts) : observed
+        const text = composeTurnPrompt(promptObserved, bindTurnOutreach(live, batch, shownOutreachKeys), {
           adapter: live.key.adapter,
           loopGuardActive: live.loopGuardActive,
           groupChatNudge: live.multiHumanGroup,
@@ -6774,6 +6788,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
                 throw new Error('Channel turn account identity changed before dispatch')
               }
               for (const key of shownOutreachKeys) live.originHintedKeys.add(key)
+              consumeCrossSessionPosts(live, shownCrossSessionPosts)
             },
             onAttemptFailed: (attempt) => {
               logger.warn(
@@ -9248,6 +9263,13 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
 
     const postedIds = [...(messageIds ?? []), ...(messageId !== undefined ? [messageId] : [])]
     if (source === 'tool' && opts?.authorSessionId !== undefined) recordOutreach(opts.authorSessionId, msg, postedIds)
+    // Cron, subagent and TUI sessions send without a session id but with their
+    // origin. KakaoTalk sends attachments first; the primary id is the text's.
+    if (
+      source === 'tool' &&
+      (opts?.authorSessionId !== undefined || (opts?.origin !== undefined && opts.origin.kind !== 'channel'))
+    )
+      recordCrossSessionPost(opts?.authorSessionId, msg, messageId ?? messageIds?.at(-1), opts?.origin)
     // The agent's later posts in a conversation with a bound outreach anchor that
     // outreach too, so a reply to one of them still hands back.
     const boundOutreach = live !== undefined ? notedOutreach.get(live.keyId) : undefined
@@ -10784,6 +10806,93 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
   const conversationKeyId = (key: Pick<ChannelKey, 'adapter' | 'workspace' | 'chat'>): string =>
     channelKeyId({ adapter: key.adapter, workspace: key.workspace, chat: key.chat, thread: null })
 
+  const recordCrossSessionPost = (
+    authorSessionId: string | undefined,
+    target: OutboundMessage,
+    messageId: string | undefined,
+    origin: ChannelOutboundOrigin | undefined,
+  ): void => {
+    if (target.text === undefined || target.text.trim() === '') return
+    // Keyed by the session the post landed in. Only these adapters key inbound
+    // sessions by thread; elsewhere an outbound thread is a reply parent (Teams,
+    // Webex) or ignored, and a discord-bot thread is its own channel.
+    const threaded = ['slack', 'slack-bot', 'telegram-bot', 'github'].includes(target.adapter)
+    const keyId = channelKeyId({
+      adapter: target.adapter,
+      workspace: target.workspace,
+      chat: target.adapter === 'discord-bot' ? (target.thread ?? target.chat) : target.chat,
+      thread: threaded ? (target.thread ?? null) : null,
+    })
+    // The conversation's own session already has its posts in its transcript.
+    if (authorSessionId !== undefined && liveSessions.get(keyId)?.sessionId === authorSessionId) return
+    const at = now()
+    const text =
+      target.text.length > OBSERVED_MESSAGE_MAX_CHARS
+        ? `${target.text.slice(0, OBSERVED_MESSAGE_MAX_CHARS)}…`
+        : target.text
+    const retained = freshCrossSessionPosts(keyId, at)
+    crossSessionPosts.delete(keyId)
+    crossSessionPosts.set(
+      keyId,
+      [
+        ...retained,
+        { at, text, ...(messageId !== undefined ? { messageId } : {}), ...(origin !== undefined ? { origin } : {}) },
+      ].slice(-MAX_CROSS_SESSION_POSTS_PER_CONVERSATION),
+    )
+    while (crossSessionPosts.size > MAX_CROSS_SESSION_POST_CONVERSATIONS) {
+      crossSessionPosts.delete(crossSessionPosts.keys().next().value!)
+    }
+  }
+
+  const freshCrossSessionPosts = (keyId: string, at: number): CrossSessionPost[] =>
+    (crossSessionPosts.get(keyId) ?? []).filter((post) => at - post.at <= CROSS_SESSION_POST_RETENTION_MS)
+
+  // Merged only into the prompt, never into contextBuffer, so engagement, quote
+  // anchors and participation never treat these posts as chat activity.
+  const withCrossSessionPosts = (
+    live: LiveSession,
+    observed: readonly ObservedInbound[],
+    shown: CrossSessionPost[],
+  ): readonly ObservedInbound[] => {
+    const posts = freshCrossSessionPosts(live.keyId, now())
+    if (posts.length === 0) return observed
+    const merged = [...observed]
+    const selfId = resolveSelfIdentity(live.key)?.id ?? ''
+    for (const post of posts) {
+      shown.push(post)
+      const label = `posted from ${describeCrossSessionOrigin(post.origin)}`
+      const prefetched =
+        post.messageId === undefined ? -1 : merged.findIndex((o) => o.externalMessageId === post.messageId)
+      if (prefetched !== -1) {
+        const row = merged[prefetched]!
+        merged[prefetched] = { ...row, authorName: `${row.authorName} (${label})` }
+        continue
+      }
+      const row: ObservedInbound = {
+        ...(post.messageId !== undefined ? { externalMessageId: post.messageId } : {}),
+        text: post.text,
+        authorId: selfId,
+        authorName: `You (${label})`,
+        authorIsBot: true,
+        receivedAt: post.at,
+        ts: post.at,
+        source: 'prefetch',
+      }
+      // Elision markers and separators carry ts 0 and keep their positions.
+      const later = merged.findIndex((o) => o.ts > post.at)
+      if (later === -1) merged.push(row)
+      else merged.splice(later, 0, row)
+    }
+    return merged
+  }
+
+  const consumeCrossSessionPosts = (live: LiveSession, shown: readonly CrossSessionPost[]): void => {
+    if (shown.length === 0) return
+    const remaining = (crossSessionPosts.get(live.keyId) ?? []).filter((post) => !shown.includes(post))
+    if (remaining.length === 0) crossSessionPosts.delete(live.keyId)
+    else crossSessionPosts.set(live.keyId, remaining)
+  }
+
   // A conversation the agent opens from another session starts cold: whoever
   // answers there is a different person than the requester, so the
   // participant-based origin note never fires and "pass this back" has nowhere
@@ -11881,6 +11990,21 @@ function isWakeRequest(observed: readonly ObservedInbound[], trigger: QueuedInbo
     const age = trigger.receivedAt - o.receivedAt
     return age >= 0 && age <= WAKE_REQUEST_LOOKBACK_MS
   })
+}
+
+function describeCrossSessionOrigin(origin: ChannelOutboundOrigin | undefined): string {
+  switch (origin?.kind) {
+    case 'cron':
+      return origin.jobId !== undefined ? `your cron job \`${origin.jobId}\`` : 'one of your cron jobs'
+    case 'subagent':
+      return 'one of your subagents'
+    case 'channel':
+      return 'another of your conversations'
+    case 'tui':
+      return 'your TUI session'
+    default:
+      return 'another of your sessions'
+  }
 }
 
 export function composeTurnPrompt(
