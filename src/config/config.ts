@@ -46,7 +46,7 @@ const knownModelRefs = [...listKnownModelRefs(), ...listKnownClassifierRefs()] a
 const DEFAULT_PORT = 8973
 
 export const GWS_MULTI_ACCOUNT_PLUGIN_PACKAGE = 'typeclaw-gws-multi-account'
-export const GWS_MULTI_ACCOUNT_PLUGIN_VERSION = '^0.6.1'
+export const GWS_MULTI_ACCOUNT_PLUGIN_VERSION = '^0.7.0'
 export const DEFAULT_PLUGINS = [`${GWS_MULTI_ACCOUNT_PLUGIN_PACKAGE}@${GWS_MULTI_ACCOUNT_PLUGIN_VERSION}`] as const
 
 export function withDefaultPlugins(plugins: readonly string[]): string[] {
