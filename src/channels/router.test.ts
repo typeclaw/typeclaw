@@ -22,7 +22,7 @@ import {
 import type { SessionEntry } from '@earendil-works/pi-coding-agent'
 import { Type } from 'typebox'
 
-import type { AgentSession, SessionOriginRef } from '@/agent'
+import { buildChannelTools, type AgentSession, type SessionOriginRef } from '@/agent'
 import { LiveSubagentRegistry, newestRunningBackgroundChildStartedAt } from '@/agent/live-subagents'
 import { resolveFallbackChain } from '@/agent/model-fallback'
 import { createChannelLookAtTool } from '@/agent/multimodal/look-at'
@@ -28188,5 +28188,202 @@ describe('engagement classifier upgrade', () => {
 
     expect(room.calls).toHaveLength(20)
     expect(room.logs.filter((l) => l.includes('classifier outcome=skipped reason=budget'))).toHaveLength(1)
+  })
+})
+
+describe('posts from other sessions', () => {
+  const CRON_ORIGIN = { kind: 'cron' as const, jobId: 'shipment-check' }
+  const CRON = { origin: CRON_ORIGIN }
+  const LABEL = 'You (posted from your cron job `shipment-check`)'
+
+  function routerWithIds(dir: string, ids: () => { messageId: string; messageIds?: string[] } = counter()) {
+    const made = makeRouter(dir)
+    made.router.registerOutbound(KEY.adapter, async () => ({ ok: true, ...ids() }))
+    return made
+  }
+
+  function counter() {
+    let n = 0
+    return () => ({ messageId: `out-${++n}` })
+  }
+
+  async function humanTurn(
+    router: ReturnType<typeof makeRouter>['router'],
+    text: string,
+    over: Partial<InboundMessage> = {},
+  ) {
+    await router.route(inbound({ text, ...over }))
+    await router.__testing!.flushDebounce({ ...KEY, chat: over.chat ?? KEY.chat })
+  }
+
+  test('shows a cron post sent by the cron session channel_send tool on the next human turn, once', async () => {
+    // given: a live conversation and the channel_send tool a cron session gets
+    const { router, sessions } = routerWithIds(await tempDir())
+    await humanTurn(router, '배송 어디쯤이야?')
+    const send = buildChannelTools(router, { kind: 'cron', jobId: 'shipment-check', jobKind: 'prompt' }).find(
+      (t) => t.name === 'channel_send',
+    )!
+
+    // when: the cron job posts, then the human asks twice
+    await send.execute('id', { ...KEY, text: '배송 상태: 통관 대기 중' } as never, undefined, undefined, {} as never)
+    await humanTurn(router, '아직 그대로?')
+    await humanTurn(router, '고마워')
+
+    // then
+    expect(sessions[0]!.prompts[1]).toContain(`${LABEL} [bot]: 배송 상태: 통관 대기 중`)
+    expect(sessions[0]!.prompts[2]).not.toContain('배송 상태: 통관 대기 중')
+  })
+
+  test('shows a cron post to a conversation that had no live session yet', async () => {
+    const { router, sessions } = routerWithIds(await tempDir())
+
+    await router.send({ ...KEY, text: 'Shipment status: awaiting customs' }, CRON)
+    await humanTurn(router, 'any update?')
+
+    expect(sessions[0]!.prompts[0]).toContain(`${LABEL} [bot]: Shipment status: awaiting customs`)
+  })
+
+  test('keeps the newest five pending posts', async () => {
+    const { router, sessions } = routerWithIds(await tempDir())
+
+    for (let i = 1; i <= 6; i++) await router.send({ ...KEY, text: `report ${i}` }, CRON)
+    await humanTurn(router, 'any update?')
+
+    const prompt = sessions[0]!.prompts[0]!
+    expect(prompt).not.toContain('report 1')
+    for (let i = 2; i <= 6; i++) expect(prompt).toContain(`${LABEL} [bot]: report ${i}`)
+  })
+
+  test('labels the prefetched copy instead of adding a second one', async () => {
+    // given: the cron post is also in the cold-start scrollback
+    const { router, sessions } = routerWithIds(await tempDir())
+    await router.send({ ...KEY, text: '배송 상태: 통관 대기 중' }, CRON)
+    router.registerHistory('discord-bot', async () => ({
+      ok: true,
+      messages: [
+        historyMessage({
+          externalMessageId: 'out-1',
+          authorName: 'agent',
+          isBot: true,
+          text: '배송 상태: 통관 대기 중',
+        }),
+      ],
+    }))
+
+    // when
+    await humanTurn(router, '아직 그대로?')
+
+    // then
+    const prompt = sessions[0]!.prompts[0]!
+    expect(prompt.split('배송 상태: 통관 대기 중')).toHaveLength(2)
+    expect(prompt).toContain('agent (posted from your cron job `shipment-check`)')
+  })
+
+  test('labels the text, not an attachment sent before it', async () => {
+    // given: the adapter posted an attachment first and reports the text id as primary
+    const { router, sessions } = routerWithIds(await tempDir(), () => ({
+      messageId: 'text-1',
+      messageIds: ['file-1', 'text-1'],
+    }))
+    await router.send({ ...KEY, text: 'Shipment report attached' }, CRON)
+    router.registerHistory('discord-bot', async () => ({
+      ok: true,
+      messages: [
+        historyMessage({ externalMessageId: 'file-1', authorName: 'agent', isBot: true, text: '[file]', ts: 100 }),
+        historyMessage({
+          externalMessageId: 'text-1',
+          authorName: 'agent',
+          isBot: true,
+          text: 'Shipment report attached',
+          ts: 101,
+        }),
+      ],
+    }))
+
+    // when
+    await humanTurn(router, 'any update?')
+
+    // then
+    const prompt = sessions[0]!.prompts[0]!
+    expect(prompt).toContain('agent (posted from your cron job `shipment-check`) <@u1> [bot]: Shipment report attached')
+    expect(prompt).toContain('agent <@u1> [bot]: [file]')
+  })
+
+  test('keeps a cron post for the human when a reminder-only turn runs first', async () => {
+    const { router, sessions } = routerWithIds(await tempDir())
+    await humanTurn(router, '배송 어디쯤이야?')
+    await router.send({ ...KEY, text: '배송 상태: 통관 대기 중' }, CRON)
+
+    // when: a background completion wakes the session before the human returns
+    const before = sessions[0]!.prompts.length
+    await router.injectSubagentCompletionReminder({
+      parentSessionId: 'ses_fake_1',
+      subagent: 'explorer',
+      taskId: 'bg_cron',
+      ok: true,
+      durationMs: 1,
+    })
+    await waitFor(() => sessions[0]!.prompts.length > before)
+    await humanTurn(router, '아직 그대로?')
+
+    // then
+    expect(sessions[0]!.prompts.at(-2)).not.toContain('배송 상태: 통관 대기 중')
+    expect(sessions[0]!.prompts.at(-1)).toContain(LABEL)
+  })
+
+  test('shows a discord-bot post into a thread in that thread only', async () => {
+    const { router, sessions } = routerWithIds(await tempDir())
+
+    await router.send({ ...KEY, thread: 't1', text: 'thread report' }, CRON)
+    await humanTurn(router, 'in the channel')
+    await humanTurn(router, 'in the thread', { chat: 't1', room: { kind: 'thread', parentChat: KEY.chat } })
+
+    expect(sessions[0]!.prompts[0]).not.toContain('thread report')
+    expect(sessions[1]!.prompts[0]).toContain(`${LABEL} [bot]: thread report`)
+  })
+
+  test('keeps a post in its own thread when a sibling thread turns first', async () => {
+    // given: a cron post into thread A of a threaded adapter
+    const { router, sessions } = makeRouter(await tempDir())
+    router.registerOutbound('slack-bot', async () => ({ ok: true, messageId: 'out-1' }))
+    await router.send({ ...SLACK_KEY, thread: 'tA', text: 'thread A report' }, CRON)
+
+    // when: thread B has the next turn, then thread A
+    await router.route(inbound({ ...SLACK_KEY, thread: 'tB', text: 'in B' }))
+    await router.__testing!.flushDebounce({ ...SLACK_KEY, thread: 'tB' })
+    await router.route(inbound({ ...SLACK_KEY, thread: 'tA', text: 'in A' }))
+    await router.__testing!.flushDebounce({ ...SLACK_KEY, thread: 'tA' })
+
+    // then
+    expect(sessions[0]!.prompts[0]).not.toContain('thread A report')
+    expect(sessions[1]!.prompts[0]).toContain(`${LABEL} [bot]: thread A report`)
+  })
+
+  for (const adapter of ['webex-bot', 'teams'] as const) {
+    test(`shows a ${adapter} reply-threaded post in the channel session`, async () => {
+      const key: ChannelKey = { adapter, workspace: 'w1', chat: 'room1', thread: null }
+      const { router, sessions } = makeRouter(await tempDir())
+      router.registerOutbound(adapter, async () => ({ ok: true, messageId: 'out-1' }))
+
+      await router.send({ ...key, thread: 'parent-msg', text: 'room report' }, CRON)
+      await router.route(inbound({ ...key, text: 'any update?' }))
+      await router.__testing!.flushDebounce(key)
+
+      expect(sessions[0]!.prompts[0]).toContain(`${LABEL} [bot]: room report`)
+    })
+  }
+
+  test('does not repeat the conversation session own sends', async () => {
+    const { router, sessions } = routerWithIds(await tempDir())
+    await router.route(inbound({ text: '배송 어디쯤이야?' }))
+    sessions[0]!.onPrompt = async () => {
+      await router.send({ ...KEY, text: '지금 인천이야' }, { authorSessionId: 'ses_fake_1' })
+    }
+    await router.__testing!.flushDebounce(KEY)
+    sessions[0]!.onPrompt = undefined
+
+    await humanTurn(router, '고마워')
+
+    expect(sessions[0]!.prompts[1]).not.toContain('지금 인천이야')
   })
 })
