@@ -53,7 +53,13 @@ import { effectiveModels } from '@/config/model-overrides'
 import type { PermissionService } from '@/permissions'
 import { createPermissionService } from '@/permissions/permissions'
 import { rolesConfigSchema } from '@/permissions/schema'
-import { type ChannelMessageUnreadEvent, createHookBus, type HookBus, type SessionIdleEvent } from '@/plugin'
+import {
+  type ChannelMessageUnreadEvent,
+  createHookBus,
+  type HookBus,
+  type SessionIdleEvent,
+  type SessionTurnStartEvent,
+} from '@/plugin'
 import { createStream } from '@/stream'
 import { waitFor } from '@/test-helpers/wait-for'
 import { deliverChannelWakes } from '@/watches/channel'
@@ -3565,6 +3571,76 @@ describe('ChannelRouter engagement and prompt composition', () => {
     await router.__testing!.flushDebounce(KEY)
 
     expect(turnStartPrompts[0]!).toBe('first line\nsecond line')
+  })
+
+  describe('follow-up retrieval context', () => {
+    function captureTurnStarts(): { hooks: HookBus; events: SessionTurnStartEvent[] } {
+      const events: SessionTurnStartEvent[] = []
+      return {
+        events,
+        hooks: {
+          ...createHookBus(),
+          runSessionTurnStart: async (e) => {
+            events.push(e)
+          },
+        },
+      }
+    }
+
+    test.each([
+      { language: 'Korean', question: 'DHL 배송 어디까지 왔어?', answer: '통관 완료됐어요.', followUp: '지금은?' },
+      { language: 'English', question: 'Where is my DHL parcel?', answer: 'It cleared customs.', followUp: 'and now?' },
+    ])(
+      'a cold-start $language follow-up carries the prior exchange from prefetched history',
+      async ({ question, answer, followUp }) => {
+        const dir = await tempDir()
+        const { hooks, events } = captureTurnStarts()
+        const { router } = makeRouter(dir, { hooks })
+        router.registerSelfIdentity('discord-bot', () => ({ id: 'bot' }))
+        const at = (offset: number) => FIXED_INBOUND_TS + offset
+        const row = (id: string, authorId: string, text: string, ts: number, isBot = false) =>
+          historyMessage({ externalMessageId: id, authorId, authorName: authorId, text, ts, isBot })
+        router.registerHistory('discord-bot', async () => ({
+          ok: true,
+          messages: [
+            row('h0', 'alice', 'an older question', at(-6000)),
+            row('h1', 'alice', question, at(-5000)),
+            row('h2', 'peer', 'peer bot noise', at(-4500), true),
+            row('h3', 'bot', answer, at(-4000), true),
+            row('h4', 'bob', 'bob chatter', at(-3000)),
+            row('h5', 'bot', 'a reply to bob', at(-2000), true),
+            row('h6', 'alice', 'posted after the follow-up', at(1000)),
+          ],
+        }))
+
+        await router.route(inboundForSelf('bot', { text: followUp }))
+        await router.__testing!.flushDebounce(KEY)
+
+        expect(events[0]!.userPrompt).toBe(followUp)
+        expect(events[0]!.followUpContext).toBe(`${question}\n${answer}`)
+      },
+    )
+
+    test('a warm follow-up carries the previous turn and the agent reply to it', async () => {
+      const dir = await tempDir()
+      const { hooks, events } = captureTurnStarts()
+      const { router, sessions } = makeRouter(dir, { hooks })
+      router.registerOutbound(KEY.adapter, async () => ({ ok: true }))
+      const turn = async (message: InboundMessage, reply?: string): Promise<void> => {
+        await router.route(message)
+        sessions[0]!.onPrompt = async () => {
+          if (reply !== undefined) await router.send({ ...KEY, text: reply }, { authorSessionId: 'ses_fake_1' })
+        }
+        await router.__testing!.flushDebounce(KEY)
+      }
+      await turn(inbound({ text: 'Where is my DHL parcel?' }), 'It cleared customs.')
+      await turn(inbound({ authorId: 'bob', authorName: 'bob', text: 'what about mine?' }), 'Yours is in transit.')
+
+      await turn(inbound({ text: 'and now?' }))
+
+      expect(events.map((e) => e.userPrompt)).toEqual(['Where is my DHL parcel?', 'what about mine?', 'and now?'])
+      expect(events[2]!.followUpContext).toBe('Where is my DHL parcel?\nIt cleared customs.')
+    })
   })
 
   test('engaged turn carries the history-interpretation note above the conversation header', async () => {
