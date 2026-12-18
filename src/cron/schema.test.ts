@@ -30,6 +30,35 @@ describe('cronFileSchema', () => {
     expect(job.command).toEqual(['git', 'commit', '-am', 'backup'])
   })
 
+  test('accepts a prompt job with a check command and rejects an empty one', () => {
+    const job = { id: 'parcel', schedule: '0 */4 * * *', kind: 'prompt', prompt: 'Report new events.' }
+    const parsed = cronFileSchema.parse({ jobs: [{ ...job, check: ['sh', '-c', 'workspace/cron/parcel/check.sh'] }] })
+    const first = parsed.jobs[0]
+    if (!first || first.kind !== 'prompt') throw new Error('expected a prompt job')
+    expect(first.check).toEqual(['sh', '-c', 'workspace/cron/parcel/check.sh'])
+    expect(() => cronFileSchema.parse({ jobs: [{ ...job, check: [] }] })).toThrow()
+  })
+
+  test('rejects a check on a subagent job', () => {
+    const result = parseCronFile({
+      jobs: [
+        {
+          id: 'dream',
+          schedule: '* * * * *',
+          kind: 'prompt',
+          prompt: 'x',
+          subagent: 'dreaming',
+          check: ['true'],
+          scheduledByRole: 'owner',
+        },
+      ],
+    })
+    expect(result).toEqual({
+      ok: false,
+      reason: 'job dream: "check" cannot be combined with "subagent"; a subagent job receives no check output.',
+    })
+  })
+
   test('respects enabled: false', () => {
     const parsed = cronFileSchema.parse({
       jobs: [{ id: 'j', schedule: '* * * * *', kind: 'prompt', prompt: 'x', enabled: false }],
