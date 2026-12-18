@@ -64,6 +64,7 @@ import {
   type CronJob,
   type CronFile,
   createCountStore,
+  createCronCheckRunner,
   createCronConsumer,
   createCronReloadable,
   createScheduler,
@@ -837,6 +838,7 @@ async function startAgentRuntime(
       increment: (id, job, at) => cronCountStore?.increment(id, job, at) ?? Promise.resolve(false),
     },
     execEnv: cronExecVaultEnv,
+    runCheck: createCronCheckRunner(runner.exec),
     selfRevise: {
       store: createCronRunStatsStore(cwd, console),
       agentTokensSince: createRecentTokenCounter(cwd, { windowMs: 7 * 24 * 60 * 60 * 1000, ttlMs: 60 * 60 * 1000 }),
