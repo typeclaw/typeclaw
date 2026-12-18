@@ -24,6 +24,8 @@ Memory is split across two on-disk surfaces and two subagents that move data bet
 
 The loop is **observe → dream → apply**: `memory-logger` observes, `dreaming` consolidates, and the next prompt applies the updated shards automatically.
 
+The logger's unit is one distinct durable fact, not one event. A **resolved reference** (what an identifier, alias, or vague reference denotes, stated or confirmed by the user or established by direct evidence) counts as durable even when the situation around it is temporary; only the identity is kept, never the changing status. A user confirming the agent's tentative inference settles it the same way a correction does. Dreaming keeps such links and names both sides in the shard heading, so a lookup from either side finds it.
+
 ### Deliberate capture
 
 The memory plugin also exposes `memory_remember({ topic, body, who?, verbatim? })` wherever `memory_search` is available, across roles and standard session origins. The main agent can capture an explicit request to remember, a correction, or a durable decision/preference immediately without waiting for the memory-logger idle debounce. Routine chatter does not warrant a call.
