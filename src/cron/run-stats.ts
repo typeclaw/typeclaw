@@ -63,6 +63,12 @@ const jobSchema = z.object({
   // A check an audit caught missing work. Every quiet fire stays audited, and
   // the next allowed maintenance turn repairs it, until the check changes.
   checkMissed: z.object({ check: z.string(), at: z.number() }).optional(),
+  // The check a run of this job last installed or replaced. Only such a check
+  // gets failure recovery: one an operator wrote stays the operator's to fix.
+  ownCheck: z.string().optional(),
+  // Failed fires in a row of one check (any 0 or 10 exit clears it), and when
+  // the last recovery run for it started.
+  checkFailures: z.object({ check: z.string(), streak: z.number(), recoveredAt: z.number().optional() }).optional(),
 })
 
 const fileSchema = z.object({ version: z.literal(1), jobs: z.record(z.string(), jobSchema) })
@@ -87,11 +93,16 @@ export type CronRunStatsStore = {
       // `null` clears the field; undefined keeps it.
       probation?: CronJobRunStats['probation'] | null
       checkMissed?: CronJobRunStats['checkMissed'] | null
+      ownCheck?: string | null
+      checkFailures?: CronJobRunStats['checkFailures'] | null
     },
   ) => Promise<void>
   // Counts a fire whose check found nothing; resolves to the run of such fires,
   // or undefined when the record could not be read.
   recordQuiet: (jobId: string) => Promise<number | undefined>
+  // Counts a failed fire of `check`; resolves to the updated record, or
+  // undefined when it could not be read or saved.
+  recordCheckFailure: (jobId: string, check: string) => Promise<CronJobRunStats | undefined>
 }
 
 export type JobBody = { prompt: string; check?: readonly string[] | undefined }
@@ -157,7 +168,7 @@ export function createCronRunStatsStore(
       let quietFires: number | undefined
       const saved = await update(
         jobId,
-        (prior) => {
+        ({ checkFailures: _passed, ...prior }) => {
           quietFires = (prior.quietFires ?? 0) + 1
           return { ...prior, quietFires }
         },
@@ -166,12 +177,35 @@ export function createCronRunStatsStore(
       // A count that did not persist would repeat below the audit threshold.
       return saved ? quietFires : undefined
     },
+    recordCheckFailure: async (jobId, check) => {
+      let next: CronJobRunStats | undefined
+      const saved = await update(
+        jobId,
+        (prior) => {
+          const same = prior.checkFailures?.check === check ? prior.checkFailures : undefined
+          next = {
+            ...prior,
+            checkFailures: {
+              check,
+              streak: (same?.streak ?? 0) + 1,
+              ...(same?.recoveredAt !== undefined ? { recoveredAt: same.recoveredAt } : {}),
+            },
+          }
+          return next
+        },
+        { requireReadable: true },
+      )
+      return saved ? next : undefined
+    },
     record: async (jobId, run, options = {}) => {
       await update(jobId, ({ activePrompt: _done, quietFires: _reset, ...prior }) => {
         const lastSelfRevisionAt = options.selfRevisedAt ?? prior.lastSelfRevisionAt
         const maintenance = options.maintenance ?? prior.maintenance
         const probation = options.probation === undefined ? prior.probation : (options.probation ?? undefined)
         const checkMissed = options.checkMissed === undefined ? prior.checkMissed : (options.checkMissed ?? undefined)
+        const ownCheck = options.ownCheck === undefined ? prior.ownCheck : (options.ownCheck ?? undefined)
+        const checkFailures =
+          options.checkFailures === undefined ? prior.checkFailures : (options.checkFailures ?? undefined)
         return {
           runs: [...prior.runs, run].slice(-CRON_RUN_WINDOW),
           ...(lastSelfRevisionAt !== undefined ? { lastSelfRevisionAt } : {}),
@@ -179,6 +213,8 @@ export function createCronRunStatsStore(
           ...(maintenance !== undefined ? { maintenance } : {}),
           ...(probation !== undefined ? { probation } : {}),
           ...(checkMissed !== undefined ? { checkMissed } : {}),
+          ...(ownCheck !== undefined ? { ownCheck } : {}),
+          ...(checkFailures !== undefined ? { checkFailures } : {}),
         }
       })
     },
