@@ -22,7 +22,15 @@ import { withToolOomPriorityArgv } from '@/container/tool-oom-priority'
 import type { HookBus } from '@/plugin'
 import type { Stream, Unsubscribe } from '@/stream'
 
-import { CHECK_AUDIT_EVERY, CHECK_TIMEOUT_MS, type CronCheckRunner, gateFromCheck, renderCheckAudit } from './check'
+import {
+  CHECK_AUDIT_EVERY,
+  CHECK_REPAIR_AFTER,
+  CHECK_TIMEOUT_MS,
+  type CronCheckRunner,
+  gateFromCheck,
+  renderCheckAudit,
+  renderCheckFailure,
+} from './check'
 import {
   COMPLETION_CHECK_SAMPLE_EVERY,
   completionCheckSampled,
@@ -304,6 +312,9 @@ async function runPrompt(
   // Set while auditing: the quiet count to keep if the audit run fails, so the
   // next quiet fire audits again (an unreadable record restarts just below due).
   let auditDue: number | undefined
+  // Set when the prompt runs without its failing check. The run is recorded
+  // either way, which restarts the failure count.
+  let repairing = false
   if (job.check !== undefined) {
     const gate = await gateJob(job, runCheck, checkTimeoutMs)
     if (gate.kind === 'quiet') {
@@ -320,8 +331,18 @@ async function runPrompt(
       checkContext = renderCheckAudit(quietFires)
       auditDue = quietFires ?? CHECK_AUDIT_EVERY - 1
     } else if (gate.kind === 'failed') {
-      logger.error(`[cron] ${job.id}: check failed, so the prompt did not run: ${gate.reason}`)
-      return false
+      // An unknown count skips the repair: a record that cannot be saved would
+      // otherwise start a session on every failed fire.
+      const failedChecks = selfRevise === undefined ? 0 : await selfRevise.store.recordFailedCheck(job.id)
+      if (failedChecks === undefined || failedChecks < CHECK_REPAIR_AFTER) {
+        logger.error(`[cron] ${job.id}: check failed, so the prompt did not run: ${gate.reason}`)
+        return false
+      }
+      logger.error(
+        `[cron] ${job.id}: check failed ${failedChecks} fires in a row; running the prompt once without it: ${gate.reason}`,
+      )
+      checkContext = renderCheckFailure(failedChecks, gate.reason, mayRevise)
+      repairing = true
     } else {
       checkContext = gate.context
     }
@@ -335,8 +356,9 @@ async function runPrompt(
   const startedAt = now()
   const stats = await selfRevise.store.get(job.id)
   let context = checkContext
-  // An audit only recovers missed work, so it gets no revision guidance.
-  if (mayRevise && auditDue === undefined) {
+  // An audit only recovers missed work, and a repair run already carries its
+  // own revision ask, so neither gets the waste notice.
+  if (mayRevise && auditDue === undefined && !repairing) {
     try {
       const signals = await evaluateSelfReviseSignals({
         stats,
