@@ -880,6 +880,11 @@ type QueuedInbound = {
   handoff?: true
 }
 
+// Inbound lines keep their author id so the follow-up retrieval context can
+// tell the current speaker apart from other people and peer bots; the
+// classifier sees only the ConversationLine fields.
+type RememberedLine = ConversationLine & { authorId?: string }
+
 type ObservedInbound = {
   externalMessageId?: string
   text: string
@@ -1219,7 +1224,7 @@ type LiveSession = {
   }
   // What the agent was recently asked and what it said here, oldest first. The
   // classifier needs it after drains have emptied contextBuffer.
-  agentConversation: ConversationLine[]
+  agentConversation: RememberedLine[]
   typingTimer: ReturnType<typeof setInterval> | null
   typingStartedAt: number
   typingTimedOut: boolean
@@ -5155,7 +5160,11 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     await postEmptyTurnFallback(live, staged.cause)
   }
 
-  const fireSessionTurnStart = async (live: LiveSession, userPrompt: string): Promise<{ results: string }> => {
+  const fireSessionTurnStart = async (
+    live: LiveSession,
+    userPrompt: string,
+    followUpContext: string,
+  ): Promise<{ results: string }> => {
     const retrievalContext = { results: '' }
     if (!live.hooks) return retrievalContext
     try {
@@ -5163,6 +5172,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
         sessionId: live.sessionId,
         agentDir: options.agentDir,
         userPrompt,
+        followUpContext,
         origin: buildLiveOrigin(live),
         retrievalContext,
       })
@@ -6405,6 +6415,9 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
           batch.length === 0 &&
           reminders.some((r) => r.text === WILLINGNESS_NUDGE || r.text === SEND_WILLINGNESS_NUDGE)
 
+        // Before this batch is remembered: the follow-up retrieval context is the
+        // exchange that came before it.
+        const priorConversation = live.agentConversation.slice()
         if (batch.length > 0) {
           // A fresh user batch starts a NEW logical turn. Drop any provider
           // error carried forward from a prior turn's empty-turn retry: the
@@ -6431,7 +6444,9 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
           live.currentTurnExplicitlyAddressed =
             trigger.isDm || trigger.isBotMention || trigger.replyToBotMessageId !== null
           live.currentTurnClassifierOnly = batch.every((m) => m.classifierWake === true)
-          for (const m of batch) rememberConversation(live, { author: 'other', name: m.authorName, text: m.text })
+          for (const m of batch) {
+            rememberConversation(live, { author: 'other', name: m.authorName, text: m.text, authorId: m.authorId })
+          }
           live.currentTurnHandoff = batch.some((m) => m.handoff === true)
           live.currentTurnTypingThread = batch[batch.length - 1]!.typingThread ?? null
           live.currentTurnEngageReactions = batch.flatMap((m) =>
@@ -6676,7 +6691,10 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
         if (isRealUserTurn) {
           live.pendingUserTurnSignal = { signal: getQuestionSignal(retrievalQuery) }
         }
-        const retrievalContext = await fireSessionTurnStart(live, retrievalQuery)
+        const followUpContext = isRealUserTurn
+          ? composeFollowUpContext(priorConversation, promptObserved, batch, resolveSelfIdentity(live.key)?.id)
+          : ''
+        const retrievalContext = await fireSessionTurnStart(live, retrievalQuery, followUpContext)
         if (live.backgroundStopVersion !== stopVersion) continue
         const accountMayPrompt =
           watch ||
@@ -7397,7 +7415,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     }
   }
 
-  const rememberConversation = (live: LiveSession, line: ConversationLine): void => {
+  const rememberConversation = (live: LiveSession, line: RememberedLine): void => {
     live.agentConversation.push(line)
     if (live.agentConversation.length > CLASSIFIER_MAX_CONVERSATION_LINES) live.agentConversation.shift()
   }
@@ -12270,6 +12288,72 @@ function composeRetrievalQuery(batch: readonly QueuedInbound[]): string {
   return batch
     .map((b) => b.text.trim())
     .filter((t) => t.length > 0)
+    .join('\n')
+}
+
+// The secondary memory query for a follow-up whose own text names nothing
+// ("and now?"): the raw text of the exchange right before this batch, i.e. the
+// current speaker's previous message and the agent's own replies to it, which
+// end where someone else speaks. Structural on purpose (speaker identity and
+// order, no phrase or length matching), so it works in every language. Other
+// people and peer bots are left out: their messages are a different
+// conversation.
+//
+// A warm session remembers what it was asked and what it said, with the asking
+// author's id. A cold start (first turn after a rollover or restart) has no such
+// memory, so the exchange comes from the prefetched history in this turn's
+// observed rows, ordered by platform timestamp and limited to rows before the
+// batch. Parent-channel seeds, elision markers, and the agent's rows are only
+// recognised when they can be told apart reliably: without a resolved self
+// identity, only the speaker's own message is used.
+function composeFollowUpContext(
+  conversation: readonly RememberedLine[],
+  observed: readonly ObservedInbound[],
+  batch: readonly QueuedInbound[],
+  selfId: string | undefined,
+): string {
+  const trigger = batch.at(-1)
+  if (trigger === undefined || trigger.authorIsBot) return ''
+  // Observed rows were posted after the last turn (or are the cold-start
+  // scrollback), so a speaker message there is newer than anything remembered,
+  // e.g. a correction sent without waking the agent. Without a batch time,
+  // "before this batch" is unknown and only the remembered turns are used.
+  const batchStart = Math.min(...batch.flatMap((b) => (b.ts > 0 ? [b.ts] : [])))
+  if (batchStart !== Infinity) {
+    const earlier = observed
+      .filter((o) => o.ts > 0 && o.ts < batchStart && o.fromParentChannel !== true)
+      .toSorted((a, b) => a.ts - b.ts)
+    // Some adapters show the agent's own account as a user, not a bot.
+    const isSelf = (o: ObservedInbound): boolean => selfId !== undefined && o.authorId === selfId
+    const fromObserved = previousExchange(
+      earlier,
+      (o) => o.authorId === trigger.authorId,
+      isSelf,
+      (o) => !o.authorIsBot && !isSelf(o),
+    )
+    if (fromObserved !== '') return fromObserved
+  }
+  return previousExchange(
+    conversation,
+    (line) => line.author === 'other' && line.authorId === trigger.authorId,
+    (line) => line.author === 'agent',
+    (line) => line.author === 'other',
+  )
+}
+
+function previousExchange<T extends { text: string }>(
+  rows: readonly T[],
+  isSpeaker: (row: T) => boolean,
+  isSelf: (row: T) => boolean,
+  isOtherPerson: (row: T) => boolean,
+): string {
+  const start = rows.findLastIndex(isSpeaker)
+  if (start === -1) return ''
+  const after = rows.slice(start + 1)
+  const end = after.findIndex(isOtherPerson)
+  return [rows[start]!, ...(end === -1 ? after : after.slice(0, end)).filter(isSelf)]
+    .map((row) => row.text.trim())
+    .filter((text) => text.length > 0)
     .join('\n')
 }
 

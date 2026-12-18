@@ -161,6 +161,9 @@ const memoryConfigSchema = z
   })
 
 const VECTOR_TURN_TOP_K = 10
+// The previous exchange is a weaker signal than the request itself, so a
+// follow-up fallback surfaces only the few strongest matches.
+const VECTOR_FOLLOW_UP_TOP_K = 3
 
 // Per-instance collaborators for the vector index-mode retrieval path. Injected
 // through the plugin factory (not a module global or PluginContext field) so a
@@ -217,8 +220,13 @@ function isInternalInfraTurn(origin: SessionOrigin | undefined): boolean {
 // Channel origins never carry bodies (memory-bleed defense) and get only the
 // relevant matches, never every heading: a channel turn that listed all shards
 // buried the request under unrelated beliefs on every message.
+//
+// A channel follow-up ("and now?") often names nothing retrievable, so when its
+// own text matches nothing the exchange right before it is searched instead.
+// Gated on the empty primary result because every hybridSearch call reloads the
+// shards, streams, and references.
 async function renderVectorTurnMemory(
-  event: { agentDir: string; userPrompt: string; origin?: SessionOrigin },
+  event: { agentDir: string; userPrompt: string; followUpContext?: string; origin?: SessionOrigin },
   injectionBudgetBytes: number,
   injectedState: InjectedMemoryState,
   deps: MemoryPluginDeps,
@@ -244,6 +252,11 @@ async function renderVectorTurnMemory(
       deps.queryEmbedFn,
     )
     const elapsedMs = Date.now() - startedAt
+    const followUpContext = event.followUpContext?.trim() ?? ''
+    const followUpResults =
+      isChannel && results.length === 0 && followUpContext !== ''
+        ? await deps.hybridSearch(followUpContext, store, event.agentDir, VECTOR_FOLLOW_UP_TOP_K, deps.queryEmbedFn)
+        : null
     let topicHits = 0
     let referenceHits = 0
     for (const result of results) {
@@ -256,7 +269,11 @@ async function renderVectorTurnMemory(
     // from "no memory" without this explicit signal.
     const shouldFallbackToTopicIndex = !isChannel && results.length === 0 && plan.shards.length > 0
     const suppressed = results.length === 0 ? ' suppressed=1' : ''
-    const fallback = shouldFallbackToTopicIndex ? ' fallback=topic-index' : ''
+    const fallback = shouldFallbackToTopicIndex
+      ? ' fallback=topic-index'
+      : followUpResults !== null
+        ? ` fallback=previous-exchange fallback_results=${followUpResults.length}`
+        : ''
     logger?.info(
       `[vector-retrieval] mode=index topic_results=${topicHits} stream_results=${streamHits} reference_results=${referenceHits} elapsed_ms=${elapsedMs}${suppressed}${fallback}`,
     )
@@ -264,14 +281,15 @@ async function renderVectorTurnMemory(
     // time-decay the same way a memory_search hit does. Fire-and-forget: the
     // bump only feeds the 30-min dreaming saturation pass, so it must not add a
     // frontmatter write to the per-turn response critical path.
-    const referenceSlugs = results.flatMap((r) => (r.source === 'reference' ? [r.key] : []))
+    const surfaced = followUpResults ?? results
+    const referenceSlugs = surfaced.flatMap((r) => (r.source === 'reference' ? [r.key] : []))
     if (referenceSlugs.length > 0) {
       void bumpReferenceAccess(event.agentDir, referenceSlugs).catch((err) => {
         logger?.info(`[vector-retrieval] reference access bump failed: ${err instanceof Error ? err.message : err}`)
       })
     }
     if (shouldFallbackToTopicIndex) return renderTopicIndexMemorySection(plan.shards)
-    if (isChannel) return renderRetrievedMemorySection(results, { origin: event.origin })
+    if (isChannel) return renderRetrievedMemorySection(surfaced, { origin: event.origin })
     const deduped = partitionRetrievedMemoryItems(results, injectedState)
     return renderDedupedRetrievedMemorySection(deduped)
   } finally {

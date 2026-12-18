@@ -195,18 +195,25 @@ export type SessionIdleEvent = {
 // so observers can exclude their own induced turns when counting (e.g. the
 // backup plugin excludes `subagent: 'backup'` to avoid self-gating).
 //
-// `userPrompt` is the EXACT text being passed to `session.prompt(text)` —
-// the user's message for TUI/channel turns, the cron job's prompt for cron
-// turns, or the rendered initial prompt for subagent turns. Distinct from
-// `SessionPromptEvent.prompt` (the assembling system prompt for cache-safe
-// suffix mutation at session creation time). Channel adapters that prefix
-// inbound text with attribution headers (`[Alice in #general]:`) pass the
-// prefixed string here, matching what `session.prompt(text)` receives;
-// observers that need the unattributed text would need a separate hook.
+// `userPrompt` is the text of this turn's request: the user's message for TUI
+// turns, the cron job's prompt for cron turns, or the rendered initial prompt
+// for subagent turns. Channel turns pass only what the people typed this turn,
+// one inbound message per line, without the conversation envelope, attribution
+// headers, or system reminders that `session.prompt(text)` receives; a
+// reminder-only channel turn passes ''. Distinct from `SessionPromptEvent.prompt`
+// (the assembling system prompt for cache-safe suffix mutation at session
+// creation time).
+//
+// `followUpContext` is set only by the channel router: the raw text of the
+// exchange right before this turn (the current speaker's previous message and
+// the agent's replies to it). A short follow-up ("and now?") carries no topic
+// of its own, so a retrieval plugin may search this when `userPrompt` alone
+// finds nothing. Absent or '' when there is no such exchange.
 export type SessionTurnStartEvent = {
   sessionId: string
   agentDir: string
   userPrompt: string
+  followUpContext?: string
   origin?: SessionOrigin
   // Mutable ref: plugin writes retrieval results here; server/router reads after hook returns.
   // Populated when a turn driver supplies a retrieval context bag.
