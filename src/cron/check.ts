@@ -51,8 +51,8 @@ export function renderCheckContext(stdout: string): string {
 
 // `quietFires` is undefined when the run record could not be read; the audit
 // then runs anyway rather than trusting a blank count. The audit only recovers
-// missed work: repairing the check is a revision, which the waste notice and
-// the cronSelfRevision guard bound, and a script edit here would bypass them.
+// missed work: repairing the check is a revision, which the maintenance turn
+// and the cronSelfRevision guard bound, and a script edit here would bypass them.
 export function renderCheckAudit(quietFires: number | undefined): string {
   return [
     '---',

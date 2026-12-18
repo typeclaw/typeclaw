@@ -843,6 +843,8 @@ async function startAgentRuntime(
       store: createCronRunStatsStore(cwd, console),
       agentTokensSince: createRecentTokenCounter(cwd, { windowMs: 7 * 24 * 60 * 60 * 1000, ttlMs: 60 * 60 * 1000 }),
     },
+    // Read at fire time; the scheduler below is armed only after this consumer exists.
+    liveJob: (id) => scheduler?.currentJobs().find((job) => job.id === id),
     invokeHandler: async (job) => {
       const snap = pluginRuntime.get()
       const registered = snap.registry.cronJobs.find((j) => j.globalId === job.id)

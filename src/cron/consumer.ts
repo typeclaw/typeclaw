@@ -27,13 +27,24 @@ import {
   COMPLETION_CHECK_SAMPLE_EVERY,
   completionCheckSampled,
   CRON_RUN_WINDOW,
+  type CronJobRunStats,
   type CronRunEntry,
   type CronRunStatsStore,
   bodyFingerprint,
   shouldSendCompletionCheck,
 } from './run-stats'
 import { type CronJob, type ExecJob, type HandlerJob, parseCronJson, type PromptJob } from './schema'
-import { createCronRunMeter, evaluateSelfReviseSignals, renderSelfReviseBlock, runEntry } from './self-revise'
+import {
+  createCronRunMeter,
+  evaluateSelfReviseSignals,
+  MAINTENANCE_TIMEOUT_MS,
+  maintenanceDue,
+  maintenanceOutcome,
+  maintenanceReason,
+  renderMaintenancePrompt,
+  type RunActivity,
+  runEntry,
+} from './self-revise'
 
 export type CronHandlerInvoker = (job: HandlerJob) => Promise<void>
 
@@ -112,9 +123,13 @@ export type CreateCronConsumerOptions = {
   // only for runs that pass coalescing, so a coalesced skip never consumes a
   // count. Optional so test fakes that don't exercise counts stay one-liners.
   countStore?: ConsumerCountStore
-  // Run history behind the self-revision notice (src/cron/self-revise.ts).
+  // Run history behind the maintenance turn (src/cron/self-revise.ts).
   // Optional so test fakes that don't exercise it stay one-liners.
   selfRevise?: CronSelfReviseDeps
+  // The job as the scheduler currently runs it, so a maintenance edit that was
+  // never reloaded is not counted as taking effect. Optional for test fakes,
+  // which then treat cron.json as live.
+  liveJob?: (id: string) => CronJob | undefined
   now?: () => number
   intervalNow?: () => number
   logger?: CronConsumerLogger
@@ -154,6 +169,7 @@ export function createCronConsumer({
   checkTimeoutMs = CHECK_TIMEOUT_MS,
   countStore,
   selfRevise,
+  liveJob,
   now = Date.now,
   intervalNow = () => performance.now(),
   logger = consoleLogger,
@@ -209,6 +225,7 @@ export function createCronConsumer({
               logger,
               cwd,
               selfRevise,
+              liveJob,
               runCheck,
               checkTimeoutMs,
               now,
@@ -258,6 +275,7 @@ type RunPromptDeps = {
   logger: CronConsumerLogger
   cwd: string
   selfRevise: CronSelfReviseDeps | undefined
+  liveJob: ((id: string) => CronJob | undefined) | undefined
   runCheck: CronCheckRunner | undefined
   checkTimeoutMs: number
   now: () => number
@@ -265,7 +283,7 @@ type RunPromptDeps = {
 
 async function runPrompt(
   job: PromptJob,
-  { createSessionForCron, stream, logger, cwd, selfRevise, runCheck, checkTimeoutMs, now }: RunPromptDeps,
+  { createSessionForCron, stream, logger, cwd, selfRevise, liveJob, runCheck, checkTimeoutMs, now }: RunPromptDeps,
 ): Promise<boolean> {
   if (job.subagent !== undefined) {
     // Propagate the cron job's role and origin into the spawned subagent.
@@ -332,38 +350,81 @@ async function runPrompt(
 
   const startedAt = now()
   const stats = await selfRevise.store.get(job.id)
-  let context = checkContext
-  // An audit only recovers missed work, so it gets no revision guidance.
+  // A prompt or check edit is a new workload, so only runs of the current body count.
+  const promptRuns = stats.runs.filter((run) => run.prompt === bodyFingerprint(job))
+  let maintenancePrompt: string | undefined
+  // An audit only recovers missed work, so it gets no maintenance turn.
   if (mayRevise && auditDue === undefined) {
     try {
       const signals = await evaluateSelfReviseSignals({
-        stats,
+        stats: { ...stats, runs: promptRuns },
         now: startedAt,
         agentTokensSince: selfRevise.agentTokensSince,
       })
-      const notice = renderSelfReviseBlock(job.id, signals, stats, job)
-      if (notice !== undefined) context = [checkContext, notice].filter((part) => part !== undefined).join('\n\n')
+      if (maintenanceDue(signals, stats, job, startedAt)) {
+        maintenancePrompt = renderMaintenancePrompt(job.id, signals, stats, job)
+      }
     } catch (e) {
       logger.warn(`[cron] ${job.id}: could not evaluate run stats: ${describe(e)}`)
     }
   }
   const meter = createCronRunMeter()
   if (mayRevise) await selfRevise.store.begin(job.id, job, startedAt)
-  // A prompt or check edit is a new workload, so only runs of the current body count.
-  const promptRuns = stats.runs.filter((run) => run.prompt === bodyFingerprint(job))
   const sendCheck = shouldSendCompletionCheck(promptRuns)
   let check: CronRunEntry['check']
+  // The job's own usage, frozen before the maintenance turn so the turn never
+  // feeds the waste signals it answers.
+  let workload: RunActivity | undefined
+  let maintenance: { ok: boolean; reply: string } | undefined
   const ok = await runUnattendedPrompt(job, createSession, logger, undefined, {
-    ...(context !== undefined ? { context } : {}),
+    ...(checkContext !== undefined ? { context: checkContext } : {}),
     observeSession: meter.observe,
     completionCheck: sendCheck ? (acted) => (check = acted ? 'acted' : 'idle') : false,
+    ...(maintenancePrompt !== undefined
+      ? {
+          maintenance: {
+            prompt: maintenancePrompt,
+            // A job turn that already revised its body used this run's revision.
+            begin: async () => {
+              workload = meter.result()
+              const onDisk = await readOwnJob(cwd, job.id)
+              return onDisk !== 'unreadable' && onDisk !== undefined && bodyFingerprint(onDisk) === bodyFingerprint(job)
+            },
+            end: (result) => {
+              maintenance = result
+            },
+          },
+        }
+      : {}),
   })
   // Only a run that reached the check counts as sampled out; a failed run
   // leaves the outcome unknown.
   if (!sendCheck && ok) check = 'skipped'
-  const revised = mayRevise && (await bodyChangedOnDisk(cwd, job))
+  const onDisk = mayRevise ? await readOwnJob(cwd, job.id) : 'unreadable'
+  const revised = onDisk !== 'unreadable' && onDisk !== undefined && bodyFingerprint(onDisk) !== bodyFingerprint(job)
   if (revised) logger.info(`[cron] ${job.id}: run revised its own prompt or check in cron.json`)
-  const entry: CronRunEntry = { ...runEntry(job, startedAt, meter.result()), ...(check ? { check } : {}) }
+  let maintenanceRecord: CronJobRunStats['maintenance']
+  if (maintenance !== undefined) {
+    const after = onDisk === 'unreadable' ? job : onDisk
+    const running = after === undefined ? undefined : liveJob?.(job.id)
+    const live =
+      liveJob === undefined ||
+      after === undefined ||
+      (running?.kind === 'prompt' && bodyFingerprint(running) === bodyFingerprint(after))
+    const outcome = maintenanceOutcome(job, after, { ok: maintenance.ok, live })
+    const changed = outcome !== 'unchanged' && outcome !== 'failed' && outcome !== 'not-activated'
+    const prior = stats.maintenance
+    const reason = changed ? undefined : maintenanceReason(maintenance.reply)
+    maintenanceRecord = {
+      at: now(),
+      body: changed && after !== undefined ? bodyFingerprint(after) : bodyFingerprint(job),
+      outcome,
+      streak: changed ? 0 : (prior?.body === bodyFingerprint(job) ? prior.streak : 0) + 1,
+      ...(reason !== undefined ? { reason } : {}),
+    }
+    logger.info(`[cron] ${job.id}: maintenance turn ${outcome}${reason !== undefined ? `: ${reason}` : ''}`)
+  }
+  const entry: CronRunEntry = { ...runEntry(job, startedAt, workload ?? meter.result()), ...(check ? { check } : {}) }
   const wasSampled = completionCheckSampled(promptRuns)
   const isSampled = completionCheckSampled([...promptRuns, entry])
   if (isSampled !== wasSampled) {
@@ -376,6 +437,7 @@ async function runPrompt(
   await selfRevise.store.record(job.id, entry, {
     ...(revised ? { selfRevisedAt: now() } : {}),
     ...(auditDue !== undefined && !ok ? { quietFires: auditDue } : {}),
+    ...(maintenanceRecord !== undefined ? { maintenance: maintenanceRecord } : {}),
   })
   return ok
 }
@@ -397,17 +459,18 @@ async function gateJob(job: PromptJob, runCheck: CronCheckRunner | undefined, ti
   }
 }
 
-// A prompt or check that differs after the run is counted as the run's own
-// revision. An operator edit landing during the run counts the same, which only
-// delays the job's next revision.
-async function bodyChangedOnDisk(cwd: string, job: PromptJob): Promise<boolean> {
+// The job's prompt entry as cron.json holds it now: undefined when it is gone
+// or no longer a prompt job. A prompt or check that differs after the run is
+// counted as the run's own revision. An operator edit landing during the run
+// counts the same, which only delays the job's next revision.
+async function readOwnJob(cwd: string, jobId: string): Promise<PromptJob | undefined | 'unreadable'> {
   try {
     const parsed = parseCronJson(await readConfigBaseline(join(cwd, 'cron.json')))
-    if (!parsed.ok) return false
-    const current = parsed.file.jobs.find((candidate) => candidate.id === job.id)
-    return current?.kind === 'prompt' && bodyFingerprint(current) !== bodyFingerprint(job)
+    if (!parsed.ok) return 'unreadable'
+    const current = parsed.file.jobs.find((candidate) => candidate.id === jobId)
+    return current?.kind === 'prompt' ? current : undefined
   } catch {
-    return false
+    return 'unreadable'
   }
 }
 
@@ -424,6 +487,14 @@ export async function runUnattendedPrompt(
     // `false` leaves the completion check out of this run; a callback hears
     // whether the check turn, when it ran, made any tool call.
     completionCheck?: false | ((acted: boolean) => void)
+    // A turn sent after the job's work and completion check on a successful
+    // run. `begin` runs first and may skip it; `end` hears whether the turn
+    // finished and its final reply. Its failure never fails the run.
+    maintenance?: {
+      prompt: string
+      begin: () => Promise<boolean>
+      end: (result: { ok: boolean; reply: string }) => void
+    }
   } = {},
 ): Promise<boolean> {
   const refs = resolveFallbackChain(getConfig().models, undefined)
@@ -573,14 +644,14 @@ export async function runUnattendedPrompt(
     try {
       const finalSession: CronSession = lastSession
       // Follow-up turns stay on this session so the original cron prompt is not replayed.
-      const promptFinal = async (text: string): Promise<void> => {
+      const promptFinal = async (text: string, turnSignal = signal): Promise<void> => {
         if (finalSession.session === undefined) {
           const turn = finalSession.prompt(text)
-          await (signal ? raceWithAbortSignal(turn, signal) : turn)
+          await (turnSignal ? raceWithAbortSignal(turn, turnSignal) : turn)
           return
         }
-        const reminder = promptWithSameRefRetryOnly(finalSession.session, text, undefined, { signal })
-        const turn = await (signal ? raceWithAbortSignal(reminder, signal) : reminder)
+        const reminder = promptWithSameRefRetryOnly(finalSession.session, text, undefined, { signal: turnSignal })
+        const turn = await (turnSignal ? raceWithAbortSignal(reminder, turnSignal) : reminder)
         if (!turn.success) throw turn.lastError ?? new Error('follow-up turn failed')
       }
       // A reminder turn is where the delegated work gets reported, so a provider
@@ -635,6 +706,34 @@ export async function runUnattendedPrompt(
         }
         await drainBackground(checkWatch)
       }
+      const maintenance = options.maintenance
+      if (
+        maintenance !== undefined &&
+        !watchWake &&
+        !reminderFailed &&
+        !signal?.aborted &&
+        (await maintenance.begin())
+      ) {
+        const deadline = AbortSignal.timeout(MAINTENANCE_TIMEOUT_MS)
+        const stopAtDeadline = () => {
+          void finalSession.session?.abort().catch((e) => logger.warn(`[cron] ${job.id}: abort failed: ${describe(e)}`))
+        }
+        deadline.addEventListener('abort', stopAtDeadline, { once: true })
+        let reply = ''
+        const stopWatchingReply = finalSession.session?.subscribe((event) => {
+          if (event.type === 'message_end' && event.message.role === 'assistant') reply = assistantText(event.message)
+        })
+        try {
+          await promptFinal(maintenance.prompt, signal ? AbortSignal.any([signal, deadline]) : deadline)
+          maintenance.end({ ok: true, reply })
+        } catch (e) {
+          logger.warn(`[cron] ${job.id}: maintenance turn failed: ${describe(e)}`)
+          maintenance.end({ ok: false, reply })
+        } finally {
+          deadline.removeEventListener('abort', stopAtDeadline)
+          stopWatchingReply?.()
+        }
+      }
       if (!signal?.aborted && finalSession.hooks && finalSession.sessionId !== undefined) {
         try {
           const idle = finalSession.hooks.runSessionIdle({
@@ -686,6 +785,14 @@ export const CRON_COMPLETION_CHECK_PROMPT = [
 
 function describe(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
+}
+
+function assistantText(message: { content?: unknown }): string {
+  if (!Array.isArray(message.content)) return ''
+  return message.content
+    .filter((part): part is { type: 'text'; text: string } => part?.type === 'text' && typeof part.text === 'string')
+    .map((part) => part.text)
+    .join('')
 }
 
 async function runExec(
