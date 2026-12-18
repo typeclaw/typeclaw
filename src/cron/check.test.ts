@@ -47,7 +47,13 @@ describe('auditVerdict', () => {
   test('reads the last verdict token across the replies', () => {
     expect(auditVerdict(['checked the feed', 'AUDIT_EMPTY'])).toBe('empty')
     expect(auditVerdict(['AUDIT_EMPTY', '새 항목을 찾아 게시했습니다.\nAUDIT_MISSED'])).toBe('missed')
-    expect(auditVerdict(['the source timed out. AUDIT_INCONCLUSIVE'])).toBe('inconclusive')
+    expect(auditVerdict(['the source timed out.\n`AUDIT_INCONCLUSIVE`'])).toBe('inconclusive')
+    expect(auditVerdict(['nothing new\n**AUDIT_EMPTY**'])).toBe('empty')
+  })
+
+  test('a token mentioned in prose or followed by more text is not a verdict', () => {
+    expect(auditVerdict(['I could not verify whether AUDIT_EMPTY applies.'])).toBe('inconclusive')
+    expect(auditVerdict(['AUDIT_EMPTY\nI will check again next time.'])).toBe('inconclusive')
   })
 
   test('no token, or a token run into other text, is inconclusive', () => {

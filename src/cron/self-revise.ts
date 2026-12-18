@@ -1,6 +1,7 @@
 import type { AgentSession } from '@/agent'
 import { addAssistantUsage, emptyTotals } from '@/usage'
 
+import { CHECK_TEST_RULE } from './check'
 import { bodyFingerprint, type CronJobRunStats, type CronRunEntry, type JobBody } from './run-stats'
 
 // A recurring prompt job re-derives its pipeline every run unless something
@@ -194,7 +195,7 @@ export function renderMaintenancePrompt(
     body.check === undefined
       ? `1. Can code tell reliably, before any model session starts, that a run has nothing to do? If so, write that test as a script in \`${dir}\` and add it as this job's \`check\`, for example \`"check": ["sh", "-c", "${dir}check.sh"]\`. A check exits 0 when there is nothing to do (no session starts), or prints what the prompt needs and exits 10 (the prompt runs with that output). Any other exit fails the fire, so a check that cannot reach its source must fail rather than exit 0. If this job runs above \`member\`, put the logic inline in the check's argv instead, because lower roles can rewrite files in \`workspace/\`.`
       : `1. Can code do more of the part that repeats, so fewer fires start a session or the prompt gets finished data? If so, write the new script at a fresh path in \`${dir}\` and point \`check\` at it, instead of editing the live script; if this job runs above \`member\`, change the inline argv instead.`,
-    '   Before you change the check, run the script yourself on the live source and confirm it exits 0 when there is nothing to do, and exits 10 with the right output when there is work. Telling the prompt to check first is not a check: the session still starts.',
+    `   Before you change the check, ${CHECK_TEST_RULE.charAt(0).toLowerCase()}${CHECK_TEST_RULE.slice(1)} If you cannot test it that way, do not add it. Telling the prompt to check first is not a check: the session still starts.`,
     `2. If no check can do that, name the requirement of this job that prevents it. You may still save work a run repeats (a script, a resolved id, a looked-up flag) in \`${dir}\` and change the prompt to use it.`,
     '',
     'Never drop or weaken a requirement of the job: the same output, the same posting conditions, the same recipients. Do not repeat the scheduled work, post to any channel, or mention this turn anywhere.',

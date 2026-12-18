@@ -31,7 +31,14 @@ export type CheckAuditCause = 'quiet' | 'probation' | 'missed'
 // Protocol tokens the audit run ends with, so the runtime learns what the
 // audit found without guessing from prose or tool use.
 export type AuditVerdict = 'empty' | 'missed' | 'inconclusive'
-const AUDIT_TOKEN = /\bAUDIT_(EMPTY|MISSED|INCONCLUSIVE)\b/g
+// Only a reply whose last non-blank line is the token alone counts, so a token
+// mentioned in prose ("I could not tell whether AUDIT_EMPTY applies") does not.
+const AUDIT_LINE = /^[`*_\s]*AUDIT_(EMPTY|MISSED|INCONCLUSIVE)[`*_\s.]*$/
+
+// Appended to an audit's completion check, so a follow-up that finds more
+// still ends with a verdict for the runtime to read.
+export const AUDIT_VERDICT_NOTE =
+  'This run is an audit: end your final reply with a last line that is exactly one verdict token, updated with anything this turn found: `AUDIT_EMPTY` if you verified directly that there was nothing to do, `AUDIT_MISSED` if there was work the check did not report (including work you already did in this run), or `AUDIT_INCONCLUSIVE` if you could not establish which. The token is read by the runtime and must not be posted.'
 
 export type CronCheckResult = { code: number; stdout: string; stderr: string }
 export type CronCheckRunner = (job: PromptJob, signal: AbortSignal) => Promise<CronCheckResult>
@@ -63,16 +70,30 @@ export function renderCheckContext(stdout: string): string {
   ].join('\n')
 }
 
+// A check usually records what it has seen, so running it for a test outside a
+// fire could mark real work as seen with nothing to do it. Shared by the
+// maintenance and repair turns.
+export const CHECK_TEST_RULE =
+  'Test it without touching its real state: point it at a copy of its state files or a scratch directory, or at fixtures, so the test cannot mark real items as seen. Confirm it exits 0 when there is nothing to do and exits 10 with the right output when there is work; a check that cannot reach its source must fail, never exit 0.'
+
 export function checkIdentity(check: readonly string[]): string {
   return Bun.hash(JSON.stringify(check)).toString(36)
 }
 
-// The last token wins, so a run that revises its view after the completion
-// check is read by its final answer. No token reads as inconclusive.
+// The last reply that ends with a token wins, so a run that revises its view
+// in the completion check is read by its final answer. None reads as
+// inconclusive.
 export function auditVerdict(replies: readonly string[]): AuditVerdict {
-  const tokens = [...replies.join('\n').matchAll(AUDIT_TOKEN)]
-  const last = tokens.at(-1)?.[1]
-  return last === 'EMPTY' ? 'empty' : last === 'MISSED' ? 'missed' : 'inconclusive'
+  let verdict: AuditVerdict = 'inconclusive'
+  for (const reply of replies) {
+    const last = reply
+      .split('\n')
+      .filter((line) => line.trim().length > 0)
+      .at(-1)
+    const token = last?.match(AUDIT_LINE)?.[1]
+    if (token !== undefined) verdict = token === 'EMPTY' ? 'empty' : token === 'MISSED' ? 'missed' : 'inconclusive'
+  }
+  return verdict
 }
 
 // `quietFires` is undefined when the run record could not be read; the audit
@@ -92,7 +113,7 @@ export function renderCheckAudit(quietFires: number | undefined, cause: CheckAud
     '',
     `${why} Find out directly whether there really was nothing to do.`,
     'If there was work, do it as the prompt asks. Leave the check and its script as they are. If there was nothing to do, end without posting anything.',
-    'End your final reply with exactly one of these tokens, which is read by the runtime and must not be posted: `AUDIT_EMPTY` if you verified directly that there was nothing to do, `AUDIT_MISSED` if there was work the check did not report (including work you already did in this run), or `AUDIT_INCONCLUSIVE` if you could not establish which.',
+    AUDIT_VERDICT_NOTE,
     '---',
   ].join('\n')
 }
@@ -108,8 +129,8 @@ export function renderCheckRepair(jobId: string): string {
     '',
     "This run's scheduled work is complete. An audit found that this job's `check` reported nothing to do while there was work. This turn has one task: fix the check or remove it.",
     '',
-    `Find why the check missed the work. If you can fix it, write the fixed script at a fresh path in \`${dir}\` and point \`check\` at it, or change the inline argv if this job runs above \`member\`. Run it yourself on the live source and confirm it exits 0 when there is nothing to do and exits 10 with the right output when there is work; a check that cannot reach its source must fail, never exit 0.`,
-    'If you cannot make it reliable, remove the `check` field so every fire runs the prompt again.',
+    `Find why the check missed the work. If you can fix it, write the fixed script at a fresh path in \`${dir}\` and point \`check\` at it, or change the inline argv if this job runs above \`member\`. ${CHECK_TEST_RULE}`,
+    'If you cannot make it reliable, or cannot test it without touching its real state, remove the `check` field so every fire runs the prompt again.',
     '',
     "Never drop or weaken a requirement of the job. Do not repeat the scheduled work, post to any channel, or mention this turn anywhere. Change only this job's `prompt` and `check` in cron.json, in one write, then call `reload`.",
     'End with one short line: what you changed, or why nothing could change.',
