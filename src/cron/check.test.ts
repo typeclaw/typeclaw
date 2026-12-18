@@ -9,7 +9,7 @@ import { createHookBus } from '@/plugin'
 import { buildSandboxedCommand } from '@/sandbox'
 import { createProbeRunner, ProbeRegistry, type ProbeCommand } from '@/watches/runner'
 
-import { createCronCheckRunner, gateFromCheck, renderCheckContext } from './check'
+import { auditVerdict, checkIdentity, createCronCheckRunner, gateFromCheck, renderCheckContext } from './check'
 import type { PromptJob } from './schema'
 
 const job: PromptJob = {
@@ -40,6 +40,33 @@ describe('gateFromCheck', () => {
       kind: 'failed',
       reason: 'check exited 1: no stderr',
     })
+  })
+})
+
+describe('auditVerdict', () => {
+  test('reads the last verdict token across the replies', () => {
+    expect(auditVerdict(['checked the feed', 'AUDIT_EMPTY'])).toBe('empty')
+    expect(auditVerdict(['AUDIT_EMPTY', '새 항목을 찾아 게시했습니다.\nAUDIT_MISSED'])).toBe('missed')
+    expect(auditVerdict(['the source timed out.\n`AUDIT_INCONCLUSIVE`'])).toBe('inconclusive')
+    expect(auditVerdict(['nothing new\n**AUDIT_EMPTY**'])).toBe('empty')
+  })
+
+  test('a token mentioned in prose or followed by more text is not a verdict', () => {
+    expect(auditVerdict(['I could not verify whether AUDIT_EMPTY applies.'])).toBe('inconclusive')
+    expect(auditVerdict(['AUDIT_EMPTY\nI will check again next time.'])).toBe('inconclusive')
+  })
+
+  test('no token, or a token run into other text, is inconclusive', () => {
+    expect(auditVerdict([])).toBe('inconclusive')
+    expect(auditVerdict(['nothing to do'])).toBe('inconclusive')
+    expect(auditVerdict(['XAUDIT_EMPTY'])).toBe('inconclusive')
+  })
+})
+
+describe('checkIdentity', () => {
+  test('is stable for the same argv and differs for another', () => {
+    expect(checkIdentity(['sh', '-c', 'a.sh'])).toBe(checkIdentity(['sh', '-c', 'a.sh']))
+    expect(checkIdentity(['sh', '-c', 'a.sh'])).not.toBe(checkIdentity(['sh', '-c', 'b.sh']))
   })
 })
 

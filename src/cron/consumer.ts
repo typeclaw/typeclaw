@@ -22,7 +22,20 @@ import { withToolOomPriorityArgv } from '@/container/tool-oom-priority'
 import type { HookBus } from '@/plugin'
 import type { Stream, Unsubscribe } from '@/stream'
 
-import { CHECK_AUDIT_EVERY, CHECK_TIMEOUT_MS, type CronCheckRunner, gateFromCheck, renderCheckAudit } from './check'
+import {
+  AUDIT_VERDICT_NOTE,
+  type AuditVerdict,
+  auditVerdict,
+  CHECK_AUDIT_EVERY,
+  CHECK_PROBATION_AUDITS,
+  CHECK_TIMEOUT_MS,
+  type CheckAuditCause,
+  checkIdentity,
+  type CronCheckRunner,
+  gateFromCheck,
+  renderCheckAudit,
+  renderCheckRepair,
+} from './check'
 import {
   COMPLETION_CHECK_SAMPLE_EVERY,
   completionCheckSampled,
@@ -42,6 +55,7 @@ import {
   maintenanceOutcome,
   maintenanceReason,
   renderMaintenancePrompt,
+  revisionAllowed,
   type RunActivity,
   runEntry,
 } from './self-revise'
@@ -322,20 +336,27 @@ async function runPrompt(
   // Set while auditing: the quiet count to keep if the audit run fails, so the
   // next quiet fire audits again (an unreadable record restarts just below due).
   let auditDue: number | undefined
+  let audit: CheckAuditCause | undefined
   if (job.check !== undefined) {
     const gate = await gateJob(job, runCheck, checkTimeoutMs)
     if (gate.kind === 'quiet') {
       const quietFires = selfRevise === undefined ? 0 : await selfRevise.store.recordQuiet(job.id)
-      if (quietFires !== undefined && quietFires < CHECK_AUDIT_EVERY) {
+      const held = selfRevise === undefined ? undefined : heldForAudit(await selfRevise.store.get(job.id), job.check)
+      if (held === undefined && quietFires !== undefined && quietFires < CHECK_AUDIT_EVERY) {
         logger.info(`[cron] ${job.id}: check found nothing to do; no session this fire`)
         return true
       }
       logger.info(
-        quietFires === undefined
-          ? `[cron] ${job.id}: check quiet but the run record could not be read or saved; running the prompt once to audit it`
-          : `[cron] ${job.id}: check quiet for ${quietFires} fires in a row; running the prompt once to audit it`,
+        held === 'probation'
+          ? `[cron] ${job.id}: check quiet while on probation; running the prompt to audit it`
+          : held === 'missed'
+            ? `[cron] ${job.id}: check quiet after an audit caught it missing work; running the prompt to audit it`
+            : quietFires === undefined
+              ? `[cron] ${job.id}: check quiet but the run record could not be read or saved; running the prompt once to audit it`
+              : `[cron] ${job.id}: check quiet for ${quietFires} fires in a row; running the prompt once to audit it`,
       )
-      checkContext = renderCheckAudit(quietFires)
+      audit = held ?? 'quiet'
+      checkContext = renderCheckAudit(quietFires, audit)
       auditDue = quietFires ?? CHECK_AUDIT_EVERY - 1
     } else if (gate.kind === 'failed') {
       logger.error(`[cron] ${job.id}: check failed, so the prompt did not run: ${gate.reason}`)
@@ -355,8 +376,9 @@ async function runPrompt(
   // A prompt or check edit is a new workload, so only runs of the current body count.
   const promptRuns = stats.runs.filter((run) => run.prompt === bodyFingerprint(job))
   let maintenancePrompt: string | undefined
-  // An audit only recovers missed work, so it gets no maintenance turn.
-  if (mayRevise && auditDue === undefined) {
+  // An audit only recovers missed work, so it gets no waste maintenance; a
+  // check it caught missing work gets a repair turn instead (see `begin`).
+  if (mayRevise && audit === undefined) {
     try {
       const signals = await evaluateSelfReviseSignals({
         stats: { ...stats, runs: promptRuns },
@@ -390,19 +412,46 @@ async function runPrompt(
   // feeds the waste signals it answers.
   let workload: RunActivity | undefined
   let maintenance: { ok: boolean; reply: string } | undefined
+  // The job's replies, for an audit's verdict token.
+  const replies: string[] = []
+  let verdict: AuditVerdict | undefined
+  const repairPending =
+    job.check !== undefined && stats.checkMissed !== undefined && stats.checkMissed.check === checkIdentity(job.check)
+  const mayMaintain =
+    mayRevise && (maintenancePrompt !== undefined || (job.check !== undefined && revisionAllowed(stats, startedAt)))
   const ok = await runUnattendedPrompt(job, createSession, logger, undefined, {
     ...(checkContext !== undefined ? { context: checkContext } : {}),
-    observeSession: meter.observe,
+    observeSession: (session) => {
+      // Attempts run one after another; only the last, successful one's replies count.
+      replies.length = 0
+      const stopMeter = meter.observe(session)
+      const stopReplies = session.subscribe((event) => {
+        if (event.type === 'message_end' && event.message.role === 'assistant')
+          replies.push(assistantText(event.message))
+      })
+      return () => {
+        stopMeter()
+        stopReplies()
+      }
+    },
     completionCheck: sendCheck ? (acted) => (check = acted ? 'acted' : 'idle') : false,
-    ...(maintenancePrompt !== undefined && !pending
+    ...(audit !== undefined ? { completionCheckNote: AUDIT_VERDICT_NOTE } : {}),
+    ...(mayMaintain && !pending
       ? {
           maintenance: {
-            prompt: maintenancePrompt,
-            // A job turn that already revised its body used this run's revision.
             begin: async () => {
               workload = meter.result()
+              if (audit !== undefined) verdict = auditVerdict(replies)
+              // A job turn that already revised its body used this run's revision.
               const onDisk = await readOwnJob(cwd, job.id)
-              return onDisk !== 'unreadable' && onDisk !== undefined && bodyFingerprint(onDisk) === bodyFingerprint(job)
+              if (onDisk === 'unreadable' || onDisk === undefined || bodyFingerprint(onDisk) !== bodyFingerprint(job)) {
+                return undefined
+              }
+              // A check that hides work outranks waste, and skips its signals and back-off.
+              if ((repairPending || verdict === 'missed') && revisionAllowed(stats, startedAt)) {
+                return renderCheckRepair(job.id, selfRevise.seesWorkspace(job))
+              }
+              return maintenancePrompt
             },
             end: (result) => {
               maintenance = result
@@ -439,6 +488,29 @@ async function runPrompt(
     }
     logger.info(`[cron] ${job.id}: maintenance turn ${outcome}${reason !== undefined ? `: ${reason}` : ''}`)
   }
+  let probation: CronJobRunStats['probation'] | null | undefined
+  let checkMissed: CronJobRunStats['checkMissed'] | null | undefined
+  if (audit !== undefined && ok && job.check !== undefined) {
+    verdict ??= auditVerdict(replies)
+    logger.info(`[cron] ${job.id}: audit verdict ${verdict}`)
+    const id = checkIdentity(job.check)
+    if (verdict === 'missed') {
+      checkMissed = { check: id, at: now() }
+    } else if (verdict === 'empty' && audit === 'probation') {
+      const verified = (stats.probation?.verified ?? 0) + 1
+      probation = verified >= CHECK_PROBATION_AUDITS ? null : { check: id, verified }
+      if (probation === null) logger.info(`[cron] ${job.id}: check passed probation`)
+    }
+  }
+  // A run that installs or replaces its check starts that check on probation.
+  if (revised) {
+    const next = onDisk.check === undefined ? undefined : checkIdentity(onDisk.check)
+    if (next !== (job.check === undefined ? undefined : checkIdentity(job.check))) {
+      // The old check's hold stays: it is keyed to that check, so it keeps
+      // auditing the old check until a reload puts the replacement live.
+      probation = next === undefined ? null : { check: next, verified: 0 }
+    }
+  }
   const entry: CronRunEntry = { ...runEntry(job, startedAt, workload ?? meter.result()), ...(check ? { check } : {}) }
   const wasSampled = completionCheckSampled(promptRuns)
   const isSampled = completionCheckSampled([...promptRuns, entry])
@@ -453,8 +525,20 @@ async function runPrompt(
     ...(revised ? { selfRevisedAt: now() } : {}),
     ...(auditDue !== undefined && !ok ? { quietFires: auditDue } : {}),
     ...(maintenanceRecord !== undefined ? { maintenance: maintenanceRecord } : {}),
+    ...(probation !== undefined ? { probation } : {}),
+    ...(checkMissed !== undefined ? { checkMissed } : {}),
   })
   return ok
+}
+
+// A quiet fire of a check still on probation, or one an audit caught missing
+// work, runs the prompt as an audit. Both are keyed to the check itself, so a
+// changed check, however it changed, is never held for the old one's record.
+function heldForAudit(stats: CronJobRunStats, check: readonly string[]): CheckAuditCause | undefined {
+  const id = checkIdentity(check)
+  if (stats.checkMissed?.check === id) return 'missed'
+  if (stats.probation?.check === id) return 'probation'
+  return undefined
 }
 
 async function gateJob(job: PromptJob, runCheck: CronCheckRunner | undefined, timeoutMs: number) {
@@ -502,12 +586,14 @@ export async function runUnattendedPrompt(
     // `false` leaves the completion check out of this run; a callback hears
     // whether the check turn, when it ran, made any tool call.
     completionCheck?: false | ((acted: boolean) => void)
+    // Appended to the completion check prompt for this run.
+    completionCheckNote?: string
     // A turn sent after the job's work and completion check on a successful
-    // run. `begin` runs first and may skip it; `end` hears whether the turn
-    // finished and its final reply. Its failure never fails the run.
+    // run. `begin` runs first and returns the turn's text, or undefined to skip
+    // it; `end` hears whether the turn finished and its final reply. Its
+    // failure never fails the run.
     maintenance?: {
-      prompt: string
-      begin: () => Promise<boolean>
+      begin: () => Promise<string | undefined>
       end: (result: { ok: boolean; reply: string }) => void
     }
   } = {},
@@ -712,7 +798,11 @@ export async function runUnattendedPrompt(
           }
         })
         try {
-          await promptFinal(CRON_COMPLETION_CHECK_PROMPT)
+          await promptFinal(
+            options.completionCheckNote === undefined
+              ? CRON_COMPLETION_CHECK_PROMPT
+              : `${CRON_COMPLETION_CHECK_PROMPT}\n\n${options.completionCheckNote}`,
+          )
           if (acted || finished) options.completionCheck?.(acted)
         } catch (e) {
           logger.warn(`[cron] ${job.id}: completion check turn failed: ${describe(e)}`)
@@ -722,13 +812,11 @@ export async function runUnattendedPrompt(
         await drainBackground(checkWatch)
       }
       const maintenance = options.maintenance
-      if (
-        maintenance !== undefined &&
-        !watchWake &&
-        !reminderFailed &&
-        !signal?.aborted &&
-        (await maintenance.begin())
-      ) {
+      const maintenancePrompt =
+        maintenance !== undefined && !watchWake && !reminderFailed && !signal?.aborted
+          ? await maintenance.begin()
+          : undefined
+      if (maintenance !== undefined && maintenancePrompt !== undefined) {
         const deadline = AbortSignal.timeout(MAINTENANCE_TIMEOUT_MS)
         const stopAtDeadline = () => {
           void finalSession.session?.abort().catch((e) => logger.warn(`[cron] ${job.id}: abort failed: ${describe(e)}`))
@@ -744,7 +832,7 @@ export async function runUnattendedPrompt(
           }
         })
         try {
-          await promptFinal(maintenance.prompt, signal ? AbortSignal.any([signal, deadline]) : deadline)
+          await promptFinal(maintenancePrompt, signal ? AbortSignal.any([signal, deadline]) : deadline)
           maintenance.end({ ok: finished || finalSession.session === undefined, reply })
         } catch (e) {
           logger.warn(`[cron] ${job.id}: maintenance turn failed: ${describe(e)}`)

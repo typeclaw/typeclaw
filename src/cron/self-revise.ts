@@ -1,6 +1,7 @@
 import type { AgentSession } from '@/agent'
 import { addAssistantUsage, emptyTotals } from '@/usage'
 
+import { CHECK_TEST_RULE } from './check'
 import { bodyFingerprint, type CronJobRunStats, type CronRunEntry, type JobBody } from './run-stats'
 
 // A recurring prompt job re-derives its pipeline every run unless something
@@ -124,10 +125,16 @@ export function maintenanceDue(
   now: number,
 ): boolean {
   if (!signals.some((s) => s.kind !== 'recent-revision')) return false
-  if (stats.lastSelfRevisionAt !== undefined && now - stats.lastSelfRevisionAt < DAY_MS) return false
+  if (!revisionAllowed(stats, now)) return false
   const last = stats.maintenance
   if (last === undefined || last.body !== bodyFingerprint(body) || last.streak === 0) return true
   return now >= last.at + maintenanceBackoffMs(last.streak)
+}
+
+// Mirrors the cronSelfRevision guard's daily limit, so no turn is sent that
+// the guard would refuse to let change anything.
+export function revisionAllowed(stats: CronJobRunStats, now: number): boolean {
+  return stats.lastSelfRevisionAt === undefined || now - stats.lastSelfRevisionAt >= DAY_MS
 }
 
 export function maintenanceBackoffMs(streak: number): number {
@@ -224,8 +231,7 @@ function publicSteps(jobId: string, body: JobBody): string[] {
 const CHECK_CONTRACT =
   'A check exits 0 when there is nothing to do (no session starts), or prints what the prompt needs and exits 10 (the prompt runs with that output). Any other exit fails the fire, so a check that cannot reach its source must fail rather than exit 0.'
 
-const CHECK_TEST_STEP =
-  '   Before you change the check, run it yourself on the live source and confirm it exits 0 when there is nothing to do, and exits 10 with the right output when there is work. Telling the prompt to check first is not a check: the session still starts.'
+const CHECK_TEST_STEP = `   Before you change the check, ${CHECK_TEST_RULE.charAt(0).toLowerCase()}${CHECK_TEST_RULE.slice(1)} If you cannot test it that way, do not add it. Telling the prompt to check first is not a check: the session still starts.`
 
 function recentlyRevised({ runs, lastSelfRevisionAt }: CronJobRunStats): boolean {
   if (lastSelfRevisionAt === undefined) return false
