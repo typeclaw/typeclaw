@@ -12296,24 +12296,30 @@ function composeFollowUpContext(
 ): string {
   const trigger = batch.at(-1)
   if (trigger === undefined || trigger.authorIsBot) return ''
-  const remembered = previousExchange(
+  // Observed rows were posted after the last turn (or are the cold-start
+  // scrollback), so a speaker message there is newer than anything remembered,
+  // e.g. a correction sent without waking the agent. Without a batch time,
+  // "before this batch" is unknown and only the remembered turns are used.
+  const batchStart = Math.min(...batch.flatMap((b) => (b.ts > 0 ? [b.ts] : [])))
+  if (batchStart !== Infinity) {
+    const earlier = observed
+      .filter((o) => o.ts > 0 && o.ts < batchStart && o.fromParentChannel !== true)
+      .toSorted((a, b) => a.ts - b.ts)
+    // Some adapters show the agent's own account as a user, not a bot.
+    const isSelf = (o: ObservedInbound): boolean => selfId !== undefined && o.authorId === selfId
+    const fromObserved = previousExchange(
+      earlier,
+      (o) => o.authorId === trigger.authorId,
+      isSelf,
+      (o) => !o.authorIsBot && !isSelf(o),
+    )
+    if (fromObserved !== '') return fromObserved
+  }
+  return previousExchange(
     conversation,
     (line) => line.author === 'other' && line.authorId === trigger.authorId,
     (line) => line.author === 'agent',
     (line) => line.author === 'other',
-  )
-  if (remembered !== '') return remembered
-  const batchStart = Math.min(...batch.flatMap((b) => (b.ts > 0 ? [b.ts] : [])))
-  // Without a batch time, "before this batch" is unknown.
-  if (batchStart === Infinity) return ''
-  const earlier = observed
-    .filter((o) => o.ts > 0 && o.ts < batchStart && o.fromParentChannel !== true)
-    .toSorted((a, b) => a.ts - b.ts)
-  return previousExchange(
-    earlier,
-    (o) => o.authorId === trigger.authorId,
-    (o) => selfId !== undefined && o.authorId === selfId,
-    (o) => !o.authorIsBot,
   )
 }
 

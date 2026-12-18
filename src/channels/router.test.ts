@@ -3621,6 +3621,75 @@ describe('ChannelRouter engagement and prompt composition', () => {
       },
     )
 
+    test('a cold-start follow-up keeps the agent reply when history shows the agent as a user', async () => {
+      const { hooks, events } = captureTurnStarts()
+      const { router } = makeRouter(await tempDir(), { hooks })
+      router.registerSelfIdentity('discord-bot', () => ({ id: 'bot' }))
+      router.registerHistory('discord-bot', async () => ({
+        ok: true,
+        messages: [
+          historyMessage({
+            externalMessageId: 'h1',
+            authorId: 'alice',
+            text: 'Where is my parcel?',
+            ts: FIXED_INBOUND_TS - 5000,
+          }),
+          historyMessage({
+            externalMessageId: 'h2',
+            authorId: 'bot',
+            text: 'It cleared customs.',
+            ts: FIXED_INBOUND_TS - 4000,
+            isBot: false,
+          }),
+        ],
+      }))
+
+      await router.route(inboundForSelf('bot', { text: 'and now?' }))
+      await router.__testing!.flushDebounce(KEY)
+
+      expect(events[0]!.followUpContext).toBe('Where is my parcel?\nIt cleared customs.')
+    })
+
+    test('a warm follow-up prefers a newer message the speaker posted without waking the agent', async () => {
+      // given: a mention-only room where the speaker corrects the topic without a mention
+      const { hooks, events } = captureTurnStarts()
+      const { router, sessions } = makeRouter(await tempDir(), {
+        hooks,
+        config: {
+          engagement: { trigger: ['mention'], stickiness: 'off' },
+          enabled: true,
+          history: defaultHistoryConfig(),
+        },
+      })
+      router.registerOutbound(KEY.adapter, async () => ({ ok: true }))
+      await router.route(inbound({ isBotMention: true, authorId: 'carol', authorName: 'carol', text: 'hi' }))
+      await router.__testing!.flushDebounce(KEY)
+      await router.route(inbound({ isBotMention: true, text: 'Where is my DHL parcel?', ts: FIXED_INBOUND_TS + 1000 }))
+      sessions[0]!.onPrompt = async () => {
+        await router.send({ ...KEY, text: 'It cleared customs.' }, { authorSessionId: 'ses_fake_1' })
+      }
+      await router.__testing!.flushDebounce(KEY)
+      sessions[0]!.onPrompt = undefined
+      await router.route(
+        inbound({
+          isBotMention: false,
+          externalMessageId: 'm-fix',
+          text: 'I meant the FedEx one',
+          ts: FIXED_INBOUND_TS + 2000,
+        }),
+      )
+
+      // when
+      await router.route(
+        inbound({ isBotMention: true, externalMessageId: 'm-now', text: 'and now?', ts: FIXED_INBOUND_TS + 3000 }),
+      )
+      await router.__testing!.flushDebounce(KEY)
+
+      // then
+      expect(events.at(-1)!.userPrompt).toBe('and now?')
+      expect(events.at(-1)!.followUpContext).toBe('I meant the FedEx one')
+    })
+
     test('a warm follow-up carries the previous turn and the agent reply to it', async () => {
       const dir = await tempDir()
       const { hooks, events } = captureTurnStarts()
