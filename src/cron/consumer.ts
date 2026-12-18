@@ -159,6 +159,8 @@ export type ConsumerCountStore = {
 export type CronSelfReviseDeps = {
   store: CronRunStatsStore
   agentTokensSince: (since: number) => Promise<number>
+  // Whether the job's role can see workspace/; the notice names public/ otherwise.
+  seesWorkspace: (job: PromptJob) => boolean
 }
 
 export type CronConsumer = {
@@ -384,7 +386,7 @@ async function runPrompt(
         agentTokensSince: selfRevise.agentTokensSince,
       })
       if (maintenanceDue(signals, stats, job, startedAt)) {
-        maintenancePrompt = renderMaintenancePrompt(job.id, signals, stats, job)
+        maintenancePrompt = renderMaintenancePrompt(job.id, signals, stats, job, selfRevise.seesWorkspace(job))
       }
     } catch (e) {
       logger.warn(`[cron] ${job.id}: could not evaluate run stats: ${describe(e)}`)

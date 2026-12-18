@@ -2,6 +2,14 @@ import type { MatchRule } from './match-rule'
 
 export type BuiltinRoleName = 'owner' | 'trusted' | 'member' | 'guest'
 
+// Any one of these lets a role see workspace/, memory/, and sessions/; the
+// bypass tiers keep custom roles that never name fs.see.private working.
+export const PRIVATE_SURFACE_PERMISSIONS: readonly string[] = [
+  'fs.see.private',
+  'security.bypass.low',
+  'security.bypass.medium',
+]
+
 export const BUILTIN_ROLE_NAMES: readonly BuiltinRoleName[] = ['owner', 'trusted', 'member', 'guest']
 
 // Core-owned permission strings; not contributed by plugins. The security

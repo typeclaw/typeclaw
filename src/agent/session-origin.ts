@@ -2,6 +2,7 @@ import { toRef } from '@/channels/adapters/webex-id-ref'
 import { MEMBERSHIP_FRESHNESS_MS, type MembershipCount } from '@/channels/membership'
 import type { AdapterId } from '@/channels/schema'
 import type { ChannelSelfIdentity, GithubReviewFollowupRound, InboundMessage, ReactionRef } from '@/channels/types'
+import { PRIVATE_SURFACE_PERMISSIONS } from '@/permissions/builtins'
 
 export type ChannelParticipant = {
   authorId: string
@@ -276,7 +277,7 @@ export function renderSessionOrigin(
     case 'tui':
       return withRoleContext(renderTuiOrigin(), roleContext, origin.kind)
     case 'cron':
-      return withRoleContext(renderCronOrigin(origin), roleContext, origin.kind)
+      return withRoleContext(renderCronOrigin(origin, roleContext), roleContext, origin.kind)
     case 'channel':
       return withRoleContext(renderChannelOrigin(origin, now), roleContext, origin.kind)
     case 'subagent':
@@ -373,7 +374,7 @@ function renderTuiOrigin(): string {
   ].join('\n')
 }
 
-function renderCronOrigin(origin: Extract<SessionOrigin, { kind: 'cron' }>): string {
+function renderCronOrigin(origin: Extract<SessionOrigin, { kind: 'cron' }>, roleContext?: SessionRoleContext): string {
   return [
     '## Session origin',
     '',
@@ -396,10 +397,19 @@ function renderCronOrigin(origin: Extract<SessionOrigin, { kind: 'cron' }>): str
     'access, billing), and never post that one recovered, even when the job',
     'prompt asks you to report errors or recoveries. Outages and recoveries of',
     'what the job monitors are results: report them as the prompt asks.',
-    ...(origin.jobKind === 'prompt'
-      ? ['', `Files this job reuses across runs belong in \`workspace/cron/${origin.jobId}/\`.`]
-      : []),
+    ...(origin.jobKind === 'prompt' ? ['', renderCronJobFiles(origin.jobId, roleContext)] : []),
   ].join('\n')
+}
+
+// A role that cannot see the private surface has workspace/ masked, so its
+// job files go to the guest-visible public/ instead. Without a resolved role
+// (no permission service) the job keeps the workspace/ default.
+function renderCronJobFiles(jobId: string, roleContext: SessionRoleContext | undefined): string {
+  const masked =
+    roleContext !== undefined && !roleContext.permissions.some((p) => PRIVATE_SURFACE_PERMISSIONS.includes(p))
+  return masked
+    ? `Files this job reuses across runs belong in \`public/cron/${jobId}/\`: \`workspace/\` is hidden from this job's role. Any role can rewrite \`public/\`, so keep only data there, never a script this job runs.`
+    : `Files this job reuses across runs belong in \`workspace/cron/${jobId}/\`.`
 }
 
 function renderSystemOrigin(origin: { component: string; reason?: string; triggeredBy?: SessionOrigin }): string {

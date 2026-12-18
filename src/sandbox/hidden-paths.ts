@@ -4,7 +4,7 @@ import { join, sep } from 'node:path'
 
 import type { SessionOrigin } from '@/agent/session-origin'
 import { CREDENTIAL_STAGING_RELATIVE_DIR, ensureOwnerOnlyDir } from '@/init/staged-write'
-import { CORE_PERMISSIONS } from '@/permissions/builtins'
+import { CORE_PERMISSIONS, PRIVATE_SURFACE_PERMISSIONS } from '@/permissions/builtins'
 import type { PermissionService } from '@/permissions/permissions'
 
 import {
@@ -66,11 +66,7 @@ export function canWriteAgentRootInSandbox(permissions: PermissionService, origi
 }
 
 export function canSeePrivateSurface(permissions: PermissionService, origin: SessionOrigin | undefined): boolean {
-  return (
-    permissions.has(origin, CORE_PERMISSIONS.fsSeePrivate) ||
-    permissions.has(origin, 'security.bypass.low') ||
-    permissions.has(origin, 'security.bypass.medium')
-  )
+  return PRIVATE_SURFACE_PERMISSIONS.some((permission) => permissions.has(origin, permission))
 }
 
 // SECURITY / bwrap contract: the mask ops REQUIRE a pre-existing target.
