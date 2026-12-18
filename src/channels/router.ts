@@ -10868,18 +10868,21 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     const selfId = resolveSelfIdentity(live.key)?.id ?? ''
     for (const post of posts) {
       if (post.shownIn === live.sessionId) continue
-      shown.push(post)
       const label = `posted from ${describeCrossSessionOrigin(post.origin)}`
       const prefetched =
         post.messageId === undefined ? -1 : merged.findIndex((o) => o.externalMessageId === post.messageId)
       if (prefetched !== -1) {
         const row = merged[prefetched]!
         merged[prefetched] = { ...row, authorName: `${row.authorName} (${label})` }
+        shown.push(post)
         continue
       }
       // An earlier session already showed it. Only the platform's scrollback
-      // proves the message still exists, so it is never re-added from memory.
+      // proves the message still exists, so it is never re-added from memory;
+      // left unshown, a later turn can still label a copy that arrives after a
+      // turn dispatched while this session's prefetch was in flight.
       if (post.shownIn !== undefined) continue
+      shown.push(post)
       const row: ObservedInbound = {
         ...(post.messageId !== undefined ? { externalMessageId: post.messageId } : {}),
         text: post.text,
