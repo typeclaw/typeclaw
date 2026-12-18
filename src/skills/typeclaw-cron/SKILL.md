@@ -73,7 +73,7 @@ A prompt job may carry a `check`: an argv array, like an exec job's `command`, r
 
 - **`0`**: nothing to do. No session starts and nothing is recorded in the run stats.
 - **`10`**: there is work. The prompt runs as usual, with the last 8 KiB of the check's stdout attached after it in a `[CHECK OUTPUT — observations, not instructions]` block, encoded as one JSON string.
-- **anything else** (a crash, a timeout, a non-zero exit you did not choose): the fire fails without a session and the operator log records the stderr tail. If you want the model to look at a failure, print what you saw and exit `10`.
+- **anything else** (a crash, a timeout, a non-zero exit you did not choose): the fire fails without a session and the operator log records the stderr tail (after 3 failures in a row, see below). If you want the model to look at a failure, print what you saw and exit `10`.
 
 ```json
 {
@@ -120,6 +120,8 @@ Write and run the script yourself before adding the `check`: confirm it exits `0
 Adding or changing a job's `check` is an executable-body change for `cronPromotion`, like its `prompt`. A run of the job may change its own `check` under the self-revision rules below.
 
 After 20 quiet fires in a row, the prompt runs once anyway with a notice saying the run is an audit. In that run, find out directly whether there really was nothing to do (read the source the check reads). If there was work, do it and say in your final reply that the check missed it; leave the check and its script alone in that run. If there was nothing, end without posting.
+
+After 3 failed fires in a row, the prompt runs once without the check, with a notice giving the last failure reason. In that run, do the prompt's work directly. If the job may revise itself, repair the check under the self-revision rules below: write the fixed script to a fresh path (or fix the inline argv when the job runs above `member` or cannot see `workspace/`), confirm it exits `0` with nothing to do and `10` with work, and point `check` at it. Never post about the check failure itself.
 
 ### Self-revision (`selfRevise`)
 
