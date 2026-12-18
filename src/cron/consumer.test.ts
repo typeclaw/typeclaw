@@ -1799,7 +1799,11 @@ describe('self-revision', () => {
     const consumer = createCronConsumer({
       stream,
       cwd: root,
-      selfRevise: { store: createCronRunStatsStore(root, silentLogger), agentTokensSince: async () => 1_000_000_000 },
+      selfRevise: {
+        store: createCronRunStatsStore(root, silentLogger),
+        agentTokensSince: async () => 1_000_000_000,
+        seesWorkspace: () => true,
+      },
       logger: {
         ...silentLogger,
         info: (m) => {
@@ -1847,7 +1851,7 @@ describe('self-revision', () => {
 
     // then
     expect(signals.map((s) => s.kind)).toEqual(['noop-rate'])
-    expect(prompts[0]).toEndWith(`check the feed\n\n${renderSelfReviseBlock(job.id, signals, stats, job)}`)
+    expect(prompts[0]).toEndWith(`check the feed\n\n${renderSelfReviseBlock(job.id, signals, stats, job, true)}`)
   })
 
   test('no notice without a signal or with selfRevise off', async () => {
@@ -2048,7 +2052,11 @@ describe('self-revision', () => {
       const consumer = createCronConsumer({
         stream,
         cwd: root,
-        selfRevise: { store: createCronRunStatsStore(root, silentLogger), agentTokensSince: async () => 0 },
+        selfRevise: {
+          store: createCronRunStatsStore(root, silentLogger),
+          agentTokensSince: async () => 0,
+          seesWorkspace: () => true,
+        },
         logger: silentLogger,
         createSessionForCron: async () =>
           meteredSession(async (t) => void prompts.push(t), { tokens: 1, posts: false }),
@@ -2086,7 +2094,11 @@ describe('check gate', () => {
     const consumer = createCronConsumer({
       stream,
       cwd: root,
-      selfRevise: { store: createCronRunStatsStore(root, silentLogger), agentTokensSince: async () => 1e9 },
+      selfRevise: {
+        store: createCronRunStatsStore(root, silentLogger),
+        agentTokensSince: async () => 1e9,
+        seesWorkspace: () => true,
+      },
       ...(runCheck !== undefined
         ? {
             runCheck: (j: PromptJob, signal: AbortSignal) => {
@@ -2230,7 +2242,7 @@ describe('check gate', () => {
 
     // then
     expect(prompts[0]).toEndWith(
-      `\nReport new tracking events.\n\n${renderCheckContext('event')}\n\n${renderSelfReviseBlock(job.id, signals, stats, job)}`,
+      `\nReport new tracking events.\n\n${renderCheckContext('event')}\n\n${renderSelfReviseBlock(job.id, signals, stats, job, true)}`,
     )
   })
 })
@@ -2254,7 +2266,11 @@ describe('check audit', () => {
     const consumer = createCronConsumer({
       stream,
       cwd: root,
-      selfRevise: { store: createCronRunStatsStore(root, silentLogger), agentTokensSince: async () => 1e9 },
+      selfRevise: {
+        store: createCronRunStatsStore(root, silentLogger),
+        agentTokensSince: async () => 1e9,
+        seesWorkspace: () => true,
+      },
       runCheck: async () => ({ code, stdout: code === 10 ? 'event' : '', stderr: '' }),
       logger: {
         ...silentLogger,

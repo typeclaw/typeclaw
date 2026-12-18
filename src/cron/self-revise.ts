@@ -105,6 +105,7 @@ export function renderSelfReviseBlock(
   signals: readonly SelfReviseSignal[],
   stats: CronJobRunStats,
   body: JobBody,
+  seesWorkspace: boolean,
 ): string | undefined {
   if (signals.length === 0) return undefined
   const runs = stats.runs.length
@@ -115,18 +116,38 @@ export function renderSelfReviseBlock(
     const { before, since } = splitAtPromptChange(stats.runs, bodyFingerprint(body))
     lines.push(`This job revised itself recently. Before: ${summarize(before)}. Since: ${summarize(since)}.`)
   }
-  const dir = `workspace/cron/${jobId}/`
+  lines.push(...(seesWorkspace ? workspaceGuidance(jobId, body) : publicGuidance(jobId, body)))
   lines.push(
-    `If this run repeats discovery an earlier run already did, save the reusable part in \`${dir}\` and update this job's own \`prompt\` in cron.json to use it.`,
-    body.check === undefined
-      ? `If code can do the part that repeats (finding out whether there is anything new, or fetching and parsing the data), move it into a script in \`${dir}\` and add it as this job's \`check\`, for example \`"check": ["sh", "-c", "${dir}check.sh"]\`. The check runs before any session: it exits 0 when there is nothing to do (no session starts) or prints what it found and exits 10 (the prompt then runs with that output). Before adding it, run the script yourself and confirm it exits 0 on a run with nothing to do and 10 with the right output on one with work. If this job runs above \`member\`, put the logic inline in the check's argv instead, because lower roles can rewrite files in \`workspace/\`.`
-      : `If code could do more of the part that repeats, move it into this job's \`check\` so the prompt gets finished data: write the new script at a fresh path in \`${dir}\` and point \`check\` at it in this revision instead of editing the live script, or change the inline argv if this job runs above \`member\`.`,
     'Never drop or weaken a requirement of the prompt. Change only its `prompt` and `check` fields, in one write, at most once a day. If nothing needs changing, change nothing.',
     'A no-op run is one where no successful native channel or file action was detected; script side effects are not tracked. Do not acknowledge or reply to this notice.',
     '---',
   )
   return lines.join('\n')
 }
+
+function workspaceGuidance(jobId: string, body: JobBody): string[] {
+  const dir = `workspace/cron/${jobId}/`
+  return [
+    `If this run repeats discovery an earlier run already did, save the reusable part in \`${dir}\` and update this job's own \`prompt\` in cron.json to use it.`,
+    body.check === undefined
+      ? `If code can do the part that repeats (finding out whether there is anything new, or fetching and parsing the data), move it into a script in \`${dir}\` and add it as this job's \`check\`, for example \`"check": ["sh", "-c", "${dir}check.sh"]\`. ${CHECK_CONTRACT} If this job runs above \`member\`, put the logic inline in the check's argv instead, because lower roles can rewrite files in \`workspace/\`.`
+      : `If code could do more of the part that repeats, move it into this job's \`check\` so the prompt gets finished data: write the new script at a fresh path in \`${dir}\` and point \`check\` at it in this revision instead of editing the live script, or change the inline argv if this job runs above \`member\`.`,
+  ]
+}
+
+// workspace/ is masked for this job's role, and any role can rewrite public/,
+// so public/ holds only data and every piece of logic stays in guarded fields.
+function publicGuidance(jobId: string, body: JobBody): string[] {
+  return [
+    `If this run repeats discovery an earlier run already did, keep the reusable logic in this job's own \`prompt\` or \`check\` in cron.json. Files go in \`public/cron/${jobId}/\`, which any role can rewrite, so store only data there, never a script this job runs.`,
+    body.check === undefined
+      ? `If code can do the part that repeats (finding out whether there is anything new, or fetching and parsing the data), add it as this job's \`check\` with the commands inline in its argv, for example \`"check": ["sh", "-c", "<commands>"]\`. ${CHECK_CONTRACT}`
+      : "If code could do more of the part that repeats, move it into this job's inline `check` argv so the prompt gets finished data.",
+  ]
+}
+
+const CHECK_CONTRACT =
+  'The check runs before any session: it exits 0 when there is nothing to do (no session starts) or prints what it found and exits 10 (the prompt then runs with that output). Before adding it, run it yourself and confirm it exits 0 on a run with nothing to do and 10 with the right output on one with work.'
 
 function recentlyRevised({ runs, lastSelfRevisionAt }: CronJobRunStats): boolean {
   if (lastSelfRevisionAt === undefined) return false
