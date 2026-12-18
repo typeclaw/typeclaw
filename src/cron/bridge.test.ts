@@ -14,8 +14,15 @@ afterEach(() => {
   server = null
 })
 
+// Fake peers bind the exact address the bridge dials. Bun.serve's default
+// listener is the IPv6 wildcard, whose ephemeral port is not reserved for
+// IPv4, so another socket can own 127.0.0.1 on the same port and the dial
+// fails with a connect error.
+const LOOPBACK = '127.0.0.1'
+
 function startFakeAgent(reply: (msg: ClientMessage) => ServerMessage | null): number {
   const bun = Bun.serve({
+    hostname: LOOPBACK,
     port: 0,
     fetch(req, srv) {
       if (srv.upgrade(req)) return
@@ -39,6 +46,7 @@ function startFakeAgent(reply: (msg: ClientMessage) => ServerMessage | null): nu
 // wedged-handshake case the connect timer exists to bound.
 function startStalledUpgradePeer(): number {
   const bun = Bun.serve({
+    hostname: LOOPBACK,
     port: 0,
     async fetch() {
       await new Promise<Response>(() => {})
