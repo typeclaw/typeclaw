@@ -701,6 +701,19 @@ describe('renderSessionOrigin', () => {
     expect(out).toContain('Role: `guest`. Permissions: none.')
   })
 
+  test('a prompt job whose role cannot see workspace/ keeps its files in public/', () => {
+    const job = { kind: 'cron', jobId: 'feed', jobKind: 'prompt' } as const
+    const guest = renderSessionOrigin(job, undefined, { role: 'guest', permissions: [] })
+    const owner = renderSessionOrigin(job, undefined, { role: 'owner', permissions: ['fs.see.private'] })
+    const bypassOnly = renderSessionOrigin(job, undefined, { role: 'ops', permissions: ['security.bypass.low'] })
+
+    expect(guest).toContain('belong in `public/cron/feed/`')
+    expect(guest).not.toContain('workspace/cron/feed/')
+    expect(owner).toContain('belong in `workspace/cron/feed/`')
+    expect(bypassOnly).toContain('belong in `workspace/cron/feed/`')
+    expect(renderSessionOrigin(job)).toContain('belong in `workspace/cron/feed/`')
+  })
+
   test('omitting roleContext preserves the pre-existing rendering (no role block)', () => {
     const withoutCtx = renderSessionOrigin({ kind: 'cron', jobId: 'job-x', jobKind: 'prompt' })
     expect(withoutCtx).not.toContain('Your role in this session')
