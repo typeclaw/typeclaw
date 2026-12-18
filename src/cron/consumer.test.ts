@@ -10,7 +10,7 @@ import { createStream } from '@/stream'
 import { WakeDispatcher } from '@/watches/delivery'
 import { WatchStore } from '@/watches/store'
 
-import { type CronCheckRunner, renderCheckContext } from './check'
+import { CHECK_AUDIT_EVERY, type CronCheckRunner, renderCheckAudit, renderCheckContext } from './check'
 import {
   createCronConsumer,
   CRON_COMPLETION_CHECK_PROMPT,
@@ -18,7 +18,7 @@ import {
   type CronConsumerLogger,
   type CronSession,
 } from './consumer'
-import { createCronRunStatsStore, type CronRunEntry, promptFingerprint } from './run-stats'
+import { bodyFingerprint, createCronRunStatsStore, type CronRunEntry, promptFingerprint } from './run-stats'
 import type { CronJob, ExecJob, HandlerJob, PromptJob } from './schema'
 import { evaluateSelfReviseSignals, renderSelfReviseBlock } from './self-revise'
 
@@ -2235,3 +2235,164 @@ describe('check gate', () => {
   })
 })
 
+describe('check audit', () => {
+  const gated = (): PromptJob => ({
+    ...promptJob('parcel', 'Report new tracking events.'),
+    scheduledByRole: 'owner',
+    check: ['sh', '-c', 'workspace/cron/parcel/check.sh'],
+  })
+
+  async function fireWith(
+    job: PromptJob,
+    code: number,
+    onPrompt: (text: string) => Promise<void> = async () => {},
+  ): Promise<{ prompts: string[]; info: string[] }> {
+    const stream = createStream()
+    const prompts: string[] = []
+    const info: string[] = []
+    const runEnded = Promise.withResolvers<void>()
+    const consumer = createCronConsumer({
+      stream,
+      cwd: root,
+      selfRevise: { store: createCronRunStatsStore(root, silentLogger), agentTokensSince: async () => 1e9 },
+      runCheck: async () => ({ code, stdout: code === 10 ? 'event' : '', stderr: '' }),
+      logger: {
+        ...silentLogger,
+        info: (m) => {
+          info.push(m)
+          if (m.includes('run ended')) runEnded.resolve()
+        },
+      },
+      createSessionForCron: async () => ({
+        prompt: async (text) => {
+          prompts.push(text)
+          await onPrompt(text)
+        },
+      }),
+    })
+    consumer.start()
+    publishCron(stream, job)
+    await runEnded.promise
+    consumer.stop()
+    return { prompts, info }
+  }
+
+  test('the 20th quiet fire in a row runs the prompt once as an audit, then the count restarts', async () => {
+    // given: 19 quiet fires on record
+    const job = gated()
+    const store = createCronRunStatsStore(root, silentLogger)
+    for (let i = 0; i < CHECK_AUDIT_EVERY - 1; i++) await store.recordQuiet(job.id)
+
+    // when
+    const audit = await fireWith(job, 0)
+    const next = await fireWith(job, 0)
+
+    // then
+    expect(audit.prompts[0]).toEndWith(`\nReport new tracking events.\n\n${renderCheckAudit(CHECK_AUDIT_EVERY)}`)
+    expect(audit.info).toContain(
+      `[cron] parcel: check quiet for ${CHECK_AUDIT_EVERY} fires in a row; running the prompt once to audit it`,
+    )
+    expect(next.prompts).toEqual([])
+    expect((await store.get(job.id)).quietFires).toBe(1)
+  })
+
+  test('an unreadable run record forces the audit and is left for the run to replace', async () => {
+    // given: a corrupt record
+    const job = gated()
+    const statsPath = join(root, '.typeclaw', 'cron-runs', 'stats.json')
+    await Bun.write(statsPath, '{not json')
+    let seenDuringRun = ''
+
+    // when
+    const { prompts, info } = await fireWith(job, 0, async () => {
+      seenDuringRun = await Bun.file(statsPath).text()
+    })
+
+    // then: the quiet bookkeeping did not overwrite it; the run's own record did
+    expect(seenDuringRun).toBe('{not json')
+    expect(prompts[0]).toEndWith(renderCheckAudit(undefined))
+    expect(info).toContain(
+      '[cron] parcel: check quiet but the run record could not be read or saved; running the prompt once to audit it',
+    )
+  })
+
+  test('a failed audit stays due, so the next quiet fire audits again', async () => {
+    // given: 19 quiet fires on record and a model that fails the audit
+    const job = gated()
+    const store = createCronRunStatsStore(root, silentLogger)
+    for (let i = 0; i < CHECK_AUDIT_EVERY - 1; i++) await store.recordQuiet(job.id)
+    const failing = await fireWith(job, 0, async () => {
+      throw new Error('provider down')
+    })
+
+    // when
+    const retry = await fireWith(job, 0)
+
+    // then
+    expect(failing.prompts).toHaveLength(1)
+    expect(retry.prompts[0]).toContain(renderCheckAudit(CHECK_AUDIT_EVERY + 1))
+    expect((await store.get(job.id)).quietFires).toBeUndefined()
+  })
+
+  test('a failed audit after an unreadable record stays due, so the next quiet fire audits again', async () => {
+    // given: a corrupt record and a model that fails the forced audit
+    const job = gated()
+    await Bun.write(join(root, '.typeclaw', 'cron-runs', 'stats.json'), '{not json')
+    await fireWith(job, 0, async () => {
+      throw new Error('provider down')
+    })
+
+    // when
+    const retry = await fireWith(job, 0)
+
+    // then
+    expect(retry.prompts[0]).toContain(renderCheckAudit(CHECK_AUDIT_EVERY))
+  })
+
+  test('an audit fire gets no revision guidance, even while a recent revision would trigger it', async () => {
+    // given: a recent self-revision on record, then 19 quiet fires
+    const job = gated()
+    const store = createCronRunStatsStore(root, silentLogger)
+    for (let i = 0; i < 5; i++) {
+      const run = { at: Date.now() - 1000 + i, tokens: 100, calls: 1, noop: true, prompt: bodyFingerprint(job) }
+      await store.record(job.id, run, i === 0 ? { selfRevisedAt: Date.now() - 2000 } : {})
+    }
+    for (let i = 0; i < CHECK_AUDIT_EVERY - 1; i++) await store.recordQuiet(job.id)
+
+    // when
+    const { prompts } = await fireWith(job, 0)
+
+    // then: the audit block is the last thing in the prompt
+    expect(prompts[0]).toEndWith(renderCheckAudit(CHECK_AUDIT_EVERY))
+  })
+
+  test('a wake resets the quiet count', async () => {
+    const job = gated()
+    const store = createCronRunStatsStore(root, silentLogger)
+    for (let i = 0; i < 5; i++) await store.recordQuiet(job.id)
+
+    await fireWith(job, 10)
+
+    expect((await store.get(job.id)).quietFires).toBeUndefined()
+  })
+
+  test('a run that changes only its check counts as a self-revision', async () => {
+    // given
+    const job = gated()
+    const cronPath = join(root, 'cron.json')
+    await Bun.write(cronPath, JSON.stringify({ jobs: [job] }))
+
+    // when: the job turn rewrites its own check
+    const { info } = await fireWith(job, 10, async (text) => {
+      if (!text.includes('Report new tracking events.')) return
+      await Bun.write(
+        cronPath,
+        JSON.stringify({ jobs: [{ ...job, check: ['sh', '-c', 'workspace/cron/parcel/v2.sh'] }] }),
+      )
+    })
+
+    // then
+    expect((await createCronRunStatsStore(root, silentLogger).get(job.id)).lastSelfRevisionAt).toBeNumber()
+    expect(info.filter((m) => m.includes('revised its own prompt or check'))).toHaveLength(1)
+  })
+})

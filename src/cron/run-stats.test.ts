@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { chmod, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -86,3 +86,29 @@ test('a job without a check keeps its prompt fingerprint; a check makes it a dif
   expect(bodyFingerprint({ prompt: 'p', check: ['true'] })).not.toBe(bodyFingerprint({ prompt: 'p', check: ['false'] }))
 })
 
+test('quiet check fires are counted in a row until the next recorded run', async () => {
+  const store = createCronRunStatsStore(agentDir, quiet)
+
+  expect(await store.recordQuiet('feed')).toBe(1)
+  expect(await store.recordQuiet('feed')).toBe(2)
+  await store.record('feed', run(1))
+  expect((await store.get('feed')).quietFires).toBeUndefined()
+  expect(await store.recordQuiet('feed')).toBe(1)
+})
+
+test.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+  'a quiet fire whose count cannot be saved reports an unknown count',
+  async () => {
+    // given: a readable record in a directory that no longer accepts writes
+    const store = createCronRunStatsStore(agentDir, quiet)
+    expect(await store.recordQuiet('feed')).toBe(1)
+    const dir = join(agentDir, '.typeclaw', 'cron-runs')
+    await chmod(dir, 0o500)
+    try {
+      // when / then
+      expect(await store.recordQuiet('feed')).toBeUndefined()
+    } finally {
+      await chmod(dir, 0o700)
+    }
+  },
+)

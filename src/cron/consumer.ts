@@ -22,7 +22,7 @@ import { withToolOomPriorityArgv } from '@/container/tool-oom-priority'
 import type { HookBus } from '@/plugin'
 import type { Stream, Unsubscribe } from '@/stream'
 
-import { CHECK_TIMEOUT_MS, type CronCheckRunner, gateFromCheck } from './check'
+import { CHECK_AUDIT_EVERY, CHECK_TIMEOUT_MS, type CronCheckRunner, gateFromCheck, renderCheckAudit } from './check'
 import {
   COMPLETION_CHECK_SAMPLE_EVERY,
   completionCheckSampled,
@@ -294,20 +294,38 @@ async function runPrompt(
   // under the `default` profile today). Single-ref configs produce a length-1
   // chain; multi-ref configs (e.g. `"default": ["openai/...", "fireworks/..."]`)
   // drive the retry-on-failure loop inside `runPromptOnce`.
+  // Plugin-registered prompt jobs never went through the cron.json schema, so
+  // only an explicit `true` opts in. A counted job cannot revise itself (its
+  // count is keyed to the prompt), so it gets no notice.
+  const mayRevise = job.selfRevise === true && job.count === undefined
   let checkContext: string | undefined
+  // Set while auditing: the quiet count to keep if the audit run fails, so the
+  // next quiet fire audits again (an unreadable record restarts just below due).
+  let auditDue: number | undefined
   if (job.check !== undefined) {
     const gate = await gateJob(job, runCheck, checkTimeoutMs)
     if (gate.kind === 'quiet') {
-      logger.info(`[cron] ${job.id}: check found nothing to do; no session this fire`)
-      return true
-    }
-    if (gate.kind === 'failed') {
+      const quietFires = selfRevise === undefined ? 0 : await selfRevise.store.recordQuiet(job.id)
+      if (quietFires !== undefined && quietFires < CHECK_AUDIT_EVERY) {
+        logger.info(`[cron] ${job.id}: check found nothing to do; no session this fire`)
+        return true
+      }
+      logger.info(
+        quietFires === undefined
+          ? `[cron] ${job.id}: check quiet but the run record could not be read or saved; running the prompt once to audit it`
+          : `[cron] ${job.id}: check quiet for ${quietFires} fires in a row; running the prompt once to audit it`,
+      )
+      checkContext = renderCheckAudit(quietFires)
+      auditDue = quietFires ?? CHECK_AUDIT_EVERY - 1
+    } else if (gate.kind === 'failed') {
       logger.error(`[cron] ${job.id}: check failed, so the prompt did not run: ${gate.reason}`)
       return false
+    } else {
+      checkContext = gate.context
     }
-    checkContext = gate.context
   }
   const createSession = (ref: ModelRef) => createSessionForCron(job, ref)
+
   if (selfRevise === undefined) {
     return runUnattendedPrompt(job, createSession, logger, undefined, checkContext ? { context: checkContext } : {})
   }
@@ -315,11 +333,8 @@ async function runPrompt(
   const startedAt = now()
   const stats = await selfRevise.store.get(job.id)
   let context = checkContext
-  // Plugin-registered prompt jobs never went through the cron.json schema, so
-  // only an explicit `true` opts in. A counted job cannot revise itself (its
-  // count is keyed to the prompt), so it gets no notice.
-  const mayRevise = job.selfRevise === true && job.count === undefined
-  if (mayRevise) {
+  // An audit only recovers missed work, so it gets no revision guidance.
+  if (mayRevise && auditDue === undefined) {
     try {
       const signals = await evaluateSelfReviseSignals({
         stats,
@@ -358,7 +373,10 @@ async function runPrompt(
         : `[cron] ${job.id}: completion check back on every run`,
     )
   }
-  await selfRevise.store.record(job.id, entry, revised ? { selfRevisedAt: now() } : {})
+  await selfRevise.store.record(job.id, entry, {
+    ...(revised ? { selfRevisedAt: now() } : {}),
+    ...(auditDue !== undefined && !ok ? { quietFires: auditDue } : {}),
+  })
   return ok
 }
 
