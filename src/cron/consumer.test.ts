@@ -10,7 +10,15 @@ import { createStream } from '@/stream'
 import { WakeDispatcher } from '@/watches/delivery'
 import { WatchStore } from '@/watches/store'
 
-import { CHECK_AUDIT_EVERY, type CronCheckRunner, renderCheckAudit, renderCheckContext } from './check'
+import {
+  CHECK_AUDIT_EVERY,
+  CHECK_PROBATION_AUDITS,
+  checkIdentity,
+  type CronCheckRunner,
+  renderCheckAudit,
+  renderCheckContext,
+  renderCheckRepair,
+} from './check'
 import {
   createCronConsumer,
   CRON_COMPLETION_CHECK_PROMPT,
@@ -2528,5 +2536,169 @@ describe('check audit', () => {
     // then
     expect((await createCronRunStatsStore(root, silentLogger).get(job.id)).lastSelfRevisionAt).toBeNumber()
     expect(info.filter((m) => m.includes('revised its own prompt or check'))).toHaveLength(1)
+  })
+})
+
+describe('check probation', () => {
+  const job = (check = 'workspace/cron/parcel/check.sh'): PromptJob => ({
+    ...promptJob('parcel', 'Report new tracking events.'),
+    scheduledByRole: 'owner',
+    check: ['sh', '-c', check],
+  })
+  const writeCron = (entry: PromptJob) => Bun.write(join(root, 'cron.json'), JSON.stringify({ jobs: [entry] }))
+  const store = () => createCronRunStatsStore(root, silentLogger)
+  const seed = (entry: PromptJob, probation: { check: string; verified: number }) =>
+    store().record(entry.id, { at: 0, tokens: 1, calls: 1, noop: true, prompt: bodyFingerprint(entry) }, { probation })
+
+  // A session whose every turn ends with `reply(text)` as the assistant's text.
+  async function fire(
+    entry: PromptJob,
+    code: number,
+    opts: { reply?: (text: string) => string; onPrompt?: (text: string) => Promise<void> } = {},
+  ): Promise<{ prompts: string[]; info: string[] }> {
+    const stream = createStream()
+    const prompts: string[] = []
+    const info: string[] = []
+    const runEnded = Promise.withResolvers<void>()
+    const consumer = createCronConsumer({
+      stream,
+      cwd: root,
+      selfRevise: { store: store(), agentTokensSince: async () => 1e9 },
+      runCheck: async () => ({ code, stdout: code === 10 ? 'event' : '', stderr: '' }),
+      logger: {
+        ...silentLogger,
+        info: (m) => {
+          info.push(m)
+          if (m.includes('run ended')) runEnded.resolve()
+        },
+      },
+      createSessionForCron: async () => {
+        const listeners = new Set<(event: unknown) => void>()
+        const prompt = async (text: string) => {
+          prompts.push(text)
+          await opts.onPrompt?.(text)
+          const event = {
+            type: 'message_end',
+            message: {
+              role: 'assistant',
+              stopReason: 'stop',
+              content: [{ type: 'text', text: opts.reply?.(text) ?? '' }],
+              usage: { input: 1, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 1, cost: { total: 0 } },
+            },
+          }
+          listeners.forEach((listener) => listener(event))
+        }
+        const session = {
+          subscribe: (listener: (event: unknown) => void) => {
+            listeners.add(listener)
+            return () => listeners.delete(listener)
+          },
+          prompt,
+        } as unknown as AgentSession
+        return { prompt, session }
+      },
+    })
+    consumer.start()
+    publishCron(stream, entry)
+    await runEnded.promise
+    consumer.stop()
+    return { prompts, info }
+  }
+
+  test('a run that installs a check starts it on probation', async () => {
+    // given: a job with no check yet
+    const plain = { ...promptJob('parcel', 'Report new tracking events.'), scheduledByRole: 'owner' }
+    const gated = job()
+    await writeCron(plain)
+
+    // when: the job turn adds the check
+    await fire(plain, 0, {
+      onPrompt: async (text) => {
+        if (text.endsWith('Report new tracking events.')) await writeCron(gated)
+      },
+    })
+
+    // then
+    expect((await store().get(plain.id)).probation).toEqual({ check: checkIdentity(gated.check!), verified: 0 })
+  })
+
+  test('quiet fires on probation are audited until enough audits verify them empty', async () => {
+    // given
+    const gated = job()
+    await writeCron(gated)
+    await seed(gated, { check: checkIdentity(gated.check!), verified: 0 })
+
+    // when: each audit verifies there was nothing to do
+    const audits = []
+    for (let i = 0; i < CHECK_PROBATION_AUDITS; i++) audits.push(await fire(gated, 0, { reply: () => 'AUDIT_EMPTY' }))
+    const after = await fire(gated, 0)
+
+    // then
+    expect(audits.map((run) => run.prompts[0]?.endsWith(renderCheckAudit(1, 'probation')))).toEqual(
+      Array.from({ length: CHECK_PROBATION_AUDITS }, () => true),
+    )
+    expect(audits.at(-1)?.info).toContain('[cron] parcel: check passed probation')
+    expect((await store().get(gated.id)).probation).toBeUndefined()
+    expect(after.prompts).toEqual([])
+  })
+
+  test('an audit without a verdict does not advance probation', async () => {
+    const gated = job()
+    await writeCron(gated)
+    await seed(gated, { check: checkIdentity(gated.check!), verified: 1 })
+
+    const { info } = await fire(gated, 0, { reply: () => 'checked it' })
+
+    expect(info).toContain('[cron] parcel: audit verdict inconclusive')
+    expect((await store().get(gated.id)).probation?.verified).toBe(1)
+  })
+
+  test('probation belongs to one check, and a wake neither advances nor resets it', async () => {
+    const gated = job()
+    await writeCron(gated)
+    await seed(gated, { check: checkIdentity(['sh', '-c', 'old.sh']), verified: 0 })
+    expect((await fire(gated, 0)).prompts).toEqual([])
+
+    await seed(gated, { check: checkIdentity(gated.check!), verified: 2 })
+    await fire(gated, 10, { reply: () => 'AUDIT_EMPTY' })
+    expect((await store().get(gated.id)).probation?.verified).toBe(2)
+  })
+
+  test('an audit that catches missed work holds the check and repairs it in the same run', async () => {
+    // given: a check on probation
+    const gated = job()
+    const fixed = job('workspace/cron/parcel/check-v2.sh')
+    await writeCron(gated)
+    await seed(gated, { check: checkIdentity(gated.check!), verified: 0 })
+
+    // when: the audit finds missed work and the repair turn replaces the check
+    const { prompts } = await fire(gated, 0, {
+      reply: (text) => (text.endsWith(renderCheckAudit(1, 'probation')) ? 'Posted the new event. AUDIT_MISSED' : ''),
+      onPrompt: async (text) => {
+        if (text === renderCheckRepair(gated.id)) await writeCron(fixed)
+      },
+    })
+
+    // then: the replacement starts its own probation and the hold is cleared
+    expect(prompts.at(-1)).toBe(renderCheckRepair(gated.id))
+    const stats = await store().get(gated.id)
+    expect(stats.maintenance?.outcome).toBe('check-updated')
+    expect(stats.probation).toEqual({ check: checkIdentity(fixed.check!), verified: 0 })
+    expect(stats.checkMissed).toBeUndefined()
+  })
+
+  test('a check caught missing work stays audited while it is not repaired', async () => {
+    // given: the audit caught missed work and the repair turn changed nothing
+    const gated = job()
+    await writeCron(gated)
+    await seed(gated, { check: checkIdentity(gated.check!), verified: 0 })
+    await fire(gated, 0, { reply: () => 'AUDIT_MISSED' })
+
+    // when
+    const next = await fire(gated, 0, { reply: () => 'AUDIT_EMPTY' })
+
+    // then: still held, and no repair turn inside the daily limit's own bounds
+    expect(next.prompts[0]).toEndWith(renderCheckAudit(1, 'missed'))
+    expect((await store().get(gated.id)).checkMissed?.check).toBe(checkIdentity(gated.check!))
   })
 })
