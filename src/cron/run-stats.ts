@@ -51,6 +51,8 @@ export type CronRunStatsStore = {
   record: (jobId: string, run: CronRunEntry, options?: { selfRevisedAt?: number }) => Promise<void>
 }
 
+export type JobBody = { prompt: string; check?: readonly string[] | undefined }
+
 export function cronRunStatsPath(agentDir: string): string {
   return join(agentDir, CRON_RUN_STATS_RELATIVE_DIR, 'stats.json')
 }
@@ -71,6 +73,13 @@ export function shouldSendCompletionCheck(runs: readonly CronRunEntry[]): boolea
 
 export function promptFingerprint(prompt: string): string {
   return Bun.hash(prompt).toString(36)
+}
+
+// What a run executes. A job without a check keeps its prompt-only
+// fingerprint, so its recorded history still matches.
+export function bodyFingerprint({ prompt, check }: JobBody): string {
+  if (check === undefined) return promptFingerprint(prompt)
+  return Bun.hash(`${prompt}\u0000${JSON.stringify(check)}`).toString(36)
 }
 
 // An unreadable record reads as empty here: the stats only decide whether a run

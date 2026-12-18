@@ -3,7 +3,13 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { createCronRunStatsStore, CRON_RUN_WINDOW, readCronJobRunStats } from './run-stats'
+import {
+  bodyFingerprint,
+  createCronRunStatsStore,
+  CRON_RUN_WINDOW,
+  promptFingerprint,
+  readCronJobRunStats,
+} from './run-stats'
 
 const quiet = { warn: () => {} }
 let agentDir: string
@@ -73,3 +79,10 @@ test('a missing or malformed record reads as empty', async () => {
   await Bun.write(join(agentDir, '.typeclaw', 'cron-runs', 'stats.json'), '{not json')
   expect(await readCronJobRunStats(agentDir, 'feed')).toEqual({ runs: [] })
 })
+
+test('a job without a check keeps its prompt fingerprint; a check makes it a different body', () => {
+  expect(bodyFingerprint({ prompt: 'p' })).toBe(promptFingerprint('p'))
+  expect(bodyFingerprint({ prompt: 'p', check: ['true'] })).not.toBe(promptFingerprint('p'))
+  expect(bodyFingerprint({ prompt: 'p', check: ['true'] })).not.toBe(bodyFingerprint({ prompt: 'p', check: ['false'] }))
+})
+
