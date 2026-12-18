@@ -449,7 +449,7 @@ async function runPrompt(
               }
               // A check that hides work outranks waste, and skips its signals and back-off.
               if ((repairPending || verdict === 'missed') && revisionAllowed(stats, startedAt)) {
-                return renderCheckRepair(job.id)
+                return renderCheckRepair(job.id, selfRevise.seesWorkspace(job))
               }
               return maintenancePrompt
             },

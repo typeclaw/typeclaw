@@ -2698,12 +2698,12 @@ describe('check probation', () => {
     const { prompts } = await fire(gated, 0, {
       reply: (text) => (text.endsWith(renderCheckAudit(1, 'probation')) ? 'Posted the new event.\nAUDIT_MISSED' : ''),
       onPrompt: async (text) => {
-        if (text === renderCheckRepair(gated.id)) await writeCron(fixed)
+        if (text === renderCheckRepair(gated.id, true)) await writeCron(fixed)
       },
     })
 
     // then: the replacement starts its own probation; the hold stays on the old check
-    expect(prompts.at(-1)).toBe(renderCheckRepair(gated.id))
+    expect(prompts.at(-1)).toBe(renderCheckRepair(gated.id, true))
     const stats = await store().get(gated.id)
     expect(stats.maintenance?.outcome).toBe('check-updated')
     expect(stats.probation).toEqual({ check: checkIdentity(fixed.check!), verified: 0 })
@@ -2724,7 +2724,7 @@ describe('check probation', () => {
     })
 
     expect(prompts[1]).toBe(`${CRON_COMPLETION_CHECK_PROMPT}\n\n${AUDIT_VERDICT_NOTE}`)
-    expect(prompts.at(-1)).toBe(renderCheckRepair(gated.id))
+    expect(prompts.at(-1)).toBe(renderCheckRepair(gated.id, true))
     expect((await store().get(gated.id)).checkMissed?.check).toBe(checkIdentity(gated.check!))
   })
 

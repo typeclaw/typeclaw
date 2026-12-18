@@ -121,15 +121,20 @@ export function renderCheckAudit(quietFires: number | undefined, cause: CheckAud
 // Sent as the maintenance turn of a run whose check an audit caught missing
 // work. It bypasses the waste signals and their back-off: a check that hides
 // work is worse than no check.
-export function renderCheckRepair(jobId: string): string {
+// `seesWorkspace` is false when the job's role cannot see workspace/; then the
+// fix stays inline in the guarded argv.
+export function renderCheckRepair(jobId: string, seesWorkspace: boolean): string {
   const dir = `workspace/cron/${jobId}/`
+  const where = seesWorkspace
+    ? `write the fixed script at a fresh path in \`${dir}\` and point \`check\` at it, or change the inline argv if this job runs above \`member\``
+    : "change the commands inline in the check's argv (this job cannot see `workspace/`)"
   return [
     '---',
     '**[SYSTEM MESSAGE — not from a human]**',
     '',
     "This run's scheduled work is complete. An audit found that this job's `check` reported nothing to do while there was work. This turn has one task: fix the check or remove it.",
     '',
-    `Find why the check missed the work. If you can fix it, write the fixed script at a fresh path in \`${dir}\` and point \`check\` at it, or change the inline argv if this job runs above \`member\`. ${CHECK_TEST_RULE}`,
+    `Find why the check missed the work. If you can fix it, ${where}. ${CHECK_TEST_RULE}`,
     'If you cannot make it reliable, or cannot test it without touching its real state, remove the `check` field so every fire runs the prompt again.',
     '',
     "Never drop or weaken a requirement of the job. Do not repeat the scheduled work, post to any channel, or mention this turn anywhere. Change only this job's `prompt` and `check` in cron.json, in one write, then call `reload`.",
