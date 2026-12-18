@@ -27,6 +27,7 @@ import {
   CANONICAL_HOME_SECRET_DIRS,
   CANONICAL_HOME_SECRET_FILES,
   CONTAINER_RUNTIME_HOME,
+  PRIVATE_DIRS,
   RUNTIME_OWNED_SECRET_DIRS,
   type HiddenPaths,
 } from '@/sandbox'
@@ -106,7 +107,7 @@ export function checkPrivateSurfaceReadGuard(
         toolProvenance === 'first-party',
       )) {
         const hit = matchHidden(candidate, agentDir, canonicalDirs, canonicalFiles, identityScanner, realpath)
-        if (hit !== undefined) return privateSurfacePathBlock(tool, candidate, hit)
+        if (hit !== undefined) return privateSurfacePathBlock(tool, candidate, hit, agentDir)
       }
     }
 
@@ -114,7 +115,7 @@ export function checkPrivateSurfaceReadGuard(
       const identityScanner = createHardlinkIdentityScanner(roleDirs, roleFiles, hooks)
       for (const candidate of collectPathCandidates(args, tool, nonFile, localOperands)) {
         const hit = matchHidden(candidate, agentDir, roleDirs, roleFiles, identityScanner, realpath)
-        if (hit !== undefined) return privateSurfacePathBlock(tool, candidate, hit)
+        if (hit !== undefined) return privateSurfacePathBlock(tool, candidate, hit, agentDir)
       }
     }
     return undefined
@@ -219,8 +220,29 @@ function deniedSurface(
   }
 }
 
-function privateSurfacePathBlock(tool: string, candidate: string, hit: IdentityHit): SecurityBlock {
+function privateSurfacePathBlock(tool: string, candidate: string, hit: IdentityHit, agentDir: string): SecurityBlock {
   if (hit.kind === 'unverified') return unverifiedIdentityBlock(tool, `argument \`${candidate}\``, hit.reason)
+  // workspace/, memory/, and sessions/ are hidden only because this session's
+  // role lacks private-surface visibility; the credential advice below would
+  // send the model looking for diagnostics instead of the writable public/ zone.
+  // The argument itself must lie under the dir: a hardlink alias elsewhere (for
+  // example in public/) also hits the dir root and keeps the general message.
+  const hitPath = portableAbsolute(agentDir, hit.path)
+  const argumentPath = portableAbsolute(agentDir, candidate)
+  const roleDir = PRIVATE_DIRS.find((dir) => {
+    const root = portableAbsolute(agentDir, dir)
+    return portableEqual(hitPath, root) && (portableEqual(argumentPath, root) || portableInside(root, argumentPath))
+  })
+  if (roleDir !== undefined) {
+    return {
+      block: true,
+      reason: [
+        `Guard \`${GUARD_PRIVATE_SURFACE_READ}\` blocked ${tool}: argument \`${candidate}\` resolves to ${hit.path}.`,
+        `\`${roleDir}/\` is hidden from this session's role.`,
+        ...(tool === 'write' || tool === 'edit' ? ['Write files meant to persist under `public/` instead.'] : []),
+      ].join(' '),
+    }
+  }
   return {
     block: true,
     reason: [
