@@ -19,8 +19,8 @@ const runSchema = z.object({
   tokens: z.number(),
   calls: z.number(),
   noop: z.boolean(),
-  // Fingerprint of the prompt the run executed, so runs before and since a
-  // prompt change can be told apart.
+  // Fingerprint of the prompt and check the run executed (`bodyFingerprint`),
+  // so runs before and since a revision can be told apart.
   prompt: z.string(),
   // What the end-of-run completion check did: made a tool call (`acted`), made
   // none (`idle`), or was left out by sampling (`skipped`). Absent when the
@@ -31,10 +31,12 @@ const runSchema = z.object({
 const jobSchema = z.object({
   runs: z.array(runSchema),
   lastSelfRevisionAt: z.number().optional(),
-  // Fingerprint of the prompt the in-flight run launched with. The guard
-  // compares it with cron.json so a run gets one prompt revision, even across
+  // Fingerprint of the prompt and check the in-flight run launched with. The
+  // guard compares it with cron.json so a run gets one revision, even across
   // several writes in one turn. Cleared when the run is recorded.
   activePrompt: z.string().optional(),
+  // Check fires in a row that found nothing to do since the last model run.
+  quietFires: z.number().optional(),
 })
 
 const fileSchema = z.object({ version: z.literal(1), jobs: z.record(z.string(), jobSchema) })
@@ -47,9 +49,15 @@ export type CronRunStatsStore = {
   get: (jobId: string) => Promise<CronJobRunStats>
   // Marks the run's launched prompt. Skipped when the record exists but cannot
   // be read, so the guard refuses revisions instead of trusting a blank record.
-  begin: (jobId: string, prompt: string, now: number) => Promise<void>
-  record: (jobId: string, run: CronRunEntry, options?: { selfRevisedAt?: number }) => Promise<void>
+  begin: (jobId: string, body: JobBody, now: number) => Promise<void>
+  // `quietFires` sets the quiet run to carry past this run, so a failed audit is retried.
+  record: (jobId: string, run: CronRunEntry, options?: { selfRevisedAt?: number; quietFires?: number }) => Promise<void>
+  // Counts a fire whose check found nothing; resolves to the run of such fires,
+  // or undefined when the record could not be read.
+  recordQuiet: (jobId: string) => Promise<number | undefined>
 }
+
+export type JobBody = { prompt: string; check?: readonly string[] | undefined }
 
 export function cronRunStatsPath(agentDir: string): string {
   return join(agentDir, CRON_RUN_STATS_RELATIVE_DIR, 'stats.json')
@@ -73,6 +81,13 @@ export function promptFingerprint(prompt: string): string {
   return Bun.hash(prompt).toString(36)
 }
 
+// What a run executes. A job without a check keeps its prompt-only
+// fingerprint, so its recorded history still matches.
+export function bodyFingerprint({ prompt, check }: JobBody): string {
+  if (check === undefined) return promptFingerprint(prompt)
+  return Bun.hash(`${prompt}\u0000${JSON.stringify(check)}`).toString(36)
+}
+
 // An unreadable record reads as empty here: the stats only decide whether a run
 // sees a short notice, so a corrupt file must never fail a run.
 export async function readCronJobRunStats(agentDir: string, jobId: string): Promise<CronJobRunStats> {
@@ -86,33 +101,51 @@ export function createCronRunStatsStore(
   let tail: Promise<unknown> = Promise.resolve()
   return {
     get: (jobId) => readCronJobRunStats(agentDir, jobId),
-    begin: (jobId, prompt, now) =>
-      update(
+    begin: async (jobId, body, now) => {
+      await update(
         jobId,
         (prior) => {
-          const current = promptFingerprint(prompt)
+          const current = bodyFingerprint(body)
           // The previous run never recorded its end (the runtime stopped) and the
           // prompt it launched with has since changed: count that as its revision.
           const unrecorded = prior.activePrompt !== undefined && prior.activePrompt !== current
           return { ...prior, activePrompt: current, ...(unrecorded ? { lastSelfRevisionAt: now } : {}) }
         },
         { requireReadable: true },
-      ),
-    record: (jobId, run, options = {}) =>
-      update(jobId, ({ activePrompt: _done, ...prior }) => {
+      )
+    },
+    recordQuiet: async (jobId) => {
+      // An unreadable record is left for the next recorded run to replace, so a
+      // quiet fire never blanks the revision limits the guard reads.
+      let quietFires: number | undefined
+      const saved = await update(
+        jobId,
+        (prior) => {
+          quietFires = (prior.quietFires ?? 0) + 1
+          return { ...prior, quietFires }
+        },
+        { requireReadable: true },
+      )
+      // A count that did not persist would repeat below the audit threshold.
+      return saved ? quietFires : undefined
+    },
+    record: async (jobId, run, options = {}) => {
+      await update(jobId, ({ activePrompt: _done, quietFires: _reset, ...prior }) => {
         const lastSelfRevisionAt = options.selfRevisedAt ?? prior.lastSelfRevisionAt
         return {
           runs: [...prior.runs, run].slice(-CRON_RUN_WINDOW),
           ...(lastSelfRevisionAt !== undefined ? { lastSelfRevisionAt } : {}),
+          ...(options.quietFires !== undefined ? { quietFires: options.quietFires } : {}),
         }
-      }),
+      })
+    },
   }
 
   function update(
     jobId: string,
     change: (prior: CronJobRunStats) => CronJobRunStats,
     { requireReadable = false } = {},
-  ): Promise<void> {
+  ): Promise<boolean> {
     const task = tail.then(async () => {
       const read = await readStatsFile(agentDir)
       if (read === undefined && requireReadable) throw new Error('run record unreadable; revisions paused this run')
@@ -121,9 +154,13 @@ export function createCronRunStatsStore(
       await writePrivateFile(cronRunStatsPath(agentDir), JSON.stringify(file))
     })
     tail = task.catch(() => {})
-    return task.catch((error: unknown) => {
-      logger.warn(`[cron] ${jobId}: could not record run stats: ${error instanceof Error ? error.message : error}`)
-    })
+    return task.then(
+      () => true,
+      (error: unknown) => {
+        logger.warn(`[cron] ${jobId}: could not record run stats: ${error instanceof Error ? error.message : error}`)
+        return false
+      },
+    )
   }
 }
 

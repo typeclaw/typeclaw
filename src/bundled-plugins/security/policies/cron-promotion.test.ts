@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-import { promptFingerprint } from '@/cron/run-stats'
+import { bodyFingerprint, promptFingerprint } from '@/cron/run-stats'
 
 import {
   type CanScheduleAs,
@@ -702,13 +702,28 @@ describe('checkCronSelfRevisionGuard — a cron run editing its own job', () => 
     expect(await attempt([], recreated, undefined, agentDir)).toContain('re-create its own job')
   })
 
-  test("a run cannot add, change, or remove its own job's check, with or without a prompt revision", async () => {
+  test('a run may add, change, or remove its own check, alone or with its prompt, as its one revision', async () => {
     const gated = { ...OWN, check: ['sh', '-c', 'workspace/cron/daily/check.sh'] }
-    expect(await attempt([OWN], [gated])).toContain('`check`')
-    expect(await attempt([OWN], [{ ...gated, prompt: 'report what the check found' }])).toContain('`check`')
-    expect(await attempt([gated], [{ ...gated, check: ['true'] }])).toContain('`check`')
-    expect(await attempt([gated], [OWN])).toContain('`check`')
-    expect(await attempt([gated], [{ ...gated, prompt: 'shorter' }])).toBeUndefined()
+    const launchedGated = bodyFingerprint(gated)
+    expect(await attempt([OWN], [gated])).toBeUndefined()
+    expect(await attempt([OWN], [{ ...gated, prompt: 'report what the check found' }])).toBeUndefined()
+    expect(await attempt([gated], [{ ...gated, check: ['true'] }], undefined, undefined, launchedGated)).toBeUndefined()
+    expect(await attempt([gated], [OWN], undefined, undefined, launchedGated)).toBeUndefined()
+  })
+
+  test('a check revision obeys the prompt limits: one per run, one a day, selfRevise, count, no other field', async () => {
+    const gated = { ...OWN, check: ['sh', '-c', 'workspace/cron/daily/check.sh'] }
+    // given: the run already landed a check, so its launch mark no longer matches
+    const agentDir = await makeAgentDir()
+    await writeCron(agentDir, { jobs: [gated] })
+    expect(await attempt([], [{ ...gated, check: ['true'] }], undefined, agentDir)).toContain('already revised')
+
+    expect(await attempt([OWN], [gated], NOW - 60 * 60 * 1000)).toContain('last 24 hours')
+    const pinned = { ...OWN, selfRevise: false }
+    expect(await attempt([pinned], [{ ...pinned, check: ['true'] }])).toContain('selfRevise: false')
+    const counted = { ...OWN, count: 3 }
+    expect(await attempt([counted], [{ ...counted, check: ['true'] }])).toContain('`count`')
+    expect(await attempt([OWN], [{ ...gated, schedule: '0 10 * * *' }])).toContain('any other field')
   })
 
   test("a run cannot change its own job's kind", async () => {

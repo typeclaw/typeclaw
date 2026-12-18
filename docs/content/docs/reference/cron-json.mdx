@@ -41,12 +41,12 @@ Lives at the agent folder root. Reloads live via `typeclaw reload`.
 
 ## `kind: "prompt"`
 
-| Field        | Type            | Notes                                                                                                                                                         |
-| ------------ | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `prompt`     | `string`        | required; the prompt text fed into the new session                                                                                                            |
-| `subagent`   | `string` (name) | optional; if set, spawns the named subagent instead of a top-level session, with payload `{ prompt }` (or however the subagent's `payloadSchema` accepts it)  |
-| `check`      | `string[]`      | optional; argv of a command run before any session, so a fire with nothing to do costs no model call (see [Check](#check)). Not allowed with `subagent`       |
-| `selfRevise` | `boolean`       | optional, defaults to `true`; lets a run of this job revise its own `prompt` (see [Self-revision](#self-revision)). Set `false` for a job that must not drift |
+| Field        | Type            | Notes                                                                                                                                                                     |
+| ------------ | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `prompt`     | `string`        | required; the prompt text fed into the new session                                                                                                                        |
+| `subagent`   | `string` (name) | optional; if set, spawns the named subagent instead of a top-level session, with payload `{ prompt }` (or however the subagent's `payloadSchema` accepts it)              |
+| `check`      | `string[]`      | optional; argv of a command run before any session, so a fire with nothing to do costs no model call (see [Check](#check)). Not allowed with `subagent`                   |
+| `selfRevise` | `boolean`       | optional, defaults to `true`; lets a run of this job revise its own `prompt` and `check` (see [Self-revision](#self-revision)). Set `false` for a job that must not drift |
 
 A prompt job's session (not one started with `subagent`) is told to keep the run's own setup and tooling failures (an install, a wrong directory, a timeout) out of channels: it retries or logs the blocker, posts such a failure only when it blocks every run until a person acts (credentials, access, billing), and never posts that one recovered, even when the job prompt asks it to. Outages and recoveries of what the job monitors are results and are still reported as the prompt asks.
 
@@ -79,7 +79,9 @@ The last 8 KiB of stdout reach the session as a block after the prompt, labelled
 
 The check runs with the job's role, and lower roles can write anywhere in `workspace/`. For a job that runs above `member`, put the logic inline in the argv (`["sh", "-c", "…"]`), which `cronPromotion` covers, rather than calling a script a lower role can rewrite.
 
-Adding or changing a `check` is an executable-body change for `cronPromotion`, like changing `prompt`. A run of the job cannot change its own `check`.
+Adding or changing a `check` is an executable-body change for `cronPromotion`, like changing `prompt`. A run of the job may add, change, or remove its own `check` under the [self-revision](#self-revision) rules.
+
+A check that breaks silently (a page layout changes, an API moves) would read as quiet forever. So after 20 quiet fires in a row the prompt runs once anyway, with a notice asking the run to find out directly whether there really was nothing to do, do any missed work, and say in its final reply that the check missed it. The audit never changes the check or its script; repairs go through [self-revision](#self-revision), whose limits the guard enforces. The operator log records it (`[cron] <id>: check quiet for 20 fires in a row; running the prompt once to audit it`). A completed model run resets the count; an audit whose model run fails keeps it, so the next quiet fire audits again. Failed checks do not count, and a run record that cannot be read or saved runs the audit rather than trusting a blank count.
 
 ## `kind: "exec"`
 
@@ -96,22 +98,21 @@ When `selfRevise` is on and the record shows waste, the run's prompt carries a s
 - at least half of the runs were no-ops;
 - the median run made 20 or more model calls;
 - the job used an estimated 10% or more of the agent's tokens over the span of its recorded runs, capped at the last week (the notice names the span). The agent total comes from an hourly-bucketed scan of the last week that is reused for an hour, so the window start is rounded to the hour and the total can trail by up to an hour;
-- the job revised its own prompt within its last 10 runs (the notice then shows the numbers before and since).
+- the job revised its own prompt or check within its last 10 runs (the notice then shows the numbers before and since).
 
-The first three need at least five runs on record. With no signal, nothing is added. The notice asks the run to save reusable work in `workspace/cron/<jobId>/` and update its own `prompt` to use it, or to make the prompt run a cheap check first when most runs find nothing. It must never drop or weaken a requirement of the prompt, and it changes nothing when nothing needs changing.
+The first three need at least five runs on record. With no signal, nothing is added. The notice asks the run to save reusable work in `workspace/cron/<jobId>/` and update its own `prompt` to use it. For a job without a `check`, it also asks the run to move whatever code can do (finding out whether there is anything new, or fetching and parsing the data) into a script and add it as the job's `check`, after running the script itself to confirm it exits `0` with nothing to do and `10` with work. A job that already has a check is pointed at moving more of the repeated work into it: a new script at a fresh path that the revision points `check` at, so a refused revision leaves the live check unchanged, or the inline argv when the job runs above `member`. An audit fire (see [Check](#check)) gets no revision guidance. It must never drop or weaken a requirement of the prompt, and it changes nothing when nothing needs changing.
 
 The bundled security plugin's `cronSelfRevision` guard bounds what a run of a prompt job, and any subagent it delegates to, may do to its own entry, whatever role the job runs as:
 
-- it may change its `prompt` only while `selfRevise` is `true`, once per run and at most once every 24 hours;
+- it may change its `prompt` and `check` only while `selfRevise` is `true`, once per run and at most once every 24 hours; one revision may change either or both;
 - if the runtime cannot read the job's run record, revisions pause for that run. The next recorded run replaces an unreadable record, which resets the job's daily limit; `selfRevise: false` still applies, because it lives in cron.json;
 - it may remove its own job but cannot add an entry back under its id or change its `kind`;
-- a job with `count` cannot revise its prompt, because its fire count is keyed to the prompt (it gets no notice either);
+- a job with `count` cannot revise its prompt or check, because its fire count is keyed to them (it gets no notice either);
 - a job with a `subagent` field cannot revise its prompt: its run happens in the subagent, which records no run stats, so it gets no notice and the guard refuses the revision;
-- a prompt revision cannot change any other field of the job in the same write;
-- it cannot turn `selfRevise` on for itself;
-- it cannot add, change, or remove its own `check`.
+- a revision cannot change any other field of the job in the same write;
+- it cannot turn `selfRevise` on for itself.
 
-Rescheduling or removing itself without a prompt change, and edits to other jobs, follow the usual `cronPromotion` rules. Each self-revision writes one operator log line (`[cron] <id>: run revised its own prompt in cron.json`). Turning `selfRevise` on counts as an executable-body change for `cronPromotion`, so a session cannot enable it on a job that runs above its own role.
+Rescheduling or removing itself without a prompt or check change, and edits to other jobs, follow the usual `cronPromotion` rules. Each self-revision writes one operator log line (`[cron] <id>: run revised its own prompt or check in cron.json`). Turning `selfRevise` on counts as an executable-body change for `cronPromotion`, so a session cannot enable it on a job that runs above its own role.
 
 ## Completion check
 

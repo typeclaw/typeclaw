@@ -32,7 +32,7 @@ describe('evaluateSelfReviseSignals', () => {
     const stats = { runs: runs(20) }
     const signals = await evaluateSelfReviseSignals({ stats, now: NOW, agentTokensSince: busyAgent })
     expect(signals).toEqual([])
-    expect(renderSelfReviseBlock('feed', signals, stats, PROMPT)).toBeUndefined()
+    expect(renderSelfReviseBlock('feed', signals, stats, { prompt: PROMPT })).toBeUndefined()
   })
 
   test('no-op rate fires at 50% and not below', async () => {
@@ -54,7 +54,7 @@ describe('evaluateSelfReviseSignals', () => {
   test('weekly share names the window it actually compared', async () => {
     const stats = { runs: runs(10) }
     const signals = await evaluateSelfReviseSignals({ stats, now: NOW, agentTokensSince: async () => 10_000 })
-    expect(renderSelfReviseBlock('feed', signals, stats, PROMPT)).toContain(
+    expect(renderSelfReviseBlock('feed', signals, stats, { prompt: PROMPT })).toContain(
       "of the agent's tokens over the last 10 hours",
     )
   })
@@ -96,7 +96,7 @@ describe('evaluateSelfReviseSignals', () => {
     const stats = { runs: [...before, ...runs(3, { calls: 8 })], lastSelfRevisionAt: NOW - 4 * HOUR }
     const signals = await evaluateSelfReviseSignals({ stats, now: NOW, agentTokensSince: busyAgent })
     expect(signals.map((s) => s.kind)).toEqual(['recent-revision'])
-    const block = renderSelfReviseBlock('feed', signals, stats, PROMPT)
+    const block = renderSelfReviseBlock('feed', signals, stats, { prompt: PROMPT })
     expect(block).toContain('6 runs, median 1000 tokens and 19 model calls per run')
     expect(block).toContain('3 runs, median 1000 tokens and 8 model calls per run')
     expect(block).toContain('workspace/cron/feed/')
@@ -143,3 +143,16 @@ function assistantEnd(totalTokens: number): unknown {
     },
   }
 }
+
+describe('renderSelfReviseBlock check guidance', () => {
+  test('suggests adding a check only to a job that has none', async () => {
+    const stats = { runs: runs(10, { noop: true }) }
+    const signals = await evaluateSelfReviseSignals({ stats, now: NOW, agentTokensSince: busyAgent })
+
+    const plain = renderSelfReviseBlock('feed', signals, stats, { prompt: PROMPT })
+    const gated = renderSelfReviseBlock('feed', signals, stats, { prompt: PROMPT, check: ['sh', '-c', 'x.sh'] })
+
+    expect(plain).toContain('"check": ["sh", "-c", "workspace/cron/feed/check.sh"]')
+    expect(gated).not.toContain('"check": [')
+  })
+})

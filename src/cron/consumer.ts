@@ -22,14 +22,14 @@ import { withToolOomPriorityArgv } from '@/container/tool-oom-priority'
 import type { HookBus } from '@/plugin'
 import type { Stream, Unsubscribe } from '@/stream'
 
-import { CHECK_TIMEOUT_MS, type CronCheckRunner, gateFromCheck } from './check'
+import { CHECK_AUDIT_EVERY, CHECK_TIMEOUT_MS, type CronCheckRunner, gateFromCheck, renderCheckAudit } from './check'
 import {
   COMPLETION_CHECK_SAMPLE_EVERY,
   completionCheckSampled,
   CRON_RUN_WINDOW,
   type CronRunEntry,
   type CronRunStatsStore,
-  promptFingerprint,
+  bodyFingerprint,
   shouldSendCompletionCheck,
 } from './run-stats'
 import { type CronJob, type ExecJob, type HandlerJob, parseCronJson, type PromptJob } from './schema'
@@ -294,20 +294,38 @@ async function runPrompt(
   // under the `default` profile today). Single-ref configs produce a length-1
   // chain; multi-ref configs (e.g. `"default": ["openai/...", "fireworks/..."]`)
   // drive the retry-on-failure loop inside `runPromptOnce`.
+  // Plugin-registered prompt jobs never went through the cron.json schema, so
+  // only an explicit `true` opts in. A counted job cannot revise itself (its
+  // count is keyed to the prompt), so it gets no notice.
+  const mayRevise = job.selfRevise === true && job.count === undefined
   let checkContext: string | undefined
+  // Set while auditing: the quiet count to keep if the audit run fails, so the
+  // next quiet fire audits again (an unreadable record restarts just below due).
+  let auditDue: number | undefined
   if (job.check !== undefined) {
     const gate = await gateJob(job, runCheck, checkTimeoutMs)
     if (gate.kind === 'quiet') {
-      logger.info(`[cron] ${job.id}: check found nothing to do; no session this fire`)
-      return true
-    }
-    if (gate.kind === 'failed') {
+      const quietFires = selfRevise === undefined ? 0 : await selfRevise.store.recordQuiet(job.id)
+      if (quietFires !== undefined && quietFires < CHECK_AUDIT_EVERY) {
+        logger.info(`[cron] ${job.id}: check found nothing to do; no session this fire`)
+        return true
+      }
+      logger.info(
+        quietFires === undefined
+          ? `[cron] ${job.id}: check quiet but the run record could not be read or saved; running the prompt once to audit it`
+          : `[cron] ${job.id}: check quiet for ${quietFires} fires in a row; running the prompt once to audit it`,
+      )
+      checkContext = renderCheckAudit(quietFires)
+      auditDue = quietFires ?? CHECK_AUDIT_EVERY - 1
+    } else if (gate.kind === 'failed') {
       logger.error(`[cron] ${job.id}: check failed, so the prompt did not run: ${gate.reason}`)
       return false
+    } else {
+      checkContext = gate.context
     }
-    checkContext = gate.context
   }
   const createSession = (ref: ModelRef) => createSessionForCron(job, ref)
+
   if (selfRevise === undefined) {
     return runUnattendedPrompt(job, createSession, logger, undefined, checkContext ? { context: checkContext } : {})
   }
@@ -315,27 +333,24 @@ async function runPrompt(
   const startedAt = now()
   const stats = await selfRevise.store.get(job.id)
   let context = checkContext
-  // Plugin-registered prompt jobs never went through the cron.json schema, so
-  // only an explicit `true` opts in. A counted job cannot revise itself (its
-  // count is keyed to the prompt), so it gets no notice.
-  const mayRevise = job.selfRevise === true && job.count === undefined
-  if (mayRevise) {
+  // An audit only recovers missed work, so it gets no revision guidance.
+  if (mayRevise && auditDue === undefined) {
     try {
       const signals = await evaluateSelfReviseSignals({
         stats,
         now: startedAt,
         agentTokensSince: selfRevise.agentTokensSince,
       })
-      const notice = renderSelfReviseBlock(job.id, signals, stats, job.prompt)
+      const notice = renderSelfReviseBlock(job.id, signals, stats, job)
       if (notice !== undefined) context = [checkContext, notice].filter((part) => part !== undefined).join('\n\n')
     } catch (e) {
       logger.warn(`[cron] ${job.id}: could not evaluate run stats: ${describe(e)}`)
     }
   }
   const meter = createCronRunMeter()
-  if (mayRevise) await selfRevise.store.begin(job.id, job.prompt, startedAt)
-  // A prompt edit is a new workload, so only runs of the current prompt count.
-  const promptRuns = stats.runs.filter((run) => run.prompt === promptFingerprint(job.prompt))
+  if (mayRevise) await selfRevise.store.begin(job.id, job, startedAt)
+  // A prompt or check edit is a new workload, so only runs of the current body count.
+  const promptRuns = stats.runs.filter((run) => run.prompt === bodyFingerprint(job))
   const sendCheck = shouldSendCompletionCheck(promptRuns)
   let check: CronRunEntry['check']
   const ok = await runUnattendedPrompt(job, createSession, logger, undefined, {
@@ -346,9 +361,9 @@ async function runPrompt(
   // Only a run that reached the check counts as sampled out; a failed run
   // leaves the outcome unknown.
   if (!sendCheck && ok) check = 'skipped'
-  const revised = mayRevise && (await promptChangedOnDisk(cwd, job))
-  if (revised) logger.info(`[cron] ${job.id}: run revised its own prompt in cron.json`)
-  const entry: CronRunEntry = { ...runEntry(job.prompt, startedAt, meter.result()), ...(check ? { check } : {}) }
+  const revised = mayRevise && (await bodyChangedOnDisk(cwd, job))
+  if (revised) logger.info(`[cron] ${job.id}: run revised its own prompt or check in cron.json`)
+  const entry: CronRunEntry = { ...runEntry(job, startedAt, meter.result()), ...(check ? { check } : {}) }
   const wasSampled = completionCheckSampled(promptRuns)
   const isSampled = completionCheckSampled([...promptRuns, entry])
   if (isSampled !== wasSampled) {
@@ -358,7 +373,10 @@ async function runPrompt(
         : `[cron] ${job.id}: completion check back on every run`,
     )
   }
-  await selfRevise.store.record(job.id, entry, revised ? { selfRevisedAt: now() } : {})
+  await selfRevise.store.record(job.id, entry, {
+    ...(revised ? { selfRevisedAt: now() } : {}),
+    ...(auditDue !== undefined && !ok ? { quietFires: auditDue } : {}),
+  })
   return ok
 }
 
@@ -379,15 +397,15 @@ async function gateJob(job: PromptJob, runCheck: CronCheckRunner | undefined, ti
   }
 }
 
-// A prompt that differs after the run is counted as the run's own revision. An
-// operator edit landing during the run counts the same, which only delays the
-// job's next revision.
-async function promptChangedOnDisk(cwd: string, job: PromptJob): Promise<boolean> {
+// A prompt or check that differs after the run is counted as the run's own
+// revision. An operator edit landing during the run counts the same, which only
+// delays the job's next revision.
+async function bodyChangedOnDisk(cwd: string, job: PromptJob): Promise<boolean> {
   try {
     const parsed = parseCronJson(await readConfigBaseline(join(cwd, 'cron.json')))
     if (!parsed.ok) return false
     const current = parsed.file.jobs.find((candidate) => candidate.id === job.id)
-    return current?.kind === 'prompt' && current.prompt !== job.prompt
+    return current?.kind === 'prompt' && bodyFingerprint(current) !== bodyFingerprint(job)
   } catch {
     return false
   }

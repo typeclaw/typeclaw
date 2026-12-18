@@ -1,7 +1,7 @@
 import type { AgentSession } from '@/agent'
 import { addAssistantUsage, emptyTotals } from '@/usage'
 
-import { type CronJobRunStats, type CronRunEntry, promptFingerprint } from './run-stats'
+import { bodyFingerprint, type CronJobRunStats, type CronRunEntry, type JobBody } from './run-stats'
 
 // A recurring prompt job re-derives its pipeline every run unless something
 // gives it a reason to save reusable work. When the job's own run history shows
@@ -54,8 +54,8 @@ export function createCronRunMeter(): CronRunMeter {
   }
 }
 
-export function runEntry(prompt: string, at: number, activity: RunActivity): CronRunEntry {
-  return { at, ...activity, prompt: promptFingerprint(prompt) }
+export function runEntry(body: JobBody, at: number, activity: RunActivity): CronRunEntry {
+  return { at, ...activity, prompt: bodyFingerprint(body) }
 }
 
 export type SelfReviseSignal =
@@ -104,7 +104,7 @@ export function renderSelfReviseBlock(
   jobId: string,
   signals: readonly SelfReviseSignal[],
   stats: CronJobRunStats,
-  prompt: string,
+  body: JobBody,
 ): string | undefined {
   if (signals.length === 0) return undefined
   const runs = stats.runs.length
@@ -112,12 +112,16 @@ export function renderSelfReviseBlock(
   const waste = signals.filter((s) => s.kind !== 'recent-revision').map(describeSignal)
   if (waste.length > 0) lines.push(`Run stats for this cron job over its last ${runs} runs: ${waste.join('; ')}.`)
   if (signals.some((s) => s.kind === 'recent-revision')) {
-    const { before, since } = splitAtPromptChange(stats.runs, promptFingerprint(prompt))
-    lines.push(`This job revised its own prompt recently. Before: ${summarize(before)}. Since: ${summarize(since)}.`)
+    const { before, since } = splitAtPromptChange(stats.runs, bodyFingerprint(body))
+    lines.push(`This job revised itself recently. Before: ${summarize(before)}. Since: ${summarize(since)}.`)
   }
+  const dir = `workspace/cron/${jobId}/`
   lines.push(
-    `If this run repeats discovery an earlier run already did, save the reusable part in \`workspace/cron/${jobId}/\` and update this job's own \`prompt\` in cron.json to use it; if most runs find nothing, make the prompt run a cheap check first and stop early when it finds nothing.`,
-    'Never drop or weaken a requirement of the prompt. Change only its `prompt` field, at most once a day. If nothing needs changing, change nothing.',
+    `If this run repeats discovery an earlier run already did, save the reusable part in \`${dir}\` and update this job's own \`prompt\` in cron.json to use it.`,
+    body.check === undefined
+      ? `If code can do the part that repeats (finding out whether there is anything new, or fetching and parsing the data), move it into a script in \`${dir}\` and add it as this job's \`check\`, for example \`"check": ["sh", "-c", "${dir}check.sh"]\`. The check runs before any session: it exits 0 when there is nothing to do (no session starts) or prints what it found and exits 10 (the prompt then runs with that output). Before adding it, run the script yourself and confirm it exits 0 on a run with nothing to do and 10 with the right output on one with work. If this job runs above \`member\`, put the logic inline in the check's argv instead, because lower roles can rewrite files in \`workspace/\`.`
+      : `If code could do more of the part that repeats, move it into this job's \`check\` so the prompt gets finished data: write the new script at a fresh path in \`${dir}\` and point \`check\` at it in this revision instead of editing the live script, or change the inline argv if this job runs above \`member\`.`,
+    'Never drop or weaken a requirement of the prompt. Change only its `prompt` and `check` fields, in one write, at most once a day. If nothing needs changing, change nothing.',
     'A no-op run is one where no successful native channel or file action was detected; script side effects are not tracked. Do not acknowledge or reply to this notice.',
     '---',
   )
