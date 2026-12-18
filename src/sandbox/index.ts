@@ -27,6 +27,7 @@ export {
   canSeePrivateSurface,
   canWriteAgentRootInSandbox,
   ensureHiddenMaskTargets,
+  PRIVATE_DIRS,
   resolveHiddenPaths,
   verifyHiddenMaskTargets,
   type HiddenPaths,

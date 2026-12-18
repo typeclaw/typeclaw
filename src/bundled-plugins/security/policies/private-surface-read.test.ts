@@ -73,6 +73,66 @@ describe('private-surface-read guard — builtin file tools', () => {
   })
 })
 
+describe('private-surface-read guard — block reasons', () => {
+  const credentialAdvice =
+    'The bash sandbox masks the same path. Privileged roles cannot bypass canonical agent credential files; use host-side redacted diagnostics such as `typeclaw doctor`, `typeclaw provider list`, or `typeclaw channel list` instead.'
+
+  test('a role-masked write points at public/ instead of credential diagnostics', () => {
+    const result = check('write', { path: 'workspace/x.json' })
+
+    expect(result?.reason).toBe(
+      `Guard \`privateSurfaceRead\` blocked write: argument \`workspace/x.json\` resolves to /agent/workspace. \`workspace/\` is hidden from this session's role. Write files meant to persist under \`public/\` instead.`,
+    )
+    expect(check('edit', { path: 'sessions/x.jsonl' })?.reason).toContain('under `public/` instead')
+  })
+
+  test('a role-masked read names the role without the write hint', () => {
+    const result = check('read', { path: 'memory/topics/x.md' })
+
+    expect(result?.reason).toBe(
+      "Guard `privateSurfaceRead` blocked read: argument `memory/topics/x.md` resolves to /agent/memory. `memory/` is hidden from this session's role.",
+    )
+  })
+
+  test('a canonical secret write keeps the credential guidance', () => {
+    const result = check('write', { path: '.env' })
+
+    expect(result?.reason).toBe(
+      `Guard \`privateSurfaceRead\` blocked write: argument \`.env\` resolves to ${path.join(AGENT, '.env')}, which is not available to LLM tools. ${credentialAdvice}`,
+    )
+  })
+
+  test('a hardlink alias outside the role dir keeps the general message', () => {
+    const agentDir = realpathSync(mkdtempSync(path.join(tmpdir(), 'typeclaw-role-hint-hardlink-')))
+    mkdirSync(path.join(agentDir, 'workspace'))
+    mkdirSync(path.join(agentDir, 'public'))
+    const source = path.join(agentDir, 'workspace', 'note.md')
+    writeFileSync(source, 'private')
+    const alias = path.join(agentDir, 'public', 'note-hardlink.md')
+    linkSync(source, alias)
+    const hidden: HiddenPaths = { dirs: [path.join(agentDir, 'workspace')], files: [] }
+
+    const result = checkPrivateSurfaceReadGuard(
+      { tool: 'write', args: { path: alias }, agentDir, hidden },
+      { openDirectory: opendirSync, lstat: localOnlyLstat(agentDir) },
+    )
+
+    expect(result?.block).toBe(true)
+    expect(result?.reason).not.toContain('Write files meant to persist under `public/`')
+    expect(result?.reason).toContain('which is not available to LLM tools')
+  })
+
+  test('a runtime-private dir write keeps the credential guidance', () => {
+    const hidden: HiddenPaths = { dirs: [...guestHidden.dirs, '/agent/.typeclaw/cron-runs'], files: [] }
+
+    const result = check('write', { path: '.typeclaw/cron-runs/x.json' }, hidden)
+
+    expect(result?.reason).toBe(
+      `Guard \`privateSurfaceRead\` blocked write: argument \`.typeclaw/cron-runs/x.json\` resolves to /agent/.typeclaw/cron-runs, which is not available to LLM tools. ${credentialAdvice}`,
+    )
+  })
+})
+
 describe('private-surface-read guard — fail-closed across ALL tools (not a whitelist)', () => {
   test('allows an EACCES-shadowed path that is NOT on the denied surface', () => {
     // given a runtime uid that cannot traverse an ancestor (container /root is

@@ -22,7 +22,7 @@ export type HiddenPaths = {
   files: string[]
 }
 
-const PRIVATE_DIRS = ['workspace', 'memory', 'sessions'] as const
+export const PRIVATE_DIRS = ['workspace', 'memory', 'sessions'] as const
 const MAX_CANONICAL_SECRET_SCAN_ENTRIES = 4096
 
 // The ordinary private working surface is role-scoped, but canonical credential
