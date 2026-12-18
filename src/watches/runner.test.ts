@@ -7,7 +7,7 @@ import githubCliAuth from '@/bundled-plugins/github-cli-auth'
 import secretRedaction from '@/bundled-plugins/secret-redaction'
 import toolResultCap, { toolResultCapConfigSchema } from '@/bundled-plugins/tool-result-cap'
 import { createGithubTokenBridge } from '@/channels/github-token-bridge'
-import { createPermissionService } from '@/permissions'
+import { createPermissionService, rolesConfigSchema } from '@/permissions'
 import { createHookBus } from '@/plugin'
 import { buildSandboxedCommand, shellQuote } from '@/sandbox'
 
@@ -58,6 +58,65 @@ test('hook can block a deferred command with the creator role before bash execut
     if (process.platform !== 'win32') expect((await stat(path)).mode & 0o777).toBe(0o700)
     await runner.cleanup(id)
     await expect(stat(path)).rejects.toMatchObject({ code: 'ENOENT' })
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+test('a role that cannot see workspace keeps command state under public and cleanup clears both roots', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'watch-state-root-'))
+  try {
+    const hooks = createHookBus()
+    hooks.registerAll('test-hook', dir, console, {
+      'tool.before': () => ({ block: true, reason: 'denied by test policy' }),
+    })
+    const permissions = createPermissionService()
+    permissions.replaceRoles(
+      rolesConfigSchema.parse({ watcher: { match: ['slack:T0123'], permissions: ['watch.create'] } }),
+    )
+    const runner = createProbeRunner(dir, permissions, () => hooks, createGithubTokenBridge(), new ProbeRegistry())
+    const runAs = (role: string) =>
+      expect(
+        runner.run(
+          {
+            ...w,
+            createdByRole: role,
+            createdByOrigin: { kind: 'cron', jobId: 'job', jobKind: 'prompt', scheduledByRole: role },
+          },
+          new AbortController().signal,
+        ),
+      ).rejects.toThrow('denied by test policy')
+    const masked = join(dir, 'public', '.typeclaw-watches', id)
+    const visible = join(dir, 'workspace', '.typeclaw-watches', id)
+    await runAs('watcher')
+    expect((await stat(masked)).isDirectory()).toBe(true)
+    await expect(stat(visible)).rejects.toMatchObject({ code: 'ENOENT' })
+    await runAs('member')
+    expect((await stat(visible)).isDirectory()).toBe(true)
+    await runner.cleanup(id)
+    await expect(stat(masked)).rejects.toMatchObject({ code: 'ENOENT' })
+    await expect(stat(visible)).rejects.toMatchObject({ code: 'ENOENT' })
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+test('a planted entry in public/ does not fail cleanup of workspace state', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'watch-public-planted-'))
+  try {
+    const runner = createProbeRunner(
+      dir,
+      createPermissionService(),
+      () => createHookBus(),
+      createGithubTokenBridge(),
+      new ProbeRegistry(),
+    )
+    const visible = join(dir, 'workspace', '.typeclaw-watches', id)
+    await mkdir(visible, { recursive: true })
+    await mkdir(join(dir, 'public'), { recursive: true })
+    await writeFile(join(dir, 'public', '.typeclaw-watches'), 'not a directory')
+
+    await runner.cleanup(id)
+
+    await expect(stat(visible)).rejects.toMatchObject({ code: 'ENOENT' })
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -167,6 +226,40 @@ echo ready; echo diagnostic >&2; exit 10`
       expect(await runner.run({ ...w, probe: { command } }, new AbortController().signal)).toMatchObject({
         verdict: 'wake',
         summary: 'ready',
+      })
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  },
+)
+test.skipIf(process.platform !== 'linux' || !Bun.which('bwrap'))(
+  'real sandbox keeps state across ticks for a role that cannot see workspace',
+  async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'watch-bwrap-masked-'))
+    try {
+      const permissions = createPermissionService()
+      permissions.replaceRoles(
+        rolesConfigSchema.parse({ watcher: { match: ['slack:T0123'], permissions: ['watch.create'] } }),
+      )
+      const runner = createProbeRunner(
+        dir,
+        permissions,
+        () => createHookBus(),
+        createGithubTokenBridge(),
+        new ProbeRegistry(),
+      )
+      const command = `if [ -f "$TYPECLAW_WATCH_STATE_DIR/seen" ]; then echo second; exit 10; fi
+touch "$TYPECLAW_WATCH_STATE_DIR/seen" || exit 1`
+      const masked: WatchRecord = {
+        ...w,
+        probe: { command },
+        createdByRole: 'watcher',
+        createdByOrigin: { kind: 'cron', jobId: 'job', jobKind: 'prompt', scheduledByRole: 'watcher' },
+      }
+      expect((await runner.run(masked, new AbortController().signal)).verdict).not.toBe('wake')
+      expect(await runner.run(masked, new AbortController().signal)).toMatchObject({
+        verdict: 'wake',
+        summary: 'second',
       })
     } finally {
       await rm(dir, { recursive: true, force: true })
