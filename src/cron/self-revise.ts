@@ -158,11 +158,15 @@ export function maintenanceReason(reply: string): string | undefined {
 
 // Sent as its own turn after the job's work and completion check, so the
 // model sees exactly what it just did and has nothing else to finish.
+// `seesWorkspace` is false when the job's role cannot see workspace/: such a job
+// keeps all logic in its guarded `prompt` and `check`, and only data in
+// public/, which any role can rewrite.
 export function renderMaintenancePrompt(
   jobId: string,
   signals: readonly SelfReviseSignal[],
   stats: CronJobRunStats,
   body: JobBody,
+  seesWorkspace: boolean,
 ): string {
   const current = bodyFingerprint(body)
   const runs = stats.runs.filter((run) => run.prompt === current).length
@@ -181,15 +185,10 @@ export function renderMaintenancePrompt(
     const { before, since } = splitAtPromptChange(stats.runs, current)
     lines.push(`This job revised itself recently. Before: ${summarize(before)}. Since: ${summarize(since)}.`)
   }
-  const dir = `workspace/cron/${jobId}/`
   lines.push(
     '',
     'Look back at the work this run just did and decide:',
-    body.check === undefined
-      ? `1. Can code tell reliably, before any model session starts, that a run has nothing to do? If so, write that test as a script in \`${dir}\` and add it as this job's \`check\`, for example \`"check": ["sh", "-c", "${dir}check.sh"]\`. A check exits 0 when there is nothing to do (no session starts), or prints what the prompt needs and exits 10 (the prompt runs with that output). Any other exit fails the fire, so a check that cannot reach its source must fail rather than exit 0. If this job runs above \`member\`, put the logic inline in the check's argv instead, because lower roles can rewrite files in \`workspace/\`.`
-      : `1. Can code do more of the part that repeats, so fewer fires start a session or the prompt gets finished data? If so, write the new script at a fresh path in \`${dir}\` and point \`check\` at it, instead of editing the live script; if this job runs above \`member\`, change the inline argv instead.`,
-    '   Before you change the check, run the script yourself on the live source and confirm it exits 0 when there is nothing to do, and exits 10 with the right output when there is work. Telling the prompt to check first is not a check: the session still starts.',
-    `2. If no check can do that, name the requirement of this job that prevents it. You may still save work a run repeats (a script, a resolved id, a looked-up flag) in \`${dir}\` and change the prompt to use it.`,
+    ...(seesWorkspace ? workspaceSteps(jobId, body) : publicSteps(jobId, body)),
     '',
     'Never drop or weaken a requirement of the job: the same output, the same posting conditions, the same recipients. Do not repeat the scheduled work, post to any channel, or mention this turn anywhere.',
     "Change only this job's `prompt` and `check` in cron.json, in one write, then call `reload`. Changing nothing is a valid decision when nothing can be gated.",
@@ -199,6 +198,34 @@ export function renderMaintenancePrompt(
   )
   return lines.join('\n')
 }
+
+function workspaceSteps(jobId: string, body: JobBody): string[] {
+  const dir = `workspace/cron/${jobId}/`
+  return [
+    body.check === undefined
+      ? `1. Can code tell reliably, before any model session starts, that a run has nothing to do? If so, write that test as a script in \`${dir}\` and add it as this job's \`check\`, for example \`"check": ["sh", "-c", "${dir}check.sh"]\`. ${CHECK_CONTRACT} If this job runs above \`member\`, put the logic inline in the check's argv instead, because lower roles can rewrite files in \`workspace/\`.`
+      : `1. Can code do more of the part that repeats, so fewer fires start a session or the prompt gets finished data? If so, write the new script at a fresh path in \`${dir}\` and point \`check\` at it, instead of editing the live script; if this job runs above \`member\`, change the inline argv instead.`,
+    CHECK_TEST_STEP,
+    `2. If no check can do that, name the requirement of this job that prevents it. You may still save work a run repeats (a script, a resolved id, a looked-up flag) in \`${dir}\` and change the prompt to use it.`,
+  ]
+}
+
+function publicSteps(jobId: string, body: JobBody): string[] {
+  const dir = `public/cron/${jobId}/`
+  return [
+    body.check === undefined
+      ? `1. Can code tell reliably, before any model session starts, that a run has nothing to do? If so, add that test as this job's \`check\` with the commands inline in its argv, for example \`"check": ["sh", "-c", "<commands>"]\`. This job cannot see \`workspace/\`, and any role can rewrite \`${dir}\`, so keep every command in the argv and only data in \`${dir}\`. ${CHECK_CONTRACT}`
+      : "1. Can code do more of the part that repeats, so fewer fires start a session or the prompt gets finished data? If so, move it into this job's inline `check` argv.",
+    CHECK_TEST_STEP,
+    `2. If no check can do that, name the requirement of this job that prevents it. You may still keep a resolved id or a looked-up flag in the prompt, or data in \`${dir}\`; never a script this job runs.`,
+  ]
+}
+
+const CHECK_CONTRACT =
+  'A check exits 0 when there is nothing to do (no session starts), or prints what the prompt needs and exits 10 (the prompt runs with that output). Any other exit fails the fire, so a check that cannot reach its source must fail rather than exit 0.'
+
+const CHECK_TEST_STEP =
+  '   Before you change the check, run it yourself on the live source and confirm it exits 0 when there is nothing to do, and exits 10 with the right output when there is work. Telling the prompt to check first is not a check: the session still starts.'
 
 function recentlyRevised({ runs, lastSelfRevisionAt }: CronJobRunStats): boolean {
   if (lastSelfRevisionAt === undefined) return false

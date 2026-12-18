@@ -101,9 +101,19 @@ describe('evaluateSelfReviseSignals', () => {
     const stats = { runs: [...before, ...runs(3, { calls: 8 })], lastSelfRevisionAt: NOW - 4 * HOUR }
     const signals = await evaluateSelfReviseSignals({ stats, now: NOW, agentTokensSince: busyAgent })
     expect(signals.map((s) => s.kind)).toEqual(['recent-revision'])
-    const turn = renderMaintenancePrompt('feed', [NOOP, ...signals], stats, { prompt: PROMPT })
+    const turn = renderMaintenancePrompt('feed', [NOOP, ...signals], stats, { prompt: PROMPT }, true)
     expect(turn).toContain('6 runs, median 1000 tokens and 19 model calls per run')
     expect(turn).toContain('3 runs, median 1000 tokens and 8 model calls per run')
+  })
+})
+
+describe('renderMaintenancePrompt', () => {
+  test('names public/ instead of workspace/ for a job whose role cannot see workspace/', () => {
+    const stats = { runs: runs(5, { noop: true }) }
+    const masked = renderMaintenancePrompt('feed', [NOOP], stats, { prompt: PROMPT }, false)
+    expect(masked).toContain('public/cron/feed/')
+    expect(masked).not.toContain('workspace/cron/feed/')
+    expect(renderMaintenancePrompt('feed', [NOOP], stats, { prompt: PROMPT }, true)).toContain('workspace/cron/feed/')
   })
 })
 
