@@ -733,12 +733,17 @@ export async function runUnattendedPrompt(
         }
         deadline.addEventListener('abort', stopAtDeadline, { once: true })
         let reply = ''
+        // A turn cut off (for example at the output limit) has not decided.
+        let finished = false
         const stopWatchingReply = finalSession.session?.subscribe((event) => {
-          if (event.type === 'message_end' && event.message.role === 'assistant') reply = assistantText(event.message)
+          if (event.type === 'message_end' && event.message.role === 'assistant') {
+            reply = assistantText(event.message)
+            finished = event.message.stopReason === 'stop'
+          }
         })
         try {
           await promptFinal(maintenance.prompt, signal ? AbortSignal.any([signal, deadline]) : deadline)
-          maintenance.end({ ok: true, reply })
+          maintenance.end({ ok: finished || finalSession.session === undefined, reply })
         } catch (e) {
           logger.warn(`[cron] ${job.id}: maintenance turn failed: ${describe(e)}`)
           maintenance.end({ ok: false, reply })

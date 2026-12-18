@@ -1963,6 +1963,17 @@ describe('self-revision', () => {
     expect(info.some((m) => m.includes('revised its own prompt'))).toBe(false)
   })
 
+  test('a maintenance turn cut off before it finished is a failure, not a decision', async () => {
+    const job = promptJob('feed', 'check the feed')
+    await writeCron(job)
+    await seedNoopRuns(job, 5)
+
+    await runOnce(job, { maintenanceStop: 'length' })
+
+    const stats = await createCronRunStatsStore(root, silentLogger).get(job.id)
+    expect(stats.maintenance).toMatchObject({ outcome: 'failed', streak: 1 })
+  })
+
   test('no maintenance turn without a signal, with selfRevise off, or after the job turn revised itself', async () => {
     const quiet = promptJob('quiet', 'check the feed')
     const pinned = { ...promptJob('pinned', 'check the feed'), selfRevise: false }
