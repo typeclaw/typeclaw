@@ -66,7 +66,16 @@ export function progressFingerprint(job: CronJob): string {
 }
 
 function targetIdentity(job: CronJob): unknown {
-  if (job.kind === 'prompt') return { prompt: job.prompt, subagent: job.subagent ?? null, payload: job.payload ?? null }
+  if (job.kind === 'prompt') {
+    // `check` is keyed only when set, so jobs without one keep the fingerprint
+    // (and fire count) they were persisted with.
+    return {
+      prompt: job.prompt,
+      subagent: job.subagent ?? null,
+      payload: job.payload ?? null,
+      ...(job.check !== undefined ? { check: job.check } : {}),
+    }
+  }
   if (job.kind === 'exec') return job.command
   return { handler: String(job.handler) }
 }
