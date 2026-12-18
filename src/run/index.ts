@@ -88,7 +88,7 @@ import type { CronHandlerContext } from '@/plugin/types'
 import { createContainerBroker, publishForwardResult, subscribeForwardRequest } from '@/portbroker'
 import { formatChannelReloadSummary, ReloadRegistry, type ReloadAllResult, type ReloadContext } from '@/reload'
 import { createClaimController } from '@/role-claim'
-import { startSessionTmpSweeper } from '@/sandbox'
+import { canSeePrivateSurface, startSessionTmpSweeper } from '@/sandbox'
 import { exportGithubCliStoreForAgent, hydrateChannelEnvFromSecrets, refreshProviderOAuthForAgent } from '@/secrets'
 import { createServer, type Server } from '@/server'
 import {
@@ -842,6 +842,13 @@ async function startAgentRuntime(
     selfRevise: {
       store: createCronRunStatsStore(cwd, console),
       agentTokensSince: createRecentTokenCounter(cwd, { windowMs: 7 * 24 * 60 * 60 * 1000, ttlMs: 60 * 60 * 1000 }),
+      seesWorkspace: (job) =>
+        canSeePrivateSurface(pluginsLoaded.permissions, {
+          kind: 'cron',
+          jobId: job.id,
+          jobKind: 'prompt',
+          ...(job.scheduledByRole !== undefined ? { scheduledByRole: job.scheduledByRole } : {}),
+        }),
     },
     invokeHandler: async (job) => {
       const snap = pluginRuntime.get()
