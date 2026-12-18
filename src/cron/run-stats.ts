@@ -19,8 +19,8 @@ const runSchema = z.object({
   tokens: z.number(),
   calls: z.number(),
   noop: z.boolean(),
-  // Fingerprint of the prompt the run executed, so runs before and since a
-  // prompt change can be told apart.
+  // Fingerprint of the prompt and check the run executed (`bodyFingerprint`),
+  // so runs before and since a revision can be told apart.
   prompt: z.string(),
   // What the end-of-run completion check did: made a tool call (`acted`), made
   // none (`idle`), or was left out by sampling (`skipped`). Absent when the

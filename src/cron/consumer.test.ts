@@ -1847,7 +1847,7 @@ describe('self-revision', () => {
 
     // then
     expect(signals.map((s) => s.kind)).toEqual(['noop-rate'])
-    expect(prompts[0]).toEndWith(`check the feed\n\n${renderSelfReviseBlock(job.id, signals, stats, job.prompt)}`)
+    expect(prompts[0]).toEndWith(`check the feed\n\n${renderSelfReviseBlock(job.id, signals, stats, job)}`)
   })
 
   test('no notice without a signal or with selfRevise off', async () => {
@@ -2230,7 +2230,8 @@ describe('check gate', () => {
 
     // then
     expect(prompts[0]).toEndWith(
-      `\nReport new tracking events.\n\n${renderCheckContext('event')}\n\n${renderSelfReviseBlock(job.id, signals, stats, job.prompt)}`,
+      `\nReport new tracking events.\n\n${renderCheckContext('event')}\n\n${renderSelfReviseBlock(job.id, signals, stats, job)}`,
     )
   })
 })
+

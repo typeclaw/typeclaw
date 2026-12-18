@@ -1,7 +1,7 @@
 import type { AgentSession } from '@/agent'
 import { addAssistantUsage, emptyTotals } from '@/usage'
 
-import { type CronJobRunStats, type CronRunEntry, promptFingerprint } from './run-stats'
+import { bodyFingerprint, type CronJobRunStats, type CronRunEntry, type JobBody } from './run-stats'
 
 // A recurring prompt job re-derives its pipeline every run unless something
 // gives it a reason to save reusable work. When the job's own run history shows
@@ -54,8 +54,8 @@ export function createCronRunMeter(): CronRunMeter {
   }
 }
 
-export function runEntry(prompt: string, at: number, activity: RunActivity): CronRunEntry {
-  return { at, ...activity, prompt: promptFingerprint(prompt) }
+export function runEntry(body: JobBody, at: number, activity: RunActivity): CronRunEntry {
+  return { at, ...activity, prompt: bodyFingerprint(body) }
 }
 
 export type SelfReviseSignal =
@@ -104,7 +104,7 @@ export function renderSelfReviseBlock(
   jobId: string,
   signals: readonly SelfReviseSignal[],
   stats: CronJobRunStats,
-  prompt: string,
+  body: JobBody,
 ): string | undefined {
   if (signals.length === 0) return undefined
   const runs = stats.runs.length
@@ -112,8 +112,8 @@ export function renderSelfReviseBlock(
   const waste = signals.filter((s) => s.kind !== 'recent-revision').map(describeSignal)
   if (waste.length > 0) lines.push(`Run stats for this cron job over its last ${runs} runs: ${waste.join('; ')}.`)
   if (signals.some((s) => s.kind === 'recent-revision')) {
-    const { before, since } = splitAtPromptChange(stats.runs, promptFingerprint(prompt))
-    lines.push(`This job revised its own prompt recently. Before: ${summarize(before)}. Since: ${summarize(since)}.`)
+    const { before, since } = splitAtPromptChange(stats.runs, bodyFingerprint(body))
+    lines.push(`This job revised itself recently. Before: ${summarize(before)}. Since: ${summarize(since)}.`)
   }
   lines.push(
     `If this run repeats discovery an earlier run already did, save the reusable part in \`workspace/cron/${jobId}/\` and update this job's own \`prompt\` in cron.json to use it; if most runs find nothing, make the prompt run a cheap check first and stop early when it finds nothing.`,

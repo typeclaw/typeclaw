@@ -326,7 +326,7 @@ async function runPrompt(
         now: startedAt,
         agentTokensSince: selfRevise.agentTokensSince,
       })
-      const notice = renderSelfReviseBlock(job.id, signals, stats, job.prompt)
+      const notice = renderSelfReviseBlock(job.id, signals, stats, job)
       if (notice !== undefined) context = [checkContext, notice].filter((part) => part !== undefined).join('\n\n')
     } catch (e) {
       logger.warn(`[cron] ${job.id}: could not evaluate run stats: ${describe(e)}`)
@@ -346,9 +346,9 @@ async function runPrompt(
   // Only a run that reached the check counts as sampled out; a failed run
   // leaves the outcome unknown.
   if (!sendCheck && ok) check = 'skipped'
-  const revised = mayRevise && (await promptChangedOnDisk(cwd, job))
-  if (revised) logger.info(`[cron] ${job.id}: run revised its own prompt in cron.json`)
-  const entry: CronRunEntry = { ...runEntry(job.prompt, startedAt, meter.result()), ...(check ? { check } : {}) }
+  const revised = mayRevise && (await bodyChangedOnDisk(cwd, job))
+  if (revised) logger.info(`[cron] ${job.id}: run revised its own prompt or check in cron.json`)
+  const entry: CronRunEntry = { ...runEntry(job, startedAt, meter.result()), ...(check ? { check } : {}) }
   const wasSampled = completionCheckSampled(promptRuns)
   const isSampled = completionCheckSampled([...promptRuns, entry])
   if (isSampled !== wasSampled) {
@@ -379,15 +379,15 @@ async function gateJob(job: PromptJob, runCheck: CronCheckRunner | undefined, ti
   }
 }
 
-// A prompt that differs after the run is counted as the run's own revision. An
-// operator edit landing during the run counts the same, which only delays the
-// job's next revision.
-async function promptChangedOnDisk(cwd: string, job: PromptJob): Promise<boolean> {
+// A prompt or check that differs after the run is counted as the run's own
+// revision. An operator edit landing during the run counts the same, which only
+// delays the job's next revision.
+async function bodyChangedOnDisk(cwd: string, job: PromptJob): Promise<boolean> {
   try {
     const parsed = parseCronJson(await readConfigBaseline(join(cwd, 'cron.json')))
     if (!parsed.ok) return false
     const current = parsed.file.jobs.find((candidate) => candidate.id === job.id)
-    return current?.kind === 'prompt' && current.prompt !== job.prompt
+    return current?.kind === 'prompt' && bodyFingerprint(current) !== bodyFingerprint(job)
   } catch {
     return false
   }
