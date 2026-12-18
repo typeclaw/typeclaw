@@ -28279,6 +28279,93 @@ describe('posts from other sessions', () => {
     expect(prompt).toContain('agent (posted from your cron job `shipment-check`)')
   })
 
+  test('labels a cron post shown before a rollover in the next session scrollback', async () => {
+    // given: the post was shown once, then the conversation went quiet past the session TTL
+    const nowRef = { value: 1000 }
+    const { router, sessions } = makeRouter(await tempDir(), { nowRef })
+    const ids = counter()
+    router.registerOutbound(KEY.adapter, async () => ({ ok: true, ...ids() }))
+    await humanTurn(router, '배송 어디쯤이야?')
+    await router.send({ ...KEY, text: '배송 상태: 통관 대기 중' }, CRON)
+    await humanTurn(router, '아직 그대로?')
+    router.registerHistory('discord-bot', async () => ({
+      ok: true,
+      messages: [
+        historyMessage({
+          externalMessageId: 'out-1',
+          authorName: 'agent',
+          isBot: true,
+          text: '배송 상태: 통관 대기 중',
+        }),
+      ],
+    }))
+    nowRef.value += SESSION_FRESHNESS_TTL_MS + 1
+
+    // when
+    await humanTurn(router, '지금은?')
+
+    // then
+    const prompt = sessions[1]!.prompts[0]!
+    expect(prompt.split('배송 상태: 통관 대기 중')).toHaveLength(2)
+    expect(prompt).toContain('agent (posted from your cron job `shipment-check`)')
+  })
+
+  test('labels a post whose scrollback copy lands after a turn dispatched during the prefetch', async () => {
+    // given: session A showed the post, and the replacement session's prefetch is held
+    const nowRef = { value: 1000 }
+    const { router, sessions } = makeRouter(await tempDir(), { nowRef })
+    const ids = counter()
+    router.registerOutbound(KEY.adapter, async () => ({ ok: true, ...ids() }))
+    await router.send({ ...KEY, text: '배송 상태: 통관 대기 중' }, CRON)
+    await humanTurn(router, '배송 어디쯤이야?')
+    let release!: () => void
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let historyCalls = 0
+    router.registerHistory('discord-bot', async () => {
+      historyCalls++
+      await held
+      return {
+        ok: true,
+        messages: [
+          historyMessage({
+            externalMessageId: 'out-1',
+            authorName: 'agent',
+            isBot: true,
+            text: '배송 상태: 통관 대기 중',
+          }),
+        ],
+      }
+    })
+    nowRef.value += SESSION_FRESHNESS_TTL_MS + 1
+
+    // when: one inbound rolls over and waits on the prefetch while a second one dispatches
+    const rolledOver = router.route(inbound({ externalMessageId: 'm-a', text: '지금은?' }))
+    await waitFor(() => historyCalls > 0)
+    await humanTurn(router, '여보세요', { externalMessageId: 'm-b' })
+    release()
+    await rolledOver
+    await router.__testing!.flushDebounce(KEY)
+
+    // then
+    expect(sessions[1]!.prompts.join('\n')).toContain('agent (posted from your cron job `shipment-check`)')
+  })
+
+  test('does not add back a post shown before a rollover when the scrollback lacks it', async () => {
+    const nowRef = { value: 1000 }
+    const { router, sessions } = makeRouter(await tempDir(), { nowRef })
+    const ids = counter()
+    router.registerOutbound(KEY.adapter, async () => ({ ok: true, ...ids() }))
+    await router.send({ ...KEY, text: 'Shipment status: awaiting customs' }, CRON)
+    await humanTurn(router, 'any update?')
+    nowRef.value += SESSION_FRESHNESS_TTL_MS + 1
+
+    await humanTurn(router, 'and now?')
+
+    expect(sessions[1]!.prompts[0]).not.toContain('Shipment status: awaiting customs')
+  })
+
   test('labels the text, not an attachment sent before it', async () => {
     // given: the adapter posted an attachment first and reports the text id as primary
     const { router, sessions } = routerWithIds(await tempDir(), () => ({

@@ -821,7 +821,15 @@ const OUTREACH_ORIGIN_RETENTION_MS = 7 * 24 * 60 * 60_000
 const CROSS_SESSION_POST_RETENTION_MS = 24 * 60 * 60_000
 const MAX_CROSS_SESSION_POSTS_PER_CONVERSATION = 5
 const MAX_CROSS_SESSION_POST_CONVERSATIONS = 200
-type CrossSessionPost = { at: number; text: string; messageId?: string; origin?: ChannelOutboundOrigin }
+// `shownIn` is the session that already saw the post. A later session (after a
+// stale rollover) starts a fresh transcript, so it still needs the label.
+type CrossSessionPost = {
+  at: number
+  text: string
+  messageId?: string
+  origin?: ChannelOutboundOrigin
+  shownIn?: string
+}
 type OutreachOrigin = {
   // Checked against the replier's access when the source session is gone.
   readonly source: HandoffSession
@@ -10859,15 +10867,22 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     const merged = [...observed]
     const selfId = resolveSelfIdentity(live.key)?.id ?? ''
     for (const post of posts) {
-      shown.push(post)
+      if (post.shownIn === live.sessionId) continue
       const label = `posted from ${describeCrossSessionOrigin(post.origin)}`
       const prefetched =
         post.messageId === undefined ? -1 : merged.findIndex((o) => o.externalMessageId === post.messageId)
       if (prefetched !== -1) {
         const row = merged[prefetched]!
         merged[prefetched] = { ...row, authorName: `${row.authorName} (${label})` }
+        shown.push(post)
         continue
       }
+      // An earlier session already showed it. Only the platform's scrollback
+      // proves the message still exists, so it is never re-added from memory;
+      // left unshown, a later turn can still label a copy that arrives after a
+      // turn dispatched while this session's prefetch was in flight.
+      if (post.shownIn !== undefined) continue
+      shown.push(post)
       const row: ObservedInbound = {
         ...(post.messageId !== undefined ? { externalMessageId: post.messageId } : {}),
         text: post.text,
@@ -10888,9 +10903,12 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
 
   const consumeCrossSessionPosts = (live: LiveSession, shown: readonly CrossSessionPost[]): void => {
     if (shown.length === 0) return
-    const remaining = (crossSessionPosts.get(live.keyId) ?? []).filter((post) => !shown.includes(post))
-    if (remaining.length === 0) crossSessionPosts.delete(live.keyId)
-    else crossSessionPosts.set(live.keyId, remaining)
+    const posts = crossSessionPosts.get(live.keyId)
+    if (posts === undefined) return
+    crossSessionPosts.set(
+      live.keyId,
+      posts.map((post) => (shown.includes(post) ? { ...post, shownIn: live.sessionId } : post)),
+    )
   }
 
   // A conversation the agent opens from another session starts cold: whoever
