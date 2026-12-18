@@ -37,6 +37,26 @@ const jobSchema = z.object({
   activePrompt: z.string().optional(),
   // Check fires in a row that found nothing to do since the last model run.
   quietFires: z.number().optional(),
+  // The last maintenance turn (src/cron/self-revise.ts): when it ran, the body
+  // fingerprint it leaves behind, what it changed, and how many turns in a row
+  // on that body changed nothing (the back-off counter).
+  maintenance: z
+    .object({
+      at: z.number(),
+      body: z.string(),
+      outcome: z.enum([
+        'check-installed',
+        'check-updated',
+        'check-removed',
+        'prompt-only',
+        'unchanged',
+        'not-activated',
+        'failed',
+      ]),
+      streak: z.number(),
+      reason: z.string().optional(),
+    })
+    .optional(),
 })
 
 const fileSchema = z.object({ version: z.literal(1), jobs: z.record(z.string(), jobSchema) })
@@ -51,7 +71,11 @@ export type CronRunStatsStore = {
   // be read, so the guard refuses revisions instead of trusting a blank record.
   begin: (jobId: string, body: JobBody, now: number) => Promise<void>
   // `quietFires` sets the quiet run to carry past this run, so a failed audit is retried.
-  record: (jobId: string, run: CronRunEntry, options?: { selfRevisedAt?: number; quietFires?: number }) => Promise<void>
+  record: (
+    jobId: string,
+    run: CronRunEntry,
+    options?: { selfRevisedAt?: number; quietFires?: number; maintenance?: CronJobRunStats['maintenance'] },
+  ) => Promise<void>
   // Counts a fire whose check found nothing; resolves to the run of such fires,
   // or undefined when the record could not be read.
   recordQuiet: (jobId: string) => Promise<number | undefined>
@@ -132,10 +156,12 @@ export function createCronRunStatsStore(
     record: async (jobId, run, options = {}) => {
       await update(jobId, ({ activePrompt: _done, quietFires: _reset, ...prior }) => {
         const lastSelfRevisionAt = options.selfRevisedAt ?? prior.lastSelfRevisionAt
+        const maintenance = options.maintenance ?? prior.maintenance
         return {
           runs: [...prior.runs, run].slice(-CRON_RUN_WINDOW),
           ...(lastSelfRevisionAt !== undefined ? { lastSelfRevisionAt } : {}),
           ...(options.quietFires !== undefined ? { quietFires: options.quietFires } : {}),
+          ...(maintenance !== undefined ? { maintenance } : {}),
         }
       })
     },

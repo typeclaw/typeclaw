@@ -2,12 +2,22 @@ import { describe, expect, test } from 'bun:test'
 
 import type { AgentSession } from '@/agent'
 
-import { type CronJobRunStats, type CronRunEntry, promptFingerprint } from './run-stats'
-import { createCronRunMeter, evaluateSelfReviseSignals, renderSelfReviseBlock } from './self-revise'
+import { bodyFingerprint, type CronJobRunStats, type CronRunEntry, promptFingerprint } from './run-stats'
+import {
+  createCronRunMeter,
+  evaluateSelfReviseSignals,
+  maintenanceBackoffMs,
+  maintenanceDue,
+  maintenanceOutcome,
+  renderMaintenancePrompt,
+  type SelfReviseSignal,
+} from './self-revise'
 
 const NOW = Date.parse('2026-12-07T00:00:00Z')
 const HOUR = 60 * 60 * 1000
+const DAY = 24 * HOUR
 const PROMPT = 'check the feed and post new items'
+const NOOP: SelfReviseSignal = { kind: 'noop-rate', rate: 1 }
 
 function runs(count: number, entry: Partial<CronRunEntry> = {}): CronRunEntry[] {
   return Array.from({ length: count }, (_, i) => ({
@@ -28,11 +38,8 @@ async function signalKinds(stats: CronJobRunStats, agentTokensSince = busyAgent)
 }
 
 describe('evaluateSelfReviseSignals', () => {
-  test('a job with healthy runs fires no signal and renders no block', async () => {
-    const stats = { runs: runs(20) }
-    const signals = await evaluateSelfReviseSignals({ stats, now: NOW, agentTokensSince: busyAgent })
-    expect(signals).toEqual([])
-    expect(renderSelfReviseBlock('feed', signals, stats, { prompt: PROMPT })).toBeUndefined()
+  test('a job with healthy runs fires no signal', async () => {
+    expect(await signalKinds({ runs: runs(20) })).toEqual([])
   })
 
   test('no-op rate fires at 50% and not below', async () => {
@@ -54,9 +61,7 @@ describe('evaluateSelfReviseSignals', () => {
   test('weekly share names the window it actually compared', async () => {
     const stats = { runs: runs(10) }
     const signals = await evaluateSelfReviseSignals({ stats, now: NOW, agentTokensSince: async () => 10_000 })
-    expect(renderSelfReviseBlock('feed', signals, stats, { prompt: PROMPT })).toContain(
-      "of the agent's tokens over the last 10 hours",
-    )
+    expect(signals).toEqual([{ kind: 'weekly-share', share: 1, hours: 10 }])
   })
 
   test('weekly share compares against the agent total over the same window, capped at a week', async () => {
@@ -96,10 +101,67 @@ describe('evaluateSelfReviseSignals', () => {
     const stats = { runs: [...before, ...runs(3, { calls: 8 })], lastSelfRevisionAt: NOW - 4 * HOUR }
     const signals = await evaluateSelfReviseSignals({ stats, now: NOW, agentTokensSince: busyAgent })
     expect(signals.map((s) => s.kind)).toEqual(['recent-revision'])
-    const block = renderSelfReviseBlock('feed', signals, stats, { prompt: PROMPT })
-    expect(block).toContain('6 runs, median 1000 tokens and 19 model calls per run')
-    expect(block).toContain('3 runs, median 1000 tokens and 8 model calls per run')
-    expect(block).toContain('workspace/cron/feed/')
+    const turn = renderMaintenancePrompt('feed', [NOOP, ...signals], stats, { prompt: PROMPT })
+    expect(turn).toContain('6 runs, median 1000 tokens and 19 model calls per run')
+    expect(turn).toContain('3 runs, median 1000 tokens and 8 model calls per run')
+  })
+})
+
+describe('maintenanceDue', () => {
+  const body = { prompt: PROMPT }
+  const unchanged = (at: number, streak: number) => ({
+    at,
+    body: bodyFingerprint(body),
+    outcome: 'unchanged' as const,
+    streak,
+  })
+
+  test('needs a waste signal; a recent revision alone is not one', () => {
+    expect(maintenanceDue([], { runs: [] }, body, NOW)).toBe(false)
+    expect(maintenanceDue([{ kind: 'recent-revision' }], { runs: [] }, body, NOW)).toBe(false)
+    expect(maintenanceDue([NOOP], { runs: [] }, body, NOW)).toBe(true)
+  })
+
+  test('waits out the daily revision limit', () => {
+    expect(maintenanceDue([NOOP], { runs: [], lastSelfRevisionAt: NOW - DAY + 1 }, body, NOW)).toBe(false)
+    expect(maintenanceDue([NOOP], { runs: [], lastSelfRevisionAt: NOW - DAY }, body, NOW)).toBe(true)
+  })
+
+  test('backs off after turns that changed nothing, doubling up to 14 days', () => {
+    expect([1, 2, 3, 4, 5, 9].map(maintenanceBackoffMs)).toEqual([DAY, 2 * DAY, 4 * DAY, 8 * DAY, 14 * DAY, 14 * DAY])
+    const stats = (streak: number, ago: number) => ({ runs: [], maintenance: unchanged(NOW - ago, streak) })
+    expect(maintenanceDue([NOOP], stats(1, DAY - 1), body, NOW)).toBe(false)
+    expect(maintenanceDue([NOOP], stats(1, DAY), body, NOW)).toBe(true)
+    expect(maintenanceDue([NOOP], stats(3, 4 * DAY - 1), body, NOW)).toBe(false)
+    expect(maintenanceDue([NOOP], stats(3, 4 * DAY), body, NOW)).toBe(true)
+  })
+
+  test('a changed body starts over', () => {
+    const stats = { runs: [], maintenance: unchanged(NOW, 4) }
+    expect(maintenanceDue([NOOP], stats, { prompt: 'another prompt' }, NOW)).toBe(true)
+  })
+})
+
+describe('maintenanceOutcome', () => {
+  const before = { prompt: PROMPT }
+  const gated = { prompt: PROMPT, check: ['sh', '-c', 'a.sh'] }
+  const live = { ok: true, live: true }
+
+  test('names what actually changed', () => {
+    expect(maintenanceOutcome(before, before, live)).toBe('unchanged')
+    expect(maintenanceOutcome(before, gated, live)).toBe('check-installed')
+    expect(maintenanceOutcome(gated, { ...gated, check: ['sh', '-c', 'b.sh'] }, live)).toBe('check-updated')
+    expect(maintenanceOutcome(gated, before, live)).toBe('check-removed')
+    expect(maintenanceOutcome(before, { prompt: 'shorter' }, live)).toBe('prompt-only')
+  })
+
+  test('an edit the scheduler never loaded did not take effect', () => {
+    expect(maintenanceOutcome(before, gated, { ok: true, live: false })).toBe('not-activated')
+  })
+
+  test('a failed turn that changed nothing is a failure; a removed job is unchanged', () => {
+    expect(maintenanceOutcome(before, before, { ok: false, live: true })).toBe('failed')
+    expect(maintenanceOutcome(before, undefined, live)).toBe('unchanged')
   })
 })
 
@@ -143,16 +205,3 @@ function assistantEnd(totalTokens: number): unknown {
     },
   }
 }
-
-describe('renderSelfReviseBlock check guidance', () => {
-  test('suggests adding a check only to a job that has none', async () => {
-    const stats = { runs: runs(10, { noop: true }) }
-    const signals = await evaluateSelfReviseSignals({ stats, now: NOW, agentTokensSince: busyAgent })
-
-    const plain = renderSelfReviseBlock('feed', signals, stats, { prompt: PROMPT })
-    const gated = renderSelfReviseBlock('feed', signals, stats, { prompt: PROMPT, check: ['sh', '-c', 'x.sh'] })
-
-    expect(plain).toContain('"check": ["sh", "-c", "workspace/cron/feed/check.sh"]')
-    expect(gated).not.toContain('"check": [')
-  })
-})
