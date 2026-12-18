@@ -14,7 +14,7 @@ import { SPILLED_TEXT_DETAILS_KEY } from '@/bundled-plugins/tool-result-cap/spil
 import type { GithubTokenBridge } from '@/channels/github-token-bridge'
 import { CORE_PERMISSIONS, type PermissionService } from '@/permissions'
 import type { HookBus } from '@/plugin'
-import { shellQuote } from '@/sandbox'
+import { canSeePrivateSurface, shellQuote } from '@/sandbox'
 
 import { createWatchGithubCredentialResolver } from './github-credential'
 import { bundledProbes } from './probes'
@@ -96,7 +96,10 @@ export function createProbeRunner(
   registry: ProbeRegistry,
   bashSandboxBoundary?: BashSandboxBoundary,
 ) {
-  const root = join(agentDir, 'workspace', '.typeclaw-watches')
+  // Roles that cannot see the private surface have workspace/ masked in the
+  // sandbox, so their state lives in the guest-visible public/ zone instead.
+  const privateRoot = join(agentDir, 'workspace', '.typeclaw-watches')
+  const publicRoot = join(agentDir, 'public', '.typeclaw-watches')
   const resolveGithubCredential = createWatchGithubCredentialResolver(agentDir, permissions, github)
   // Runs one unattended command through the same sandboxed, hook-guarded bash
   // tool a model session gets, so its reach is the origin role's reach.
@@ -163,11 +166,18 @@ export function createProbeRunner(
     resolveGithubCredential,
     exec,
     async cleanup(id: string) {
-      try {
-        await withWatchDirectory(root, false, (parent) => rm(join(parent, id), { recursive: true, force: true }))
-      } catch (err) {
-        if (!(err instanceof Error && 'code' in err && err.code === 'ENOENT')) throw err
-      }
+      const clear = (root: string) =>
+        withWatchDirectory(root, false, (parent) => rm(join(parent, id), { recursive: true, force: true })).catch(
+          (err: unknown) => {
+            if (!(err instanceof Error && 'code' in err && err.code === 'ENOENT')) throw err
+          },
+        )
+      await clear(privateRoot)
+      // Any role can write public/, so a planted entry there must not fail
+      // cleanup: the service awaits it for every ended watch before starting.
+      await clear(publicRoot).catch((err: unknown) =>
+        console.warn(`[watches] ${id}: could not clear public scratch: ${err instanceof Error ? err.message : err}`),
+      )
     },
     async run(w: WatchRecord, signal: AbortSignal): Promise<ProbeResult> {
       const origin = watchOrigin(w)
@@ -209,7 +219,7 @@ export function createProbeRunner(
         signal.throwIfAborted()
         return { ...result, state: z.json().parse(result.state) }
       }
-      const dir = join(root, w.id)
+      const dir = join(canSeePrivateSurface(permissions, origin) ? privateRoot : publicRoot, w.id)
       await withWatchDirectory(dir, true, async () => {})
       signal.throwIfAborted()
       const {
