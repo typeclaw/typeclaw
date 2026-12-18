@@ -20,7 +20,7 @@ import {
 } from './consumer'
 import { bodyFingerprint, createCronRunStatsStore, type CronRunEntry, promptFingerprint } from './run-stats'
 import type { CronJob, ExecJob, HandlerJob, PromptJob } from './schema'
-import { evaluateSelfReviseSignals, renderSelfReviseBlock } from './self-revise'
+import { evaluateSelfReviseSignals, renderMaintenancePrompt } from './self-revise'
 
 async function waitForFile(path: string): Promise<string> {
   for (let i = 0; i < 200; i++) {
@@ -1752,7 +1752,14 @@ describe('self-revision', () => {
   // channel post when `posts` is set, through the events the meter watches.
   function meteredSession(
     onPrompt: (text: string) => Promise<void>,
-    opts: { tokens: number; posts: boolean; checkActs?: boolean; checkStop?: string },
+    opts: {
+      tokens: number
+      posts: boolean
+      checkActs?: boolean
+      checkStop?: string
+      maintenanceStop?: string
+      reply?: string
+    },
   ) {
     const listeners = new Set<(event: unknown) => void>()
     const emit = (event: unknown) => listeners.forEach((listener) => listener(event))
@@ -1767,7 +1774,13 @@ describe('self-revision', () => {
         type: 'message_end',
         message: {
           role: 'assistant',
-          stopReason: text === CRON_COMPLETION_CHECK_PROMPT ? (opts.checkStop ?? 'stop') : 'stop',
+          stopReason:
+            text === CRON_COMPLETION_CHECK_PROMPT
+              ? (opts.checkStop ?? 'stop')
+              : text.includes('This turn has one task')
+                ? (opts.maintenanceStop ?? 'stop')
+                : 'stop',
+          content: [{ type: 'text', text: opts.reply ?? '' }],
           usage: { input: t, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: t, cost: { total: 0 } },
         },
       })
@@ -1789,6 +1802,9 @@ describe('self-revision', () => {
       posts?: boolean
       checkActs?: boolean
       checkStop?: string
+      maintenanceStop?: string
+      reply?: string
+      liveJob?: (id: string) => CronJob | undefined
       onPrompt?: (text: string) => Promise<void>
     } = {},
   ): Promise<{ prompts: string[]; info: string[] }> {
@@ -1804,6 +1820,7 @@ describe('self-revision', () => {
         agentTokensSince: async () => 1_000_000_000,
         seesWorkspace: () => true,
       },
+      ...(opts.liveJob !== undefined ? { liveJob: opts.liveJob } : {}),
       logger: {
         ...silentLogger,
         info: (m) => {
@@ -1822,6 +1839,8 @@ describe('self-revision', () => {
             posts: opts.posts ?? false,
             checkActs: opts.checkActs ?? false,
             ...(opts.checkStop !== undefined ? { checkStop: opts.checkStop } : {}),
+            ...(opts.reply !== undefined ? { reply: opts.reply } : {}),
+            ...(opts.maintenanceStop !== undefined ? { maintenanceStop: opts.maintenanceStop } : {}),
           },
         ),
     })
@@ -1839,28 +1858,142 @@ describe('self-revision', () => {
     }
   }
 
-  test('a firing signal appends the notice to the job prompt', async () => {
+  // cron.json requires a role; it is not part of the body fingerprint.
+  const writeCron = (...jobs: PromptJob[]) =>
+    Bun.write(
+      join(root, 'cron.json'),
+      JSON.stringify({ jobs: jobs.map((job) => ({ scheduledByRole: 'owner', ...job })) }),
+    )
+
+  test('a firing signal ends the run with a maintenance turn, after the job and its completion check', async () => {
     // given: five no-op runs on record
     const job = promptJob('feed', 'check the feed')
+    await writeCron(job)
     await seedNoopRuns(job, 5)
     const stats = await createCronRunStatsStore(root, silentLogger).get(job.id)
     const signals = await evaluateSelfReviseSignals({ stats, now: Date.now(), agentTokensSince: async () => 1e9 })
 
-    // when
-    const { prompts } = await runOnce(job)
+    // when: the turn decides nothing can be gated
+    const { prompts, info } = await runOnce(job, { tokens: 50, reply: 'Each run needs judgement.' })
 
-    // then
-    expect(signals.map((s) => s.kind)).toEqual(['noop-rate'])
-    expect(prompts[0]).toEndWith(`check the feed\n\n${renderSelfReviseBlock(job.id, signals, stats, job, true)}`)
+    // then: the job prompt carries no notice and the maintenance turn comes last
+    expect(prompts[0]).toEndWith('\ncheck the feed')
+    expect(prompts.slice(1)).toEqual([
+      CRON_COMPLETION_CHECK_PROMPT,
+      renderMaintenancePrompt(job.id, signals, stats, job, true),
+    ])
+    expect(info).toContain('[cron] feed: maintenance turn unchanged: Each run needs judgement.')
+    const after = await createCronRunStatsStore(root, silentLogger).get(job.id)
+    expect(after.maintenance).toMatchObject({
+      outcome: 'unchanged',
+      streak: 1,
+      body: bodyFingerprint(job),
+      reason: 'Each run needs judgement.',
+    })
+    // The maintenance turn's own model call stays out of the job's run stats.
+    expect(after.runs.at(-1)).toMatchObject({ tokens: 100, calls: 2 })
   })
 
-  test('no notice without a signal or with selfRevise off', async () => {
-    const quiet = promptJob('quiet', 'check the feed')
-    expect((await runOnce(quiet)).prompts[0]).toEndWith('\ncheck the feed')
+  test('an unchanged decision is not asked again before its back-off ends', async () => {
+    const job = promptJob('feed', 'check the feed')
+    await writeCron(job)
+    await seedNoopRuns(job, 5)
+    await runOnce(job)
 
+    const { prompts } = await runOnce(job)
+
+    expect(prompts).toHaveLength(2)
+    expect((await createCronRunStatsStore(root, silentLogger).get(job.id)).maintenance?.streak).toBe(1)
+  })
+
+  test('a maintenance turn that installs a check is recorded as a revision that took effect', async () => {
+    // given
+    const job = { ...promptJob('feed', 'check the feed'), scheduledByRole: 'member' }
+    const gated = { ...job, check: ['sh', '-c', 'workspace/cron/feed/check.sh'] }
+    await writeCron(job)
+    await seedNoopRuns(job, 5)
+
+    // when: the turn writes the check and the scheduler reloads it
+    const { info } = await runOnce(job, {
+      liveJob: () => gated,
+      onPrompt: async (text) => {
+        if (text.includes('This turn has one task')) await writeCron(gated)
+      },
+    })
+
+    // then
+    const stats = await createCronRunStatsStore(root, silentLogger).get(job.id)
+    expect(stats.maintenance).toMatchObject({ outcome: 'check-installed', streak: 0, body: bodyFingerprint(gated) })
+    expect(stats.maintenance?.reason).toBeUndefined()
+    expect(stats.lastSelfRevisionAt).toBeNumber()
+    expect(info).toContain('[cron] feed: maintenance turn check-installed')
+  })
+
+  test('an edit the scheduler never reloaded is not counted as taking effect', async () => {
+    const job = promptJob('feed', 'check the feed')
+    await writeCron(job)
+    await seedNoopRuns(job, 5)
+
+    await runOnce(job, {
+      liveJob: () => job,
+      onPrompt: async (text) => {
+        if (text.includes('This turn has one task')) await writeCron({ ...job, check: ['sh', '-c', 'x.sh'] })
+      },
+    })
+
+    const stats = await createCronRunStatsStore(root, silentLogger).get(job.id)
+    expect(stats.maintenance).toMatchObject({ outcome: 'not-activated', streak: 1, body: bodyFingerprint(job) })
+  })
+
+  test('a later fire of the old body is not credited with the pending edit', async () => {
+    // given: a turn wrote a check the scheduler never loaded
+    const job = promptJob('feed', 'check the feed')
+    await writeCron(job)
+    await seedNoopRuns(job, 5)
+    await runOnce(job, {
+      liveJob: () => job,
+      onPrompt: async (text) => {
+        if (text.includes('This turn has one task')) await writeCron({ ...job, check: ['sh', '-c', 'x.sh'] })
+      },
+    })
+    const before = await createCronRunStatsStore(root, silentLogger).get(job.id)
+
+    // when: the scheduler fires the old body again
+    const { info } = await runOnce(job, { liveJob: () => job })
+
+    // then: no new revision is recorded, so the daily limit does not keep moving
+    const after = await createCronRunStatsStore(root, silentLogger).get(job.id)
+    expect(after.lastSelfRevisionAt).toBe(before.lastSelfRevisionAt)
+    expect(info.some((m) => m.includes('revised its own prompt'))).toBe(false)
+  })
+
+  test('a maintenance turn cut off before it finished is a failure, not a decision', async () => {
+    const job = promptJob('feed', 'check the feed')
+    await writeCron(job)
+    await seedNoopRuns(job, 5)
+
+    await runOnce(job, { maintenanceStop: 'length' })
+
+    const stats = await createCronRunStatsStore(root, silentLogger).get(job.id)
+    expect(stats.maintenance).toMatchObject({ outcome: 'failed', streak: 1 })
+  })
+
+  test('no maintenance turn without a signal, with selfRevise off, or after the job turn revised itself', async () => {
+    const quiet = promptJob('quiet', 'check the feed')
     const pinned = { ...promptJob('pinned', 'check the feed'), selfRevise: false }
+    const reviser = promptJob('reviser', 'check the feed')
+    await writeCron(quiet, pinned, reviser)
     await seedNoopRuns(pinned, 10)
-    expect((await runOnce(pinned)).prompts[0]).toEndWith('\ncheck the feed')
+    await seedNoopRuns(reviser, 10)
+
+    expect((await runOnce(quiet)).prompts).toHaveLength(2)
+    expect((await runOnce(pinned)).prompts).toHaveLength(2)
+    const revised = await runOnce(reviser, {
+      onPrompt: async (text) => {
+        if (text.endsWith('check the feed')) await writeCron(quiet, pinned, { ...reviser, prompt: 'shorter' })
+      },
+    })
+    expect(revised.prompts).toHaveLength(2)
   })
 
   test('each run is recorded with its tokens, calls, and whether it did anything', async () => {
@@ -2227,12 +2360,13 @@ describe('check gate', () => {
     expect(prompts[0]).toEndWith('\nSummarize the day.')
   })
 
-  test('check output comes before a self-revision notice on the same run', async () => {
-    // given: enough no-op runs that the waste notice fires
+  test('a wake that is also due for maintenance keeps the check output on the job prompt', async () => {
+    // given: enough no-op runs that the maintenance turn is due
     const job = gated('parcel')
+    await Bun.write(join(root, 'cron.json'), JSON.stringify({ jobs: [{ scheduledByRole: 'owner', ...job }] }))
     const store = createCronRunStatsStore(root, silentLogger)
     for (let i = 0; i < 5; i++) {
-      await store.record(job.id, { at: i, tokens: 100, calls: 1, noop: true, prompt: promptFingerprint(job.prompt) })
+      await store.record(job.id, { at: i, tokens: 100, calls: 1, noop: true, prompt: bodyFingerprint(job) })
     }
     const stats = await store.get(job.id)
     const signals = await evaluateSelfReviseSignals({ stats, now: Date.now(), agentTokensSince: async () => 1e9 })
@@ -2241,9 +2375,8 @@ describe('check gate', () => {
     const { prompts } = await fire(job, async () => ({ code: 10, stdout: 'event', stderr: '' }))
 
     // then
-    expect(prompts[0]).toEndWith(
-      `\nReport new tracking events.\n\n${renderCheckContext('event')}\n\n${renderSelfReviseBlock(job.id, signals, stats, job, true)}`,
-    )
+    expect(prompts[0]).toEndWith(`\nReport new tracking events.\n\n${renderCheckContext('event')}`)
+    expect(prompts.at(-1)).toBe(renderMaintenancePrompt(job.id, signals, stats, job, true))
   })
 })
 
@@ -2378,8 +2511,9 @@ describe('check audit', () => {
     // when
     const { prompts } = await fireWith(job, 0)
 
-    // then: the audit block is the last thing in the prompt
+    // then: the audit block is the last thing in the prompt, and no maintenance turn follows
     expect(prompts[0]).toEndWith(renderCheckAudit(CHECK_AUDIT_EVERY))
+    expect(prompts.some((text) => text.includes('This turn has one task'))).toBe(false)
   })
 
   test('a wake resets the quiet count', async () => {

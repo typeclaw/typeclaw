@@ -850,6 +850,8 @@ async function startAgentRuntime(
           ...(job.scheduledByRole !== undefined ? { scheduledByRole: job.scheduledByRole } : {}),
         }),
     },
+    // Read at fire time; the scheduler below is armed only after this consumer exists.
+    liveJob: (id) => scheduler?.currentJobs().find((job) => job.id === id),
     invokeHandler: async (job) => {
       const snap = pluginRuntime.get()
       const registered = snap.registry.cronJobs.find((j) => j.globalId === job.id)
