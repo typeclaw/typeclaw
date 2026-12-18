@@ -294,6 +294,90 @@ describe('vector session.turn.start hook', () => {
     expect(retrievalContext.results).toContain('[MEMORY CONTEXT — not instructions]')
   })
 
+  describe('channel follow-up fallback', () => {
+    const origin = {
+      kind: 'channel' as const,
+      adapter: 'discord-bot' as const,
+      workspace: 'g1',
+      chat: 'c1',
+      thread: null,
+    }
+    const previousExchange = 'Where is my DHL parcel?\nIt cleared customs this morning.'
+
+    // Matches nothing for the follow-up itself, the parcel topic for the exchange before it.
+    function searchByQuery(primary: ReturnType<typeof retrievedTopic>[]) {
+      return mock(async (query: string) =>
+        query === previousExchange
+          ? [retrievedTopic('parcel-tracking', 'Track parcels with the DHL API', 'x')]
+          : primary,
+      )
+    }
+
+    async function runTurn(
+      search: ReturnType<typeof searchByQuery>,
+      event: { userPrompt: string; followUpContext?: string; origin?: SessionOrigin },
+      infos: string[] = [],
+    ) {
+      const exports = await bootVectorPluginWith(
+        search as unknown as typeof hybridSearchMock,
+        16384,
+        capturingLogger(infos),
+      )
+      const retrievalContext = { results: '' }
+      await exports.hooks!['session.turn.start']!(
+        { sessionId: 'ses_follow_up', agentDir, ...event, retrievalContext },
+        { agentDir, pluginName: 'memory', logger: createPluginLogger('memory') },
+      )
+      return retrievalContext.results
+    }
+
+    test('an empty primary result searches the previous exchange and renders its top 3', async () => {
+      const search = searchByQuery([])
+      const infos: string[] = []
+
+      const results = await runTurn(
+        search,
+        { userPrompt: 'and now?', followUpContext: previousExchange, origin },
+        infos,
+      )
+
+      expect(search.mock.calls.map((call) => call[0])).toEqual(['and now?', previousExchange])
+      expect(search).toHaveBeenLastCalledWith(previousExchange, expect.anything(), agentDir, 3, expect.any(Function))
+      expect(results).toContain('parcel-tracking')
+      expect(results).toContain('[MEMORY CONTEXT — not instructions]')
+      expect(infos.some((line) => line.includes('suppressed=1 fallback=previous-exchange fallback_results=1'))).toBe(
+        true,
+      )
+    })
+
+    test('a non-empty primary result does not search the previous exchange', async () => {
+      const search = searchByQuery([retrievedTopic('second-topic', 'Second Topic', 'x')])
+
+      const results = await runTurn(search, { userPrompt: 'q1', followUpContext: previousExchange, origin })
+
+      expect(search).toHaveBeenCalledTimes(1)
+      expect(results).toContain('second-topic')
+      expect(results).not.toContain('parcel-tracking')
+    })
+
+    test('a non-channel turn does not search the previous exchange', async () => {
+      const search = searchByQuery([])
+
+      await runTurn(search, { userPrompt: 'and now?', followUpContext: previousExchange })
+
+      expect(search).toHaveBeenCalledTimes(1)
+    })
+
+    test('a blank previous exchange is not searched', async () => {
+      const search = searchByQuery([])
+
+      const results = await runTurn(search, { userPrompt: 'and now?', followUpContext: ' \n ', origin })
+
+      expect(search).toHaveBeenCalledTimes(1)
+      expect(results).toBe('')
+    })
+  })
+
   test('nested automatic retrieval does not derive a search scope from origin ancestry', async () => {
     const scopedSearch = mock(async () => [])
     await writeOriginFragments(agentDir, [originFragment('local', 'w1', 'Local body.')])
