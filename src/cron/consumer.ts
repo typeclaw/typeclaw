@@ -27,13 +27,16 @@ import {
   type AuditVerdict,
   auditVerdict,
   CHECK_AUDIT_EVERY,
+  CHECK_FAILURE_RECOVERY_AFTER,
   CHECK_PROBATION_AUDITS,
+  CHECK_RECOVERY_INTERVAL_MS,
   CHECK_TIMEOUT_MS,
   type CheckAuditCause,
   checkIdentity,
   type CronCheckRunner,
   gateFromCheck,
   renderCheckAudit,
+  renderCheckFailure,
   renderCheckRepair,
 } from './check'
 import {
@@ -44,6 +47,7 @@ import {
   type CronRunEntry,
   type CronRunStatsStore,
   bodyFingerprint,
+  passedCheck,
   shouldSendCompletionCheck,
 } from './run-stats'
 import { type CronJob, type ExecJob, type HandlerJob, parseCronJson, type PromptJob } from './schema'
@@ -337,6 +341,9 @@ async function runPrompt(
   // next quiet fire audits again (an unreadable record restarts just below due).
   let auditDue: number | undefined
   let audit: CheckAuditCause | undefined
+  // A run started because the check it installed keeps failing.
+  let recovery = false
+  let woke = false
   if (job.check !== undefined) {
     const gate = await gateJob(job, runCheck, checkTimeoutMs)
     if (gate.kind === 'quiet') {
@@ -359,10 +366,29 @@ async function runPrompt(
       checkContext = renderCheckAudit(quietFires, audit)
       auditDue = quietFires ?? CHECK_AUDIT_EVERY - 1
     } else if (gate.kind === 'failed') {
-      logger.error(`[cron] ${job.id}: check failed, so the prompt did not run: ${gate.reason}`)
-      return false
+      const failing =
+        selfRevise === undefined || !mayRevise
+          ? undefined
+          : await selfRevise.store.recordCheckFailure(job.id, checkIdentity(job.check))
+      // Admitted before the session runs, so a restart mid-run still counts it.
+      const admitted =
+        failing !== undefined &&
+        selfRevise !== undefined &&
+        recoveryDue(failing, job.check, now()) &&
+        (await selfRevise.store.admitRecovery(job.id, checkIdentity(job.check), now()))
+      if (!admitted) {
+        logger.error(`[cron] ${job.id}: check failed, so the prompt did not run: ${gate.reason}`)
+        return false
+      }
+      const streak = failing?.checkFailures?.streak ?? CHECK_FAILURE_RECOVERY_AFTER
+      logger.warn(
+        `[cron] ${job.id}: check failed on ${streak} fires in a row; running the prompt once to recover: ${gate.reason}`,
+      )
+      checkContext = renderCheckFailure(streak, gate.reason)
+      recovery = true
     } else {
       checkContext = gate.context
+      woke = true
     }
   }
   const createSession = (ref: ModelRef) => createSessionForCron(job, ref)
@@ -418,7 +444,8 @@ async function runPrompt(
   const repairPending =
     job.check !== undefined && stats.checkMissed !== undefined && stats.checkMissed.check === checkIdentity(job.check)
   const mayMaintain =
-    mayRevise && (maintenancePrompt !== undefined || (job.check !== undefined && revisionAllowed(stats, startedAt)))
+    mayRevise &&
+    (maintenancePrompt !== undefined || recovery || (job.check !== undefined && revisionAllowed(stats, startedAt)))
   const ok = await runUnattendedPrompt(job, createSession, logger, undefined, {
     ...(checkContext !== undefined ? { context: checkContext } : {}),
     observeSession: (session) => {
@@ -447,7 +474,9 @@ async function runPrompt(
               if (onDisk === 'unreadable' || onDisk === undefined || bodyFingerprint(onDisk) !== bodyFingerprint(job)) {
                 return undefined
               }
-              // A check that hides work outranks waste, and skips its signals and back-off.
+              // A check that fails or hides work outranks waste, and skips its signals and back-off.
+              if (recovery && revisionAllowed(stats, startedAt))
+                return renderCheckRepair(job.id, selfRevise.seesWorkspace(job), 'failing')
               if ((repairPending || verdict === 'missed') && revisionAllowed(stats, startedAt)) {
                 return renderCheckRepair(job.id, selfRevise.seesWorkspace(job))
               }
@@ -502,6 +531,9 @@ async function runPrompt(
       if (probation === null) logger.info(`[cron] ${job.id}: check passed probation`)
     }
   }
+  let checkFailures: CronJobRunStats['checkFailures'] | null | undefined
+  if (woke) checkFailures = passedCheck(stats.checkFailures) ?? null
+  let ownCheck: string | null | undefined
   // A run that installs or replaces its check starts that check on probation.
   if (revised) {
     const next = onDisk.check === undefined ? undefined : checkIdentity(onDisk.check)
@@ -509,6 +541,7 @@ async function runPrompt(
       // The old check's hold stays: it is keyed to that check, so it keeps
       // auditing the old check until a reload puts the replacement live.
       probation = next === undefined ? null : { check: next, verified: 0 }
+      ownCheck = next ?? null
     }
   }
   const entry: CronRunEntry = { ...runEntry(job, startedAt, workload ?? meter.result()), ...(check ? { check } : {}) }
@@ -527,8 +560,19 @@ async function runPrompt(
     ...(maintenanceRecord !== undefined ? { maintenance: maintenanceRecord } : {}),
     ...(probation !== undefined ? { probation } : {}),
     ...(checkMissed !== undefined ? { checkMissed } : {}),
+    ...(ownCheck !== undefined ? { ownCheck } : {}),
+    ...(checkFailures !== undefined ? { checkFailures } : {}),
   })
   return ok
+}
+
+// Recovery is only for a check this job's own run installed, after enough
+// failures in a row, and at most once a day per check.
+function recoveryDue(stats: CronJobRunStats, check: readonly string[], now: number): boolean {
+  const id = checkIdentity(check)
+  const failures = stats.checkFailures
+  if (stats.ownCheck !== id || failures?.check !== id || failures.streak < CHECK_FAILURE_RECOVERY_AFTER) return false
+  return failures.recoveredAt === undefined || now - failures.recoveredAt >= CHECK_RECOVERY_INTERVAL_MS
 }
 
 // A quiet fire of a check still on probation, or one an audit caught missing
