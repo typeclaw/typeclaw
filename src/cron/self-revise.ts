@@ -124,10 +124,16 @@ export function maintenanceDue(
   now: number,
 ): boolean {
   if (!signals.some((s) => s.kind !== 'recent-revision')) return false
-  if (stats.lastSelfRevisionAt !== undefined && now - stats.lastSelfRevisionAt < DAY_MS) return false
+  if (!revisionAllowed(stats, now)) return false
   const last = stats.maintenance
   if (last === undefined || last.body !== bodyFingerprint(body) || last.streak === 0) return true
   return now >= last.at + maintenanceBackoffMs(last.streak)
+}
+
+// Mirrors the cronSelfRevision guard's daily limit, so no turn is sent that
+// the guard would refuse to let change anything.
+export function revisionAllowed(stats: CronJobRunStats, now: number): boolean {
+  return stats.lastSelfRevisionAt === undefined || now - stats.lastSelfRevisionAt >= DAY_MS
 }
 
 export function maintenanceBackoffMs(streak: number): number {

@@ -57,6 +57,12 @@ const jobSchema = z.object({
       reason: z.string().optional(),
     })
     .optional(),
+  // A check a run installed or replaced (`checkIdentity`), and how many of its
+  // quiet fires audits have verified as really empty. Cleared once trusted.
+  probation: z.object({ check: z.string(), verified: z.number() }).optional(),
+  // A check an audit caught missing work. Every quiet fire stays audited, and
+  // the next allowed maintenance turn repairs it, until the check changes.
+  checkMissed: z.object({ check: z.string(), at: z.number() }).optional(),
 })
 
 const fileSchema = z.object({ version: z.literal(1), jobs: z.record(z.string(), jobSchema) })
@@ -74,7 +80,14 @@ export type CronRunStatsStore = {
   record: (
     jobId: string,
     run: CronRunEntry,
-    options?: { selfRevisedAt?: number; quietFires?: number; maintenance?: CronJobRunStats['maintenance'] },
+    options?: {
+      selfRevisedAt?: number
+      quietFires?: number
+      maintenance?: CronJobRunStats['maintenance']
+      // `null` clears the field; undefined keeps it.
+      probation?: CronJobRunStats['probation'] | null
+      checkMissed?: CronJobRunStats['checkMissed'] | null
+    },
   ) => Promise<void>
   // Counts a fire whose check found nothing; resolves to the run of such fires,
   // or undefined when the record could not be read.
@@ -157,11 +170,15 @@ export function createCronRunStatsStore(
       await update(jobId, ({ activePrompt: _done, quietFires: _reset, ...prior }) => {
         const lastSelfRevisionAt = options.selfRevisedAt ?? prior.lastSelfRevisionAt
         const maintenance = options.maintenance ?? prior.maintenance
+        const probation = options.probation === undefined ? prior.probation : (options.probation ?? undefined)
+        const checkMissed = options.checkMissed === undefined ? prior.checkMissed : (options.checkMissed ?? undefined)
         return {
           runs: [...prior.runs, run].slice(-CRON_RUN_WINDOW),
           ...(lastSelfRevisionAt !== undefined ? { lastSelfRevisionAt } : {}),
           ...(options.quietFires !== undefined ? { quietFires: options.quietFires } : {}),
           ...(maintenance !== undefined ? { maintenance } : {}),
+          ...(probation !== undefined ? { probation } : {}),
+          ...(checkMissed !== undefined ? { checkMissed } : {}),
         }
       })
     },
