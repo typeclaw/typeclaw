@@ -96,6 +96,19 @@ test('quiet check fires are counted in a row until the next recorded run', async
   expect(await store.recordQuiet('feed')).toBe(1)
 })
 
+test('failed check fires are counted in a row until a quiet fire or a recorded run', async () => {
+  const store = createCronRunStatsStore(agentDir, quiet)
+
+  expect(await store.recordFailedCheck('feed')).toBe(1)
+  expect(await store.recordFailedCheck('feed')).toBe(2)
+  await store.recordQuiet('feed')
+  expect((await store.get('feed')).failedChecks).toBeUndefined()
+  expect(await store.recordFailedCheck('feed')).toBe(1)
+  await store.record('feed', run(1))
+  expect((await store.get('feed')).failedChecks).toBeUndefined()
+  expect(await store.recordFailedCheck('feed')).toBe(1)
+})
+
 test.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
   'a quiet fire whose count cannot be saved reports an unknown count',
   async () => {

@@ -37,6 +37,8 @@ const jobSchema = z.object({
   activePrompt: z.string().optional(),
   // Check fires in a row that found nothing to do since the last model run.
   quietFires: z.number().optional(),
+  // Check fires in a row that failed since the last quiet fire or model run.
+  failedChecks: z.number().optional(),
 })
 
 const fileSchema = z.object({ version: z.literal(1), jobs: z.record(z.string(), jobSchema) })
@@ -55,6 +57,9 @@ export type CronRunStatsStore = {
   // Counts a fire whose check found nothing; resolves to the run of such fires,
   // or undefined when the record could not be read.
   recordQuiet: (jobId: string) => Promise<number | undefined>
+  // Counts a fire whose check failed; resolves to the run of such fires, or
+  // undefined when the record could not be read.
+  recordFailedCheck: (jobId: string) => Promise<number | undefined>
 }
 
 export type JobBody = { prompt: string; check?: readonly string[] | undefined }
@@ -120,7 +125,7 @@ export function createCronRunStatsStore(
       let quietFires: number | undefined
       const saved = await update(
         jobId,
-        (prior) => {
+        ({ failedChecks: _reset, ...prior }) => {
           quietFires = (prior.quietFires ?? 0) + 1
           return { ...prior, quietFires }
         },
@@ -129,8 +134,20 @@ export function createCronRunStatsStore(
       // A count that did not persist would repeat below the audit threshold.
       return saved ? quietFires : undefined
     },
+    recordFailedCheck: async (jobId) => {
+      let failedChecks: number | undefined
+      const saved = await update(
+        jobId,
+        (prior) => {
+          failedChecks = (prior.failedChecks ?? 0) + 1
+          return { ...prior, failedChecks }
+        },
+        { requireReadable: true },
+      )
+      return saved ? failedChecks : undefined
+    },
     record: async (jobId, run, options = {}) => {
-      await update(jobId, ({ activePrompt: _done, quietFires: _reset, ...prior }) => {
+      await update(jobId, ({ activePrompt: _done, quietFires: _reset, failedChecks: _restart, ...prior }) => {
         const lastSelfRevisionAt = options.selfRevisedAt ?? prior.lastSelfRevisionAt
         return {
           runs: [...prior.runs, run].slice(-CRON_RUN_WINDOW),
