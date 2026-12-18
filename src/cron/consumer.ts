@@ -23,6 +23,7 @@ import type { HookBus } from '@/plugin'
 import type { Stream, Unsubscribe } from '@/stream'
 
 import {
+  AUDIT_VERDICT_NOTE,
   type AuditVerdict,
   auditVerdict,
   CHECK_AUDIT_EVERY,
@@ -419,6 +420,8 @@ async function runPrompt(
   const ok = await runUnattendedPrompt(job, createSession, logger, undefined, {
     ...(checkContext !== undefined ? { context: checkContext } : {}),
     observeSession: (session) => {
+      // Attempts run one after another; only the last, successful one's replies count.
+      replies.length = 0
       const stopMeter = meter.observe(session)
       const stopReplies = session.subscribe((event) => {
         if (event.type === 'message_end' && event.message.role === 'assistant')
@@ -430,6 +433,7 @@ async function runPrompt(
       }
     },
     completionCheck: sendCheck ? (acted) => (check = acted ? 'acted' : 'idle') : false,
+    ...(audit !== undefined ? { completionCheckNote: AUDIT_VERDICT_NOTE } : {}),
     ...(mayMaintain && !pending
       ? {
           maintenance: {
@@ -500,8 +504,9 @@ async function runPrompt(
   if (revised) {
     const next = onDisk.check === undefined ? undefined : checkIdentity(onDisk.check)
     if (next !== (job.check === undefined ? undefined : checkIdentity(job.check))) {
+      // The old check's hold stays: it is keyed to that check, so it keeps
+      // auditing the old check until a reload puts the replacement live.
       probation = next === undefined ? null : { check: next, verified: 0 }
-      checkMissed = null
     }
   }
   const entry: CronRunEntry = { ...runEntry(job, startedAt, workload ?? meter.result()), ...(check ? { check } : {}) }
@@ -579,6 +584,8 @@ export async function runUnattendedPrompt(
     // `false` leaves the completion check out of this run; a callback hears
     // whether the check turn, when it ran, made any tool call.
     completionCheck?: false | ((acted: boolean) => void)
+    // Appended to the completion check prompt for this run.
+    completionCheckNote?: string
     // A turn sent after the job's work and completion check on a successful
     // run. `begin` runs first and returns the turn's text, or undefined to skip
     // it; `end` hears whether the turn finished and its final reply. Its
@@ -789,7 +796,11 @@ export async function runUnattendedPrompt(
           }
         })
         try {
-          await promptFinal(CRON_COMPLETION_CHECK_PROMPT)
+          await promptFinal(
+            options.completionCheckNote === undefined
+              ? CRON_COMPLETION_CHECK_PROMPT
+              : `${CRON_COMPLETION_CHECK_PROMPT}\n\n${options.completionCheckNote}`,
+          )
           if (acted || finished) options.completionCheck?.(acted)
         } catch (e) {
           logger.warn(`[cron] ${job.id}: completion check turn failed: ${describe(e)}`)

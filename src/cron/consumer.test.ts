@@ -11,6 +11,7 @@ import { WakeDispatcher } from '@/watches/delivery'
 import { WatchStore } from '@/watches/store'
 
 import {
+  AUDIT_VERDICT_NOTE,
   CHECK_AUDIT_EVERY,
   CHECK_PROBATION_AUDITS,
   checkIdentity,
@@ -2554,7 +2555,12 @@ describe('check probation', () => {
   async function fire(
     entry: PromptJob,
     code: number,
-    opts: { reply?: (text: string) => string; onPrompt?: (text: string) => Promise<void> } = {},
+    opts: {
+      reply?: (text: string, ref?: string) => string
+      onPrompt?: (text: string) => Promise<void>
+      // Model ref whose attempt emits its reply and then fails, so fallback moves on.
+      failRef?: string
+    } = {},
   ): Promise<{ prompts: string[]; info: string[] }> {
     const stream = createStream()
     const prompts: string[] = []
@@ -2572,7 +2578,7 @@ describe('check probation', () => {
           if (m.includes('run ended')) runEnded.resolve()
         },
       },
-      createSessionForCron: async () => {
+      createSessionForCron: async (_job, ref) => {
         const listeners = new Set<(event: unknown) => void>()
         const prompt = async (text: string) => {
           prompts.push(text)
@@ -2582,11 +2588,12 @@ describe('check probation', () => {
             message: {
               role: 'assistant',
               stopReason: 'stop',
-              content: [{ type: 'text', text: opts.reply?.(text) ?? '' }],
+              content: [{ type: 'text', text: opts.reply?.(text, ref) ?? '' }],
               usage: { input: 1, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 1, cost: { total: 0 } },
             },
           }
           listeners.forEach((listener) => listener(event))
+          if (ref !== undefined && ref === opts.failRef) throw new Error(`provider error on ${ref}`)
         }
         const session = {
           subscribe: (listener: (event: unknown) => void) => {
@@ -2673,18 +2680,65 @@ describe('check probation', () => {
 
     // when: the audit finds missed work and the repair turn replaces the check
     const { prompts } = await fire(gated, 0, {
-      reply: (text) => (text.endsWith(renderCheckAudit(1, 'probation')) ? 'Posted the new event. AUDIT_MISSED' : ''),
+      reply: (text) => (text.endsWith(renderCheckAudit(1, 'probation')) ? 'Posted the new event.\nAUDIT_MISSED' : ''),
       onPrompt: async (text) => {
         if (text === renderCheckRepair(gated.id)) await writeCron(fixed)
       },
     })
 
-    // then: the replacement starts its own probation and the hold is cleared
+    // then: the replacement starts its own probation; the hold stays on the old check
     expect(prompts.at(-1)).toBe(renderCheckRepair(gated.id))
     const stats = await store().get(gated.id)
     expect(stats.maintenance?.outcome).toBe('check-updated')
     expect(stats.probation).toEqual({ check: checkIdentity(fixed.check!), verified: 0 })
-    expect(stats.checkMissed).toBeUndefined()
+    expect(stats.checkMissed?.check).toBe(checkIdentity(gated.check!))
+
+    // and: until a reload puts the replacement live, the old check's quiet fires stay audited
+    expect((await fire(gated, 0)).prompts[0]).toEndWith(renderCheckAudit(1, 'missed'))
+  })
+
+  test('the completion follow-up of an audit can update its verdict', async () => {
+    const gated = job()
+    await writeCron(gated)
+    await seed(gated, { check: checkIdentity(gated.check!), verified: 0 })
+
+    const { prompts } = await fire(gated, 0, {
+      reply: (text) =>
+        text.includes(AUDIT_VERDICT_NOTE) ? 'Retried the source and found one.\nAUDIT_MISSED' : 'AUDIT_INCONCLUSIVE',
+    })
+
+    expect(prompts[1]).toBe(`${CRON_COMPLETION_CHECK_PROMPT}\n\n${AUDIT_VERDICT_NOTE}`)
+    expect(prompts.at(-1)).toBe(renderCheckRepair(gated.id))
+    expect((await store().get(gated.id)).checkMissed?.check).toBe(checkIdentity(gated.check!))
+  })
+
+  test('a verdict from a failed model attempt is ignored', async () => {
+    // given: a two-model chain whose first attempt says AUDIT_MISSED, then fails
+    const { reloadConfig, __resetConfigForTesting } = await import('@/config/config')
+    await Bun.write(
+      join(root, 'typeclaw.json'),
+      JSON.stringify({
+        models: { default: ['openai/gpt-5.4-nano', 'fireworks/accounts/fireworks/routers/kimi-k2p6-turbo'] },
+      }),
+    )
+    reloadConfig(root)
+    try {
+      const gated = job()
+      await writeCron(gated)
+      await seed(gated, { check: checkIdentity(gated.check!), verified: 0 })
+
+      // when: the retry on the second model ends without a token
+      const { info } = await fire(gated, 0, {
+        failRef: 'openai/gpt-5.4-nano',
+        reply: (_text, ref) => (ref === 'openai/gpt-5.4-nano' ? 'AUDIT_MISSED' : 'checked'),
+      })
+
+      // then
+      expect(info).toContain('[cron] parcel: audit verdict inconclusive')
+      expect((await store().get(gated.id)).checkMissed).toBeUndefined()
+    } finally {
+      __resetConfigForTesting()
+    }
   })
 
   test('a check caught missing work stays audited while it is not repaired', async () => {
