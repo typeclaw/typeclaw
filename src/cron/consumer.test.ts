@@ -1752,7 +1752,14 @@ describe('self-revision', () => {
   // channel post when `posts` is set, through the events the meter watches.
   function meteredSession(
     onPrompt: (text: string) => Promise<void>,
-    opts: { tokens: number; posts: boolean; checkActs?: boolean; checkStop?: string; reply?: string },
+    opts: {
+      tokens: number
+      posts: boolean
+      checkActs?: boolean
+      checkStop?: string
+      maintenanceStop?: string
+      reply?: string
+    },
   ) {
     const listeners = new Set<(event: unknown) => void>()
     const emit = (event: unknown) => listeners.forEach((listener) => listener(event))
@@ -1767,7 +1774,12 @@ describe('self-revision', () => {
         type: 'message_end',
         message: {
           role: 'assistant',
-          stopReason: text === CRON_COMPLETION_CHECK_PROMPT ? (opts.checkStop ?? 'stop') : 'stop',
+          stopReason:
+            text === CRON_COMPLETION_CHECK_PROMPT
+              ? (opts.checkStop ?? 'stop')
+              : text.includes('This turn has one task')
+                ? (opts.maintenanceStop ?? 'stop')
+                : 'stop',
           content: [{ type: 'text', text: opts.reply ?? '' }],
           usage: { input: t, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: t, cost: { total: 0 } },
         },
@@ -1790,6 +1802,7 @@ describe('self-revision', () => {
       posts?: boolean
       checkActs?: boolean
       checkStop?: string
+      maintenanceStop?: string
       reply?: string
       liveJob?: (id: string) => CronJob | undefined
       onPrompt?: (text: string) => Promise<void>
@@ -1823,6 +1836,7 @@ describe('self-revision', () => {
             checkActs: opts.checkActs ?? false,
             ...(opts.checkStop !== undefined ? { checkStop: opts.checkStop } : {}),
             ...(opts.reply !== undefined ? { reply: opts.reply } : {}),
+            ...(opts.maintenanceStop !== undefined ? { maintenanceStop: opts.maintenanceStop } : {}),
           },
         ),
     })
@@ -1925,6 +1939,28 @@ describe('self-revision', () => {
 
     const stats = await createCronRunStatsStore(root, silentLogger).get(job.id)
     expect(stats.maintenance).toMatchObject({ outcome: 'not-activated', streak: 1, body: bodyFingerprint(job) })
+  })
+
+  test('a later fire of the old body is not credited with the pending edit', async () => {
+    // given: a turn wrote a check the scheduler never loaded
+    const job = promptJob('feed', 'check the feed')
+    await writeCron(job)
+    await seedNoopRuns(job, 5)
+    await runOnce(job, {
+      liveJob: () => job,
+      onPrompt: async (text) => {
+        if (text.includes('This turn has one task')) await writeCron({ ...job, check: ['sh', '-c', 'x.sh'] })
+      },
+    })
+    const before = await createCronRunStatsStore(root, silentLogger).get(job.id)
+
+    // when: the scheduler fires the old body again
+    const { info } = await runOnce(job, { liveJob: () => job })
+
+    // then: no new revision is recorded, so the daily limit does not keep moving
+    const after = await createCronRunStatsStore(root, silentLogger).get(job.id)
+    expect(after.lastSelfRevisionAt).toBe(before.lastSelfRevisionAt)
+    expect(info.some((m) => m.includes('revised its own prompt'))).toBe(false)
   })
 
   test('no maintenance turn without a signal, with selfRevise off, or after the job turn revised itself', async () => {

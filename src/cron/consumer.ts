@@ -370,6 +370,18 @@ async function runPrompt(
   }
   const meter = createCronRunMeter()
   if (mayRevise) await selfRevise.store.begin(job.id, job, startedAt)
+  // What cron.json held at launch. It differs from the running job when an
+  // earlier edit was never reloaded: the guard then treats that edit as this
+  // run's revision, so no turn could change anything, and the edit is not this
+  // run's to be credited with. Only a reload clears it.
+  const launched = mayRevise ? await readOwnJob(cwd, job.id) : 'unreadable'
+  const launchedBody = launched === 'unreadable' || launched === undefined ? job : launched
+  const pending = bodyFingerprint(launchedBody) !== bodyFingerprint(job)
+  if (pending) {
+    logger.warn(
+      `[cron] ${job.id}: cron.json has an edit to this job the scheduler has not loaded; reload cron to apply it`,
+    )
+  }
   const sendCheck = shouldSendCompletionCheck(promptRuns)
   let check: CronRunEntry['check']
   // The job's own usage, frozen before the maintenance turn so the turn never
@@ -380,7 +392,7 @@ async function runPrompt(
     ...(checkContext !== undefined ? { context: checkContext } : {}),
     observeSession: meter.observe,
     completionCheck: sendCheck ? (acted) => (check = acted ? 'acted' : 'idle') : false,
-    ...(maintenancePrompt !== undefined
+    ...(maintenancePrompt !== undefined && !pending
       ? {
           maintenance: {
             prompt: maintenancePrompt,
@@ -401,7 +413,8 @@ async function runPrompt(
   // leaves the outcome unknown.
   if (!sendCheck && ok) check = 'skipped'
   const onDisk = mayRevise ? await readOwnJob(cwd, job.id) : 'unreadable'
-  const revised = onDisk !== 'unreadable' && onDisk !== undefined && bodyFingerprint(onDisk) !== bodyFingerprint(job)
+  const revised =
+    onDisk !== 'unreadable' && onDisk !== undefined && bodyFingerprint(onDisk) !== bodyFingerprint(launchedBody)
   if (revised) logger.info(`[cron] ${job.id}: run revised its own prompt or check in cron.json`)
   let maintenanceRecord: CronJobRunStats['maintenance']
   if (maintenance !== undefined) {
