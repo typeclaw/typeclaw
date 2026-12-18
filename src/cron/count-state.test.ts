@@ -172,6 +172,20 @@ describe('reconcile', () => {
     expect(result.jobs.a).toBeUndefined()
   })
 
+  test('a job without a check keeps its persisted fingerprint; adding a check is a new recurrence', () => {
+    const plain = job('a')
+    const persisted = JSON.stringify({
+      id: 'a',
+      schedule: '0 9 * * *',
+      at: null,
+      timezone: null,
+      kind: 'prompt',
+      target: { prompt: 'run a', subagent: null, payload: null },
+    })
+    expect(progressFingerprint(plain)).toBe(persisted)
+    expect(progressFingerprint(job('a', { check: ['true'] }))).not.toBe(persisted)
+  })
+
   test('preserves progress when only count changes (3 -> 5 resumes)', () => {
     const original = job('a', { count: 3 })
     const state = {

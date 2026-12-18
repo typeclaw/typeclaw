@@ -22,6 +22,7 @@ import { withToolOomPriorityArgv } from '@/container/tool-oom-priority'
 import type { HookBus } from '@/plugin'
 import type { Stream, Unsubscribe } from '@/stream'
 
+import { CHECK_TIMEOUT_MS, type CronCheckRunner, gateFromCheck } from './check'
 import {
   COMPLETION_CHECK_SAMPLE_EVERY,
   completionCheckSampled,
@@ -99,6 +100,13 @@ export type CreateCronConsumerOptions = {
   // the TypeVault plugin, so an exec job scheduled by a role with `vault.use`
   // gets a grant without an LLM session. Optional for test fakes.
   execEnv?: CronExecEnvProvider
+  // Runs a prompt job's `check` in the bash sandbox. Wired by `src/run/index.ts`
+  // to the watch probe runner. Optional for test fakes; a job with a check
+  // fails its fire when none is wired.
+  runCheck?: CronCheckRunner
+  // Bounds a whole check attempt, tool hooks included, so a stalled check
+  // cannot hold its job in flight. Defaults to CHECK_TIMEOUT_MS.
+  checkTimeoutMs?: number
   // Authoritative count gate. The consumer — not the scheduler — owns
   // accepted-fire accounting: it re-checks the durable count and increments
   // only for runs that pass coalescing, so a coalesced skip never consumes a
@@ -142,6 +150,8 @@ export function createCronConsumer({
   createSessionForCron,
   invokeHandler,
   execEnv,
+  runCheck,
+  checkTimeoutMs = CHECK_TIMEOUT_MS,
   countStore,
   selfRevise,
   now = Date.now,
@@ -193,7 +203,16 @@ export function createCronConsumer({
           runStartedAt = intervalNow()
           logger.info(`[cron] ${job.id}: run started fire_id=${fireId}`)
           if (job.kind === 'prompt') {
-            const ok = await runPrompt(job, { createSessionForCron, stream, logger, cwd, selfRevise, now })
+            const ok = await runPrompt(job, {
+              createSessionForCron,
+              stream,
+              logger,
+              cwd,
+              selfRevise,
+              runCheck,
+              checkTimeoutMs,
+              now,
+            })
             if (!ok) outcome = 'failed'
           } else if (job.kind === 'exec') {
             await runExec(job, cwd, fireId, execEnv, logger)
@@ -239,12 +258,14 @@ type RunPromptDeps = {
   logger: CronConsumerLogger
   cwd: string
   selfRevise: CronSelfReviseDeps | undefined
+  runCheck: CronCheckRunner | undefined
+  checkTimeoutMs: number
   now: () => number
 }
 
 async function runPrompt(
   job: PromptJob,
-  { createSessionForCron, stream, logger, cwd, selfRevise, now }: RunPromptDeps,
+  { createSessionForCron, stream, logger, cwd, selfRevise, runCheck, checkTimeoutMs, now }: RunPromptDeps,
 ): Promise<boolean> {
   if (job.subagent !== undefined) {
     // Propagate the cron job's role and origin into the spawned subagent.
@@ -273,12 +294,27 @@ async function runPrompt(
   // under the `default` profile today). Single-ref configs produce a length-1
   // chain; multi-ref configs (e.g. `"default": ["openai/...", "fireworks/..."]`)
   // drive the retry-on-failure loop inside `runPromptOnce`.
+  let checkContext: string | undefined
+  if (job.check !== undefined) {
+    const gate = await gateJob(job, runCheck, checkTimeoutMs)
+    if (gate.kind === 'quiet') {
+      logger.info(`[cron] ${job.id}: check found nothing to do; no session this fire`)
+      return true
+    }
+    if (gate.kind === 'failed') {
+      logger.error(`[cron] ${job.id}: check failed, so the prompt did not run: ${gate.reason}`)
+      return false
+    }
+    checkContext = gate.context
+  }
   const createSession = (ref: ModelRef) => createSessionForCron(job, ref)
-  if (selfRevise === undefined) return runUnattendedPrompt(job, createSession, logger)
+  if (selfRevise === undefined) {
+    return runUnattendedPrompt(job, createSession, logger, undefined, checkContext ? { context: checkContext } : {})
+  }
 
   const startedAt = now()
   const stats = await selfRevise.store.get(job.id)
-  let context: string | undefined
+  let context = checkContext
   // Plugin-registered prompt jobs never went through the cron.json schema, so
   // only an explicit `true` opts in. A counted job cannot revise itself (its
   // count is keyed to the prompt), so it gets no notice.
@@ -290,7 +326,8 @@ async function runPrompt(
         now: startedAt,
         agentTokensSince: selfRevise.agentTokensSince,
       })
-      context = renderSelfReviseBlock(job.id, signals, stats, job.prompt)
+      const notice = renderSelfReviseBlock(job.id, signals, stats, job.prompt)
+      if (notice !== undefined) context = [checkContext, notice].filter((part) => part !== undefined).join('\n\n')
     } catch (e) {
       logger.warn(`[cron] ${job.id}: could not evaluate run stats: ${describe(e)}`)
     }
@@ -323,6 +360,23 @@ async function runPrompt(
   }
   await selfRevise.store.record(job.id, entry, revised ? { selfRevisedAt: now() } : {})
   return ok
+}
+
+async function gateJob(job: PromptJob, runCheck: CronCheckRunner | undefined, timeoutMs: number) {
+  if (runCheck === undefined) return { kind: 'failed', reason: 'no check runner is wired' } as const
+  // The consumer owns the slot; a tool hook need not cooperate with abort.
+  const timeout = new AbortController()
+  const timer = setTimeout(
+    () => timeout.abort(new Error(`check timed out after ${Math.round(timeoutMs / 1000)} seconds`)),
+    timeoutMs,
+  )
+  try {
+    return gateFromCheck(await raceWithAbortSignal(runCheck(job, timeout.signal), timeout.signal))
+  } catch (e) {
+    return { kind: 'failed', reason: describe(e) } as const
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 // A prompt that differs after the run is counted as the run's own revision. An

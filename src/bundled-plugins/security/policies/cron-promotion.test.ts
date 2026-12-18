@@ -595,6 +595,23 @@ describe('selfRevise switch', () => {
   })
 })
 
+describe('check field', () => {
+  test('adding or rewriting the check of a job that runs as owner is a body change a member cannot make', () => {
+    const gated = { ...BASELINE_JOB, check: ['sh', '-c', 'workspace/cron/daily/check.sh'] }
+    expect(diffJobs([BASELINE_JOB as never], [gated as never], asMember)).toEqual([
+      { kind: 'body-changed', id: 'daily', scheduledByRole: 'owner', fields: ['check'] },
+    ])
+    expect(diffJobs([gated as never], [{ ...gated, check: ['true'] } as never], asMember)).toEqual([
+      { kind: 'body-changed', id: 'daily', scheduledByRole: 'owner', fields: ['check'] },
+    ])
+  })
+
+  test('a member may add a check to a job within its reach', () => {
+    const gated = { ...MEMBER_JOB, check: ['sh', '-c', 'workspace/cron/daily/check.sh'] }
+    expect(diffJobs([MEMBER_JOB as never], [gated as never], asMember)).toEqual([])
+  })
+})
+
 describe('checkCronSelfRevisionGuard — a cron run editing its own job', () => {
   const NOW = Date.parse('2026-12-07T12:00:00Z')
   const OWN = { ...BASELINE_JOB, selfRevise: true }
@@ -683,6 +700,15 @@ describe('checkCronSelfRevisionGuard — a cron run editing its own job', () => 
     expect(await attempt([], [OTHER], undefined, agentDir)).toBeUndefined()
     const recreated = [OTHER, { ...OWN, prompt: 'replacement' }]
     expect(await attempt([], recreated, undefined, agentDir)).toContain('re-create its own job')
+  })
+
+  test("a run cannot add, change, or remove its own job's check, with or without a prompt revision", async () => {
+    const gated = { ...OWN, check: ['sh', '-c', 'workspace/cron/daily/check.sh'] }
+    expect(await attempt([OWN], [gated])).toContain('`check`')
+    expect(await attempt([OWN], [{ ...gated, prompt: 'report what the check found' }])).toContain('`check`')
+    expect(await attempt([gated], [{ ...gated, check: ['true'] }])).toContain('`check`')
+    expect(await attempt([gated], [OWN])).toContain('`check`')
+    expect(await attempt([gated], [{ ...gated, prompt: 'shorter' }])).toBeUndefined()
   })
 
   test("a run cannot change its own job's kind", async () => {

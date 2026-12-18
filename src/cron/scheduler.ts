@@ -232,7 +232,14 @@ function jobFingerprint(job: CronJob): string {
 }
 
 function jobPayload(job: CronJob): unknown {
-  if (job.kind === 'prompt') return { prompt: job.prompt, subagent: job.subagent ?? null, payload: job.payload ?? null }
+  if (job.kind === 'prompt') {
+    return {
+      prompt: job.prompt,
+      subagent: job.subagent ?? null,
+      payload: job.payload ?? null,
+      check: job.check ?? null,
+    }
+  }
   if (job.kind === 'exec') return job.command
   // Use the handler's source as the discriminator. A constant placeholder
   // would make every handler fingerprint identically, so a plugin reload

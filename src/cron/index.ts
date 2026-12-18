@@ -7,6 +7,7 @@ import { type CronFile, type CronParseWarning, type ParseCronMode, parseCronFile
 
 export { type CountStore, createCountStore } from './count-state'
 export { createCronReloadable } from './reloadable'
+export { createCronCheckRunner } from './check'
 export { createCronConsumer, type CronConsumer } from './consumer'
 export { computeNextFire, createScheduler, type JobDiff, type Scheduler } from './scheduler'
 export { aggregateCronList, type CronListEntry, type CronListSource } from './list'

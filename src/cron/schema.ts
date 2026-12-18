@@ -40,6 +40,10 @@ const promptJob = baseJob.extend({
   prompt: z.string().min(1),
   subagent: z.string().min(1).optional(),
   payload: z.unknown().optional(),
+  // Command run in the bash sandbox before any session: exit 0 ends the fire
+  // without a model call, 10 runs the prompt with its output, anything else
+  // fails the fire. See src/cron/check.ts.
+  check: z.array(z.string().min(1)).min(1).optional(),
   // Lets a run of this job revise its own `prompt` when the runtime shows it
   // evidence of waste (src/cron/self-revise.ts). The owner turns it off for a
   // job that must not drift.
@@ -242,6 +246,10 @@ function validateJob(
 
   if (job.scheduledByRole === undefined) {
     return `missing 'scheduledByRole'. Set it to the role you are acting as (your <your-role> tag, "owner" from the TUI or host); a role above yours is rejected.`
+  }
+
+  if (job.kind === 'prompt' && job.subagent !== undefined && job.check !== undefined) {
+    return `"check" cannot be combined with "subagent"; a subagent job receives no check output.`
   }
 
   if (job.kind === 'prompt' && job.subagent !== undefined && subagents !== undefined) {

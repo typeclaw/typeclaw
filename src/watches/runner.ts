@@ -9,6 +9,7 @@ import {
   resetSharedLoopGuardSession,
   type BashSandboxBoundary,
 } from '@/agent/plugin-tools'
+import type { SessionOrigin } from '@/agent/session-origin'
 import { SPILLED_TEXT_DETAILS_KEY } from '@/bundled-plugins/tool-result-cap/spill'
 import type { GithubTokenBridge } from '@/channels/github-token-bridge'
 import { CORE_PERMISSIONS, type PermissionService } from '@/permissions'
@@ -20,6 +21,19 @@ import { bundledProbes } from './probes'
 import { watchOrigin, withWatchDirectory, type WatchRecord } from './store'
 import type { BundledProbe, BundledProbeContext } from './types'
 import { MEMORY_STDERR_BYTES, MEMORY_TAIL_BYTES, parseProbeOutput, type ProbeResult } from './verdict'
+
+export type ProbeCommand = {
+  command: string
+  cwd?: string
+  origin: SessionOrigin
+  // Also the sandbox's per-session directory name, so it must be path-safe.
+  sessionId: string
+  // Exported before the command runs; `undefined` unsets the variable.
+  env?: Record<string, string | undefined>
+  // Shell consumer for stdout; the default keeps the last 8 KiB.
+  capture?: string
+  stderrBytes?: number
+}
 
 // One pipe consumer hashes every byte while retaining a bounded tail. A
 // second consumer via mkfifo would not work with Git Bash on Windows.
@@ -84,8 +98,70 @@ export function createProbeRunner(
 ) {
   const root = join(agentDir, 'workspace', '.typeclaw-watches')
   const resolveGithubCredential = createWatchGithubCredentialResolver(agentDir, permissions, github)
+  // Runs one unattended command through the same sandboxed, hook-guarded bash
+  // tool a model session gets, so its reach is the origin role's reach.
+  async function exec(
+    { command, cwd, origin, sessionId, env = {}, capture = 'tail -c 8192', stderrBytes = 8192 }: ProbeCommand,
+    signal: AbortSignal,
+  ): Promise<{ stdout: string; stderr: string; code: number }> {
+    const marker = crypto.randomUUID()
+    const bash = buildBuiltinPiToolOverrides({
+      bashCwd: cwd === undefined ? undefined : resolve(agentDir, cwd),
+      bashSandboxBoundary,
+      agentDir,
+      sessionId,
+      hooks: hooks(),
+      getOrigin: () => origin,
+      getGithubSelf: github.getSelf,
+      permissions,
+      guards: buildInternalGuards(agentDir),
+      frameBashOutput: (body) =>
+        [
+          ...Object.entries(env).map(([name, value]) =>
+            value === undefined ? `unset ${name}` : `export ${name}=${shellQuote(value)}`,
+          ),
+          'err=$(mktemp) || exit 1',
+          `trap 'rm -f -- "$err"' EXIT`,
+          `printf '%s\\n' '${marker}'`,
+          `bash -c ${shellQuote(body)} 2> "$err" | ${capture}`,
+          'status=("${PIPESTATUS[@]}")',
+          'test "${status[1]}" = 0 || exit 1',
+          `printf '\\n%s\\n' '${marker}'`,
+          `tail -c ${stderrBytes} -- "$err"`,
+          `printf '\\n%s\\n%s\\n' '${marker}' "\${status[0]}"`,
+        ].join('\n'),
+    }).find((t) => t.name === 'bash')
+    if (!bash) throw new Error('Sandboxed bash unavailable')
+    // Each scheduled tick is a new turn; intentional polls are not agent loops.
+    resetSharedLoopGuardSession(sessionId)
+    // Pi's bash definition disables session metadata, so it needs no live
+    // ExtensionContext. Only the wrapped builtin (not arbitrary tools) is invoked here.
+    const result = await bash.execute(
+      marker,
+      { command, timeout: 120 },
+      signal,
+      undefined,
+      {} as Parameters<typeof bash.execute>[4],
+    )
+    signal.throwIfAborted()
+    // Display capping may spill the middle of a long frame; the cap keeps the
+    // complete redacted text in details, so parse that whenever it exists. A
+    // frame cut even there loses its end markers and fails the run instead
+    // of silently dropping records.
+    const retained = isRecord(result.details) ? result.details[SPILLED_TEXT_DETAILS_KEY] : undefined
+    const text = result.content
+      .flatMap((c, i) => {
+        if (c.type !== 'text') return []
+        const full = isRecord(retained) ? retained[i] : undefined
+        return [typeof full === 'string' ? full : c.text]
+      })
+      .join('\n')
+    const { stdout, stderr, code } = parseProbeFrame(text, marker)
+    return { stdout: stdout.slice(1, -1), stderr, code }
+  }
   return {
     resolveGithubCredential,
+    exec,
     async cleanup(id: string) {
       try {
         await withWatchDirectory(root, false, (parent) => rm(join(parent, id), { recursive: true, force: true }))
@@ -136,65 +212,29 @@ export function createProbeRunner(
       const dir = join(root, w.id)
       await withWatchDirectory(dir, true, async () => {})
       signal.throwIfAborted()
-      const marker = crypto.randomUUID()
-      // The sandbox uses the session ID as a directory name; the cron job
-      // ID is provenance and deliberately retains its namespaced spelling.
-      const sessionId = `watch-${w.id}`
-      const bash = buildBuiltinPiToolOverrides({
-        bashCwd: w.probe.cwd === undefined ? undefined : resolve(agentDir, w.probe.cwd),
-        bashSandboxBoundary,
-        agentDir,
-        sessionId,
-        hooks: hooks(),
-        getOrigin: () => origin,
-        getGithubSelf: github.getSelf,
-        permissions,
-        guards: buildInternalGuards(agentDir),
-        frameBashOutput: (command) =>
-          [
-            `export TYPECLAW_WATCH_ID=${shellQuote(w.id)} TYPECLAW_WATCH_STATE_DIR=${shellQuote(dir)}`,
-            w.lastRunAt === undefined
-              ? 'unset TYPECLAW_WATCH_LAST_RUN_AT'
-              : `export TYPECLAW_WATCH_LAST_RUN_AT=${shellQuote(new Date(w.lastRunAt).toISOString())}`,
-            'err=$(mktemp) || exit 1',
-            `trap 'rm -f -- "$err"' EXIT`,
-            `printf '%s\\n' '${marker}'`,
-            `bash -c ${shellQuote(command)} 2> "$err" | ${w.mode === 'diff' ? diffCapture : w.mode === 'memory' ? memoryCapture : 'tail -c 8192'}`,
-            'status=("${PIPESTATUS[@]}")',
-            'test "${status[1]}" = 0 || exit 1',
-            `printf '\\n%s\\n' '${marker}'`,
-            // A memory frame must stay under the bash result cap, so its stderr is short.
-            `tail -c ${w.mode === 'memory' ? MEMORY_STDERR_BYTES : 8192} -- "$err"`,
-            `printf '\\n%s\\n%s\\n' '${marker}' "\${status[0]}"`,
-          ].join('\n'),
-      }).find((t) => t.name === 'bash')
-      if (!bash) throw new Error('Sandboxed bash unavailable')
-      // Each scheduled tick is a new turn; intentional polls are not agent loops.
-      resetSharedLoopGuardSession(sessionId)
-      // Pi's bash definition disables session metadata, so it needs no live
-      // ExtensionContext. Only the wrapped builtin (not arbitrary tools) is invoked here.
-      const result = await bash.execute(
-        marker,
-        { command: w.probe.command, timeout: 120 },
+      const {
+        stdout: output,
+        stderr,
+        code,
+      } = await exec(
+        {
+          command: w.probe.command,
+          ...(w.probe.cwd === undefined ? {} : { cwd: w.probe.cwd }),
+          origin,
+          // The sandbox uses the session ID as a directory name; the cron job
+          // ID is provenance and deliberately retains its namespaced spelling.
+          sessionId: `watch-${w.id}`,
+          env: {
+            TYPECLAW_WATCH_ID: w.id,
+            TYPECLAW_WATCH_STATE_DIR: dir,
+            TYPECLAW_WATCH_LAST_RUN_AT: w.lastRunAt === undefined ? undefined : new Date(w.lastRunAt).toISOString(),
+          },
+          capture: w.mode === 'diff' ? diffCapture : w.mode === 'memory' ? memoryCapture : 'tail -c 8192',
+          // A memory frame must stay under the bash result cap, so its stderr is short.
+          stderrBytes: w.mode === 'memory' ? MEMORY_STDERR_BYTES : 8192,
+        },
         signal,
-        undefined,
-        {} as Parameters<typeof bash.execute>[4],
       )
-      signal.throwIfAborted()
-      // Display capping may spill the middle of a long frame; the cap keeps the
-      // complete redacted text in details, so parse that whenever it exists. A
-      // frame cut even there loses its end markers and fails the run instead
-      // of silently dropping records.
-      const retained = isRecord(result.details) ? result.details[SPILLED_TEXT_DETAILS_KEY] : undefined
-      const text = result.content
-        .flatMap((c, i) => {
-          if (c.type !== 'text') return []
-          const full = isRecord(retained) ? retained[i] : undefined
-          return [typeof full === 'string' ? full : c.text]
-        })
-        .join('\n')
-      const { stdout, stderr, code } = parseProbeFrame(text, marker)
-      const output = stdout.slice(1, -1)
       const separator = w.mode === 'diff' ? output.indexOf('\n') : -1
       return parseProbeOutput(
         code,

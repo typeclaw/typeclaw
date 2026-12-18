@@ -70,7 +70,7 @@ export const GUARD_CRON_PROMOTION = 'cronPromotion'
 //      caller cannot schedule as. Lowering it, or a lateral move within
 //      the caller's reach, is allowed.
 //   3. An existing job's EXECUTABLE BODY changed — `kind`, `prompt`,
-//      `command`, `subagent`, `payload`, or `selfRevise` — AND the job fires above
+//      `command`, `check`, `subagent`, `payload`, or `selfRevise` — AND the job fires above
 //      the caller either before or after the change. Rewriting the body
 //      of an already-privileged job is the same deferred-laundering
 //      attack as job creation (Oracle PR #305 critical finding): the
@@ -185,6 +185,11 @@ export function selfRevisionRefusal(
   if (prior?.kind !== 'prompt' || next?.kind !== 'prompt') return undefined
   if (!prior.selfRevise && next.selfRevise) {
     return 'a run cannot turn on `selfRevise` for its own job; only the operator or another session can.'
+  }
+  // The check is code that decides whether later runs happen at all, so a run
+  // cannot rewrite it, even alongside an allowed prompt revision.
+  if (!arrayEqual(prior.check ?? [], next.check ?? [])) {
+    return "a run cannot change its own job's `check`; only the operator or another session can."
   }
   if (prior.prompt === next.prompt) return undefined
   if (!prior.selfRevise) return 'this job has `selfRevise: false`, so its runs cannot revise its prompt.'
@@ -407,6 +412,7 @@ function diffJobBody(before: ParsedCronJob, after: ParsedCronJob): string[] {
     if (before.prompt !== after.prompt) changed.push('prompt')
     if (before.subagent !== after.subagent) changed.push('subagent')
     if (!stableEqual(before.payload, after.payload)) changed.push('payload')
+    if (!arrayEqual(before.check ?? [], after.check ?? [])) changed.push('check')
     // Turning it on lets future runs rewrite `prompt`, so it carries the same
     // authority as editing `prompt` directly.
     if (before.selfRevise !== after.selfRevise) changed.push('selfRevise')
