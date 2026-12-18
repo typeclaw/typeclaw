@@ -13,11 +13,13 @@ import { WatchStore } from '@/watches/store'
 import {
   AUDIT_VERDICT_NOTE,
   CHECK_AUDIT_EVERY,
+  CHECK_FAILURE_RECOVERY_AFTER,
   CHECK_PROBATION_AUDITS,
   checkIdentity,
   type CronCheckRunner,
   renderCheckAudit,
   renderCheckContext,
+  renderCheckFailure,
   renderCheckRepair,
 } from './check'
 import {
@@ -2540,7 +2542,7 @@ describe('check audit', () => {
   })
 })
 
-describe('check probation', () => {
+describe('self-installed checks', () => {
   const job = (check = 'workspace/cron/parcel/check.sh'): PromptJob => ({
     ...promptJob('parcel', 'Report new tracking events.'),
     scheduledByRole: 'owner',
@@ -2739,6 +2741,59 @@ describe('check probation', () => {
     } finally {
       __resetConfigForTesting()
     }
+  })
+
+  test('a check its own run installed that keeps failing runs the prompt once, then a repair turn', async () => {
+    // given: the run-installed check fails twice already
+    const gated = job()
+    const id = checkIdentity(gated.check!)
+    await writeCron(gated)
+    await store().record(
+      gated.id,
+      { at: 0, tokens: 1, calls: 1, noop: true, prompt: bodyFingerprint(gated) },
+      { ownCheck: id },
+    )
+    const early = [await fire(gated, 2), await fire(gated, 2)]
+
+    // when: the third failure in a row, then a fourth on the same day
+    const recovery = await fire(gated, 2)
+    const later = await fire(gated, 2)
+
+    // then
+    expect(early.map((run) => run.prompts)).toEqual([[], []])
+    expect(recovery.prompts[0]).toEndWith(renderCheckFailure(3, 'check exited 2: no stderr'))
+    expect(recovery.prompts.at(-1)).toBe(renderCheckRepair(gated.id, 'failing'))
+    expect(later.prompts).toEqual([])
+    expect((await store().get(gated.id)).checkFailures).toMatchObject({ check: id, streak: 4 })
+  })
+
+  test("a failing check the job's runs did not install is never recovered", async () => {
+    const gated = job()
+    await writeCron(gated)
+    const runs = []
+    for (let i = 0; i < CHECK_FAILURE_RECOVERY_AFTER + 1; i++) runs.push(await fire(gated, 2))
+    expect(runs.every((run) => run.prompts.length === 0)).toBe(true)
+  })
+
+  test('a fire that passes clears the failure streak', async () => {
+    const gated = job()
+    await writeCron(gated)
+    await fire(gated, 2)
+    await fire(gated, 2)
+    await fire(gated, 0)
+    expect((await store().get(gated.id)).checkFailures).toBeUndefined()
+  })
+
+  test('a run that installs a check owns it', async () => {
+    const plain = { ...promptJob('parcel', 'Report new tracking events.'), scheduledByRole: 'owner' }
+    const gated = job()
+    await writeCron(plain)
+    await fire(plain, 0, {
+      onPrompt: async (text) => {
+        if (text.endsWith('Report new tracking events.')) await writeCron(gated)
+      },
+    })
+    expect((await store().get(plain.id)).ownCheck).toBe(checkIdentity(gated.check!))
   })
 
   test('a check caught missing work stays audited while it is not repaired', async () => {
