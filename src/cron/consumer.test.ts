@@ -1826,7 +1826,11 @@ describe('self-revision', () => {
     const consumer = createCronConsumer({
       stream,
       cwd: root,
-      selfRevise: { store: createCronRunStatsStore(root, silentLogger), agentTokensSince: async () => 1_000_000_000 },
+      selfRevise: {
+        store: createCronRunStatsStore(root, silentLogger),
+        agentTokensSince: async () => 1_000_000_000,
+        seesWorkspace: () => true,
+      },
       ...(opts.liveJob !== undefined ? { liveJob: opts.liveJob } : {}),
       logger: {
         ...silentLogger,
@@ -1887,7 +1891,7 @@ describe('self-revision', () => {
     expect(prompts[0]).toEndWith('\ncheck the feed')
     expect(prompts.slice(1)).toEqual([
       CRON_COMPLETION_CHECK_PROMPT,
-      renderMaintenancePrompt(job.id, signals, stats, job),
+      renderMaintenancePrompt(job.id, signals, stats, job, true),
     ])
     expect(info).toContain('[cron] feed: maintenance turn unchanged: Each run needs judgement.')
     const after = await createCronRunStatsStore(root, silentLogger).get(job.id)
@@ -2192,7 +2196,11 @@ describe('self-revision', () => {
       const consumer = createCronConsumer({
         stream,
         cwd: root,
-        selfRevise: { store: createCronRunStatsStore(root, silentLogger), agentTokensSince: async () => 0 },
+        selfRevise: {
+          store: createCronRunStatsStore(root, silentLogger),
+          agentTokensSince: async () => 0,
+          seesWorkspace: () => true,
+        },
         logger: silentLogger,
         createSessionForCron: async () =>
           meteredSession(async (t) => void prompts.push(t), { tokens: 1, posts: false }),
@@ -2230,7 +2238,11 @@ describe('check gate', () => {
     const consumer = createCronConsumer({
       stream,
       cwd: root,
-      selfRevise: { store: createCronRunStatsStore(root, silentLogger), agentTokensSince: async () => 1e9 },
+      selfRevise: {
+        store: createCronRunStatsStore(root, silentLogger),
+        agentTokensSince: async () => 1e9,
+        seesWorkspace: () => true,
+      },
       ...(runCheck !== undefined
         ? {
             runCheck: (j: PromptJob, signal: AbortSignal) => {
@@ -2375,7 +2387,7 @@ describe('check gate', () => {
 
     // then
     expect(prompts[0]).toEndWith(`\nReport new tracking events.\n\n${renderCheckContext('event')}`)
-    expect(prompts.at(-1)).toBe(renderMaintenancePrompt(job.id, signals, stats, job))
+    expect(prompts.at(-1)).toBe(renderMaintenancePrompt(job.id, signals, stats, job, true))
   })
 })
 
@@ -2398,7 +2410,11 @@ describe('check audit', () => {
     const consumer = createCronConsumer({
       stream,
       cwd: root,
-      selfRevise: { store: createCronRunStatsStore(root, silentLogger), agentTokensSince: async () => 1e9 },
+      selfRevise: {
+        store: createCronRunStatsStore(root, silentLogger),
+        agentTokensSince: async () => 1e9,
+        seesWorkspace: () => true,
+      },
       runCheck: async () => ({ code, stdout: code === 10 ? 'event' : '', stderr: '' }),
       logger: {
         ...silentLogger,
@@ -2571,7 +2587,7 @@ describe('self-installed checks', () => {
     const consumer = createCronConsumer({
       stream,
       cwd: root,
-      selfRevise: { store: store(), agentTokensSince: async () => 1e9 },
+      selfRevise: { store: store(), agentTokensSince: async () => 1e9, seesWorkspace: () => true },
       runCheck: async () => ({ code, stdout: code === 10 ? 'event' : '', stderr: '' }),
       logger: {
         ...silentLogger,
@@ -2684,12 +2700,12 @@ describe('self-installed checks', () => {
     const { prompts } = await fire(gated, 0, {
       reply: (text) => (text.endsWith(renderCheckAudit(1, 'probation')) ? 'Posted the new event.\nAUDIT_MISSED' : ''),
       onPrompt: async (text) => {
-        if (text === renderCheckRepair(gated.id)) await writeCron(fixed)
+        if (text === renderCheckRepair(gated.id, true)) await writeCron(fixed)
       },
     })
 
     // then: the replacement starts its own probation; the hold stays on the old check
-    expect(prompts.at(-1)).toBe(renderCheckRepair(gated.id))
+    expect(prompts.at(-1)).toBe(renderCheckRepair(gated.id, true))
     const stats = await store().get(gated.id)
     expect(stats.maintenance?.outcome).toBe('check-updated')
     expect(stats.probation).toEqual({ check: checkIdentity(fixed.check!), verified: 0 })
@@ -2710,7 +2726,7 @@ describe('self-installed checks', () => {
     })
 
     expect(prompts[1]).toBe(`${CRON_COMPLETION_CHECK_PROMPT}\n\n${AUDIT_VERDICT_NOTE}`)
-    expect(prompts.at(-1)).toBe(renderCheckRepair(gated.id))
+    expect(prompts.at(-1)).toBe(renderCheckRepair(gated.id, true))
     expect((await store().get(gated.id)).checkMissed?.check).toBe(checkIdentity(gated.check!))
   })
 
@@ -2762,7 +2778,7 @@ describe('self-installed checks', () => {
     // then
     expect(early.map((run) => run.prompts)).toEqual([[], []])
     expect(recovery.prompts[0]).toEndWith(renderCheckFailure(3, 'check exited 2: no stderr'))
-    expect(recovery.prompts.at(-1)).toBe(renderCheckRepair(gated.id, 'failing'))
+    expect(recovery.prompts.at(-1)).toBe(renderCheckRepair(gated.id, true, 'failing'))
     expect(later.prompts).toEqual([])
     expect((await store().get(gated.id)).checkFailures).toMatchObject({ check: id, streak: 4 })
   })

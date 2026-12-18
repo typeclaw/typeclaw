@@ -163,6 +163,8 @@ export type ConsumerCountStore = {
 export type CronSelfReviseDeps = {
   store: CronRunStatsStore
   agentTokensSince: (since: number) => Promise<number>
+  // Whether the job's role can see workspace/; the notice names public/ otherwise.
+  seesWorkspace: (job: PromptJob) => boolean
 }
 
 export type CronConsumer = {
@@ -410,7 +412,7 @@ async function runPrompt(
         agentTokensSince: selfRevise.agentTokensSince,
       })
       if (maintenanceDue(signals, stats, job, startedAt)) {
-        maintenancePrompt = renderMaintenancePrompt(job.id, signals, stats, job)
+        maintenancePrompt = renderMaintenancePrompt(job.id, signals, stats, job, selfRevise.seesWorkspace(job))
       }
     } catch (e) {
       logger.warn(`[cron] ${job.id}: could not evaluate run stats: ${describe(e)}`)
@@ -473,9 +475,10 @@ async function runPrompt(
                 return undefined
               }
               // A check that fails or hides work outranks waste, and skips its signals and back-off.
-              if (recovery && revisionAllowed(stats, startedAt)) return renderCheckRepair(job.id, 'failing')
+              if (recovery && revisionAllowed(stats, startedAt))
+                return renderCheckRepair(job.id, selfRevise.seesWorkspace(job), 'failing')
               if ((repairPending || verdict === 'missed') && revisionAllowed(stats, startedAt)) {
-                return renderCheckRepair(job.id)
+                return renderCheckRepair(job.id, selfRevise.seesWorkspace(job))
               }
               return maintenancePrompt
             },
