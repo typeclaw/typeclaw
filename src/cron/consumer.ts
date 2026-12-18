@@ -47,6 +47,7 @@ import {
   type CronRunEntry,
   type CronRunStatsStore,
   bodyFingerprint,
+  passedCheck,
   shouldSendCompletionCheck,
 } from './run-stats'
 import { type CronJob, type ExecJob, type HandlerJob, parseCronJson, type PromptJob } from './schema'
@@ -367,11 +368,17 @@ async function runPrompt(
         selfRevise === undefined || !mayRevise
           ? undefined
           : await selfRevise.store.recordCheckFailure(job.id, checkIdentity(job.check))
-      if (failing === undefined || !recoveryDue(failing, job.check, now())) {
+      // Admitted before the session runs, so a restart mid-run still counts it.
+      const admitted =
+        failing !== undefined &&
+        selfRevise !== undefined &&
+        recoveryDue(failing, job.check, now()) &&
+        (await selfRevise.store.admitRecovery(job.id, checkIdentity(job.check), now()))
+      if (!admitted) {
         logger.error(`[cron] ${job.id}: check failed, so the prompt did not run: ${gate.reason}`)
         return false
       }
-      const streak = failing.checkFailures?.streak ?? CHECK_FAILURE_RECOVERY_AFTER
+      const streak = failing?.checkFailures?.streak ?? CHECK_FAILURE_RECOVERY_AFTER
       logger.warn(
         `[cron] ${job.id}: check failed on ${streak} fires in a row; running the prompt once to recover: ${gate.reason}`,
       )
@@ -522,8 +529,7 @@ async function runPrompt(
     }
   }
   let checkFailures: CronJobRunStats['checkFailures'] | null | undefined
-  if (woke) checkFailures = null
-  if (recovery && stats.checkFailures !== undefined) checkFailures = { ...stats.checkFailures, recoveredAt: startedAt }
+  if (woke) checkFailures = passedCheck(stats.checkFailures) ?? null
   let ownCheck: string | null | undefined
   // A run that installs or replaces its check starts that check on probation.
   if (revised) {

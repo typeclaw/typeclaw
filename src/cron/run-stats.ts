@@ -103,6 +103,16 @@ export type CronRunStatsStore = {
   // Counts a failed fire of `check`; resolves to the updated record, or
   // undefined when it could not be read or saved.
   recordCheckFailure: (jobId: string, check: string) => Promise<CronJobRunStats | undefined>
+  // Marks a recovery run of `check` as started, before its session runs, so
+  // the daily bound holds across a restart. False when it could not be saved.
+  admitRecovery: (jobId: string, check: string, at: number) => Promise<boolean>
+}
+
+// A passing fire ends a failure streak but keeps the same check's last
+// recovery time, so the daily recovery bound outlives the streak.
+export function passedCheck(failures: CronJobRunStats['checkFailures']): CronJobRunStats['checkFailures'] {
+  if (failures?.recoveredAt === undefined) return undefined
+  return { check: failures.check, streak: 0, recoveredAt: failures.recoveredAt }
 }
 
 export type JobBody = { prompt: string; check?: readonly string[] | undefined }
@@ -168,9 +178,10 @@ export function createCronRunStatsStore(
       let quietFires: number | undefined
       const saved = await update(
         jobId,
-        ({ checkFailures: _passed, ...prior }) => {
+        ({ checkFailures, ...prior }) => {
           quietFires = (prior.quietFires ?? 0) + 1
-          return { ...prior, quietFires }
+          const kept = passedCheck(checkFailures)
+          return { ...prior, quietFires, ...(kept !== undefined ? { checkFailures: kept } : {}) }
         },
         { requireReadable: true },
       )
@@ -197,6 +208,15 @@ export function createCronRunStatsStore(
       )
       return saved ? next : undefined
     },
+    admitRecovery: (jobId, check, at) =>
+      update(
+        jobId,
+        (prior) =>
+          prior.checkFailures?.check === check
+            ? { ...prior, checkFailures: { ...prior.checkFailures, recoveredAt: at } }
+            : prior,
+        { requireReadable: true },
+      ),
     record: async (jobId, run, options = {}) => {
       await update(jobId, ({ activePrompt: _done, quietFires: _reset, ...prior }) => {
         const lastSelfRevisionAt = options.selfRevisedAt ?? prior.lastSelfRevisionAt
