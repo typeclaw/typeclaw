@@ -44,7 +44,7 @@ test('the record survives a new store and keeps only the last runs', async () =>
 
 test('begin marks the launched prompt until the run is recorded', async () => {
   const store = createCronRunStatsStore(agentDir, quiet)
-  await store.begin('feed', 'check the feed', 1)
+  await store.begin('feed', { prompt: 'check the feed' }, 1)
   expect((await store.get('feed')).activePrompt).toBeString()
   await store.record('feed', run(1))
   expect((await store.get('feed')).activePrompt).toBeUndefined()
@@ -53,10 +53,10 @@ test('begin marks the launched prompt until the run is recorded', async () => {
 test('a run that stopped after revising its prompt is charged the revision on the next start', async () => {
   // given: a run began with the old prompt and never recorded its end
   const store = createCronRunStatsStore(agentDir, quiet)
-  await store.begin('feed', 'old prompt', 1)
+  await store.begin('feed', { prompt: 'old prompt' }, 1)
 
   // when: the next run starts with the revised prompt
-  await createCronRunStatsStore(agentDir, quiet).begin('feed', 'new prompt', 500)
+  await createCronRunStatsStore(agentDir, quiet).begin('feed', { prompt: 'new prompt' }, 500)
 
   // then
   expect((await store.get('feed')).lastSelfRevisionAt).toBe(500)
@@ -67,7 +67,7 @@ test('an unreadable record leaves no mark, and the next recorded run replaces it
   await Bun.write(path, '{not json')
   const store = createCronRunStatsStore(agentDir, quiet)
 
-  await store.begin('feed', 'check the feed', 1)
+  await store.begin('feed', { prompt: 'check the feed' }, 1)
   expect(await Bun.file(path).text()).toBe('{not json')
 
   await store.record('feed', run(2))

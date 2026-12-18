@@ -31,8 +31,8 @@ const runSchema = z.object({
 const jobSchema = z.object({
   runs: z.array(runSchema),
   lastSelfRevisionAt: z.number().optional(),
-  // Fingerprint of the prompt the in-flight run launched with. The guard
-  // compares it with cron.json so a run gets one prompt revision, even across
+  // Fingerprint of the prompt and check the in-flight run launched with. The
+  // guard compares it with cron.json so a run gets one revision, even across
   // several writes in one turn. Cleared when the run is recorded.
   activePrompt: z.string().optional(),
 })
@@ -47,7 +47,7 @@ export type CronRunStatsStore = {
   get: (jobId: string) => Promise<CronJobRunStats>
   // Marks the run's launched prompt. Skipped when the record exists but cannot
   // be read, so the guard refuses revisions instead of trusting a blank record.
-  begin: (jobId: string, prompt: string, now: number) => Promise<void>
+  begin: (jobId: string, body: JobBody, now: number) => Promise<void>
   record: (jobId: string, run: CronRunEntry, options?: { selfRevisedAt?: number }) => Promise<void>
 }
 
@@ -95,11 +95,11 @@ export function createCronRunStatsStore(
   let tail: Promise<unknown> = Promise.resolve()
   return {
     get: (jobId) => readCronJobRunStats(agentDir, jobId),
-    begin: (jobId, prompt, now) =>
+    begin: (jobId, body, now) =>
       update(
         jobId,
         (prior) => {
-          const current = promptFingerprint(prompt)
+          const current = bodyFingerprint(body)
           // The previous run never recorded its end (the runtime stopped) and the
           // prompt it launched with has since changed: count that as its revision.
           const unrecorded = prior.activePrompt !== undefined && prior.activePrompt !== current

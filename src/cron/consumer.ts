@@ -29,7 +29,7 @@ import {
   CRON_RUN_WINDOW,
   type CronRunEntry,
   type CronRunStatsStore,
-  promptFingerprint,
+  bodyFingerprint,
   shouldSendCompletionCheck,
 } from './run-stats'
 import { type CronJob, type ExecJob, type HandlerJob, parseCronJson, type PromptJob } from './schema'
@@ -333,9 +333,9 @@ async function runPrompt(
     }
   }
   const meter = createCronRunMeter()
-  if (mayRevise) await selfRevise.store.begin(job.id, job.prompt, startedAt)
-  // A prompt edit is a new workload, so only runs of the current prompt count.
-  const promptRuns = stats.runs.filter((run) => run.prompt === promptFingerprint(job.prompt))
+  if (mayRevise) await selfRevise.store.begin(job.id, job, startedAt)
+  // A prompt or check edit is a new workload, so only runs of the current body count.
+  const promptRuns = stats.runs.filter((run) => run.prompt === bodyFingerprint(job))
   const sendCheck = shouldSendCompletionCheck(promptRuns)
   let check: CronRunEntry['check']
   const ok = await runUnattendedPrompt(job, createSession, logger, undefined, {
