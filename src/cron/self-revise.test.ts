@@ -144,3 +144,15 @@ function assistantEnd(totalTokens: number): unknown {
   }
 }
 
+describe('renderSelfReviseBlock check guidance', () => {
+  test('suggests adding a check only to a job that has none', async () => {
+    const stats = { runs: runs(10, { noop: true }) }
+    const signals = await evaluateSelfReviseSignals({ stats, now: NOW, agentTokensSince: busyAgent })
+
+    const plain = renderSelfReviseBlock('feed', signals, stats, { prompt: PROMPT })
+    const gated = renderSelfReviseBlock('feed', signals, stats, { prompt: PROMPT, check: ['sh', '-c', 'x.sh'] })
+
+    expect(plain).toContain('"check": ["sh", "-c", "workspace/cron/feed/check.sh"]')
+    expect(gated).not.toContain('"check": [')
+  })
+})
