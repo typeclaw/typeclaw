@@ -3,7 +3,7 @@ import path from 'node:path'
 
 import { readConfigBaseline } from '@/config/config-commits'
 import { parseCronJson, type ParsedCronJob } from '@/cron'
-import { type CronJobRunStats, promptFingerprint } from '@/cron/run-stats'
+import { bodyFingerprint, type CronJobRunStats } from '@/cron/run-stats'
 
 import type { SecuritySeverity } from '../permissions'
 import type { SecurityBlock } from '../policy'
@@ -157,7 +157,7 @@ export async function checkCronSelfRevisionGuard(options: {
   if (refusal === undefined) return undefined
   return {
     block: true,
-    reason: `Guard \`${GUARD_CRON_SELF_REVISION}\` blocked ${tool} on cron.json: ${refusal} This cron run may change only its own job \`${sanitizeForReason(jobId)}\`'s \`prompt\`; leave the rest of the file as it is.`,
+    reason: `Guard \`${GUARD_CRON_SELF_REVISION}\` blocked ${tool} on cron.json: ${refusal} This cron run may change only its own job \`${sanitizeForReason(jobId)}\`'s \`prompt\` and \`check\`; leave the rest of the file as it is.`,
   }
 }
 
@@ -186,32 +186,28 @@ export function selfRevisionRefusal(
   if (!prior.selfRevise && next.selfRevise) {
     return 'a run cannot turn on `selfRevise` for its own job; only the operator or another session can.'
   }
-  // The check is code that decides whether later runs happen at all, so a run
-  // cannot rewrite it, even alongside an allowed prompt revision.
-  if (!arrayEqual(prior.check ?? [], next.check ?? [])) {
-    return "a run cannot change its own job's `check`; only the operator or another session can."
-  }
-  if (prior.prompt === next.prompt) return undefined
-  if (!prior.selfRevise) return 'this job has `selfRevise: false`, so its runs cannot revise its prompt.'
-  // A counted job's fire count is keyed to its prompt (src/cron/count-state.ts),
-  // so a revision would restart the count.
+  // The check decides whether later runs start at all, so it is revised under
+  // the same limits as the prompt, and one revision covers both.
+  if (prior.prompt === next.prompt && arrayEqual(prior.check ?? [], next.check ?? [])) return undefined
+  if (!prior.selfRevise) return 'this job has `selfRevise: false`, so its runs cannot revise its prompt or check.'
+  // A counted job's fire count is keyed to its prompt and check
+  // (src/cron/count-state.ts), so a revision would restart the count.
   if (prior.count !== undefined)
-    return 'a job with `count` cannot revise its prompt; changing it would restart the count.'
+    return 'a job with `count` cannot revise its prompt or check; changing either would restart the count.'
   // The runtime marks the run's launched prompt when the run starts. Without the
   // mark (the run record could not be read or written) the limits below cannot
   // be checked, so refuse.
   if (activePrompt === undefined)
     return "the runtime could not read this job's run record, so revisions are paused for this run."
-  if (promptFingerprint(prior.prompt) !== activePrompt)
-    return 'this run already revised its prompt; a run gets one revision.'
-  const { prompt: _p, ...priorRest } = prior
-  const { prompt: _n, ...nextRest } = next
+  if (bodyFingerprint(prior) !== activePrompt) return 'this run already revised its job; a run gets one revision.'
+  const { prompt: _p, check: _pc, ...priorRest } = prior
+  const { prompt: _n, check: _nc, ...nextRest } = next
   if (stableStringify(priorRest) !== stableStringify(nextRest)) {
-    return 'a prompt revision cannot change any other field of the job in the same write.'
+    return 'a revision of `prompt` or `check` cannot change any other field of the job in the same write.'
   }
   if (lastSelfRevisionAt !== undefined && now - lastSelfRevisionAt < SELF_REVISION_INTERVAL_MS) {
     const nextAllowed = new Date(lastSelfRevisionAt + SELF_REVISION_INTERVAL_MS).toISOString()
-    return `this job already revised its prompt in the last 24 hours; the next revision is allowed after ${nextAllowed}.`
+    return `this job already revised itself in the last 24 hours; the next revision is allowed after ${nextAllowed}.`
   }
   return undefined
 }
