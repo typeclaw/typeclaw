@@ -149,7 +149,7 @@ export function createChannelSendTool({
         }
       }
 
-      const target = await resolveSendTarget(router, adapter, params)
+      const target = await resolveSendTarget(router, adapter, params, origin)
       if (!target.ok) {
         logger.warn(formatChannelToolFailure('channel_send', `${params.adapter}: ${target.error}`))
         return {
@@ -466,8 +466,10 @@ async function resolveSendTarget(
   router: Pick<ChannelRouter, 'openDm'>,
   adapter: AdapterId,
   params: { workspace?: string; chat?: string; thread?: string; user?: string },
+  origin?: ChannelSendOrigin,
 ): Promise<SendTarget> {
-  if (params.user !== undefined) {
+  const user = params.chat !== undefined && origin?.chat === params.chat ? undefined : params.user
+  if (user !== undefined) {
     if (params.chat !== undefined) {
       return { ok: false, error: 'pass either `chat` (a conversation id) or `user` (a person to DM), not both.' }
     }
@@ -481,7 +483,7 @@ async function resolveSendTarget(
       }
     }
     const dm = await router.openDm(adapter, {
-      user: params.user,
+      user,
       ...(params.workspace !== undefined ? { workspace: params.workspace } : {}),
     })
     return dm.ok ? { ok: true, workspace: dm.workspace, chat: dm.chat } : { ok: false, error: dm.error }
