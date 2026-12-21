@@ -21,6 +21,16 @@ test('a conversation origin hint crosses account adapters without requiring a DM
   expect(prompts[1]).not.toContain('chat="target"')
 })
 
+test('a message addressed to someone else is not talking with the agent, so it gives no origin hint', async () => {
+  // Given: alice just posted in a channel to another person, without addressing the agent
+  await using f = await handoffFixture()
+  await f.receive(inbound(targetKey, { isBotMention: false, mentionsOthers: true }))
+  // When: she then asks the agent something in another conversation
+  await f.receive(inbound(sourceKey))
+  // Then
+  expect(f.session(sourceKey).prompts[0]).not.toContain('chat="target"')
+})
+
 test('someone who was already talking in this conversation gets no origin hint', async () => {
   // Given: alice talked here, then in another conversation
   await using f = await handoffFixture()
