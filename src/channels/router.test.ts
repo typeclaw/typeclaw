@@ -28039,8 +28039,11 @@ describe('engagement classifier upgrade', () => {
     const dir = await tempDir()
     const logs: string[] = []
     const sent: string[] = []
+    const sendHook: { run?: () => Promise<void> } = {}
     const fake = fakeClassifier(verdicts)
     const { router, sessions } = makeRouter(dir, {
+      // The agent's reply is stamped by this clock; keep it after carol's message.
+      nowRef: { value: FIXED_INBOUND_TS + 1000 },
       ...extra(dir),
       logs,
       engagementClassifier: fake.classifier,
@@ -28049,6 +28052,7 @@ describe('engagement classifier upgrade', () => {
       },
     })
     router.registerOutbound(KEY.adapter, async (m) => {
+      await sendHook.run?.()
       sent.push(m.text ?? '')
       return { ok: true }
     })
@@ -28056,7 +28060,7 @@ describe('engagement classifier upgrade', () => {
     await router.__testing!.flushDebounce(KEY)
     sessions[0]!.prompts.length = 0
     sent.length = 0
-    return { router, sessions, logs, sent, dir, ...fake }
+    return { router, sessions, logs, sent, dir, sendHook, ...fake }
   }
 
   const unaddressed = (over: Partial<InboundMessage> = {}): InboundMessage =>
@@ -28088,6 +28092,145 @@ describe('engagement classifier upgrade', () => {
     expect(prompt).toContain(ENGAGEMENT_CLASSIFIER_NOTE)
     expect(prompt).not.toContain('You are in a group chat and are woken')
     expect(room.logs.some((l) => l.includes('classifier outcome=upgrade reason=match n=1 p=0.90'))).toBe(true)
+  })
+
+  test('shows the classifier the exchange between others, in posting order', async () => {
+    // given: after the agent's exchange with carol, dave asks a peer bot and it answers
+    const room = await participatingRoom([score(0.1), score(0.1)])
+    const later = FIXED_INBOUND_TS + 2000
+    await room.router.route(
+      unaddressed({ authorId: 'dave', authorName: 'dave', text: 'helper-bot, translate this receipt', ts: later }),
+    )
+    await room.router.route(
+      unaddressed({
+        authorId: 'helper-bot',
+        authorName: 'helper-bot',
+        authorIsBot: true,
+        text: '사진이 흐려요. 다시 보내 주세요',
+        ts: later + 1000,
+      }),
+    )
+    await room.router.__testing!.flushDebounce(KEY)
+
+    // when: dave pushes back on the peer bot
+    await room.router.route(
+      unaddressed({ authorId: 'dave', authorName: 'dave', text: '그냥 보이는 데까지 해봐', ts: later + 2000 }),
+    )
+    await room.router.__testing!.flushDebounce(KEY)
+
+    // then: the second call sees that exchange after the agent's own
+    expect(room.calls).toHaveLength(2)
+    const state = room.calls[1]!.state as {
+      conversation: { author: string; name: string; text: string }[]
+      newMessages: { name: string; text: string }[]
+    }
+    expect(state.newMessages).toEqual([{ name: 'dave', text: '그냥 보이는 데까지 해봐' }])
+    expect(state.conversation).toEqual([
+      { author: 'other', name: 'carol', text: 'track work per person' },
+      { author: 'agent', name: basename(room.dir), text: 'Tracking it.' },
+      { author: 'other', name: 'dave', text: 'helper-bot, translate this receipt' },
+      { author: 'other', name: 'helper-bot', text: '사진이 흐려요. 다시 보내 주세요' },
+    ])
+  })
+
+  test("room traffic does not evict the agent's latest exchange from the classifier input", async () => {
+    // given: twelve observed messages between others after the agent's exchange
+    const room = await participatingRoom([score(0.1), score(0.1)])
+    for (let i = 0; i < 12; i++) {
+      await room.router.route(
+        unaddressed({ authorId: 'dave', authorName: 'dave', text: `chatter-${i}`, ts: FIXED_INBOUND_TS + 2000 + i }),
+      )
+    }
+    await room.router.__testing!.flushDebounce(KEY)
+
+    // when
+    await room.router.route(unaddressed({ text: '끝났어요', ts: FIXED_INBOUND_TS + 3000 }))
+    await room.router.__testing!.flushDebounce(KEY)
+
+    // then: the request and the agent's reply survive, the oldest chatter does not
+    const conversation = (room.calls[1]!.state as { conversation: { name: string; text: string }[] }).conversation
+    expect(conversation).toHaveLength(12)
+    expect(conversation.slice(0, 2).map((l) => l.text)).toEqual(['track work per person', 'Tracking it.'])
+    expect(conversation.at(-1)!.text).toBe('chatter-11')
+    expect(conversation.some((l) => l.text === 'chatter-1')).toBe(false)
+  })
+
+  test('a progress update and a final reply keep the request that led to them', async () => {
+    // given: the agent answers a new request with a progress update, then a final reply
+    const room = await participatingRoom([score(0.1), score(0.1)])
+    room.sessions[0]!.onPrompt = async () => {
+      await room.router.send({ ...KEY, text: 'Looking into it.' }, { authorSessionId: 'ses_fake_1' })
+      room.sessions[0]!.setAssistantText('Fixed the login bug.')
+    }
+    await room.router.route(inbound({ authorId: 'carol', authorName: 'carol', text: 'fix the login bug' }))
+    await room.router.__testing!.flushDebounce(KEY)
+    for (let i = 0; i < 12; i++) {
+      await room.router.route(
+        unaddressed({ authorId: 'dave', authorName: 'dave', text: `chatter-${i}`, ts: FIXED_INBOUND_TS + 2000 + i }),
+      )
+    }
+    await room.router.__testing!.flushDebounce(KEY)
+
+    // when
+    await room.router.route(unaddressed({ text: '로그인 되네요', ts: FIXED_INBOUND_TS + 3000 }))
+    await room.router.__testing!.flushDebounce(KEY)
+
+    // then
+    const texts = (room.calls.at(-1)!.state as { conversation: { text: string }[] }).conversation.map((l) => l.text)
+    expect(texts).toHaveLength(12)
+    expect(texts).toEqual(expect.arrayContaining(['fix the login bug', 'Looking into it.', 'Fixed the login bug.']))
+  })
+
+  test('room lines that fit under the cap are all kept', async () => {
+    // given: nine observed lines after the agent's exchange, under the 12-line cap
+    const room = await participatingRoom([score(0.1), score(0.1)])
+    for (let i = 0; i < 9; i++) {
+      await room.router.route(
+        unaddressed({ authorId: 'dave', authorName: 'dave', text: `chatter-${i}`, ts: FIXED_INBOUND_TS + 2000 + i }),
+      )
+    }
+    await room.router.__testing!.flushDebounce(KEY)
+
+    // when
+    await room.router.route(unaddressed({ text: STATUS, ts: FIXED_INBOUND_TS + 3000 }))
+    await room.router.__testing!.flushDebounce(KEY)
+
+    // then
+    expect((room.calls.at(-1)!.state as { conversation: unknown[] }).conversation).toHaveLength(11)
+  })
+
+  test('a reply that lands while the agent message is being acknowledged sorts after it', async () => {
+    // given: the adapter acknowledges the agent's reply only after dave answers it
+    const nowRef = { value: FIXED_INBOUND_TS + 1000 }
+    const room = await participatingRoom([score(0.1), score(0.1)], () => ({ nowRef }))
+    room.sessions[0]!.onPrompt = () => room.sessions[0]!.setAssistantText('On it.')
+    room.sendHook.run = async () => {
+      room.sendHook.run = undefined
+      await room.router.route(
+        unaddressed({ authorId: 'dave', authorName: 'dave', text: 'thanks', ts: FIXED_INBOUND_TS + 3000 }),
+      )
+      nowRef.value = FIXED_INBOUND_TS + 5000
+    }
+    nowRef.value = FIXED_INBOUND_TS + 2500
+    await room.router.route(
+      inbound({ authorId: 'carol', authorName: 'carol', text: 'status please', ts: FIXED_INBOUND_TS + 2000 }),
+    )
+    await room.router.__testing!.flushDebounce(KEY)
+    await room.router.__testing!.flushDebounce(KEY)
+
+    // when
+    await room.router.route(unaddressed({ text: STATUS, ts: FIXED_INBOUND_TS + 6000 }))
+    await room.router.__testing!.flushDebounce(KEY)
+
+    // then
+    const conversation = (room.calls.at(-1)!.state as { conversation: { text: string }[] }).conversation
+    expect(conversation.map((l) => l.text)).toEqual([
+      'track work per person',
+      'Tracking it.',
+      'status please',
+      'On it.',
+      'thanks',
+    ])
   })
 
   test('a classifier-woken turn that comes up empty posts no fallback', async () => {
