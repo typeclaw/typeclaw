@@ -10,12 +10,7 @@ import { __resetConfigForTesting, reloadConfig } from '@/config/config'
 
 import { invalidateProviderAuthCache } from './auth'
 import { createSessionWithDispose } from './index'
-import {
-  promptCacheKeyForOrigin,
-  sharedSessionIdForOrigin,
-  withInstructionsAsDeveloperInput,
-  withPromptCacheKey,
-} from './prompt-cache-key'
+import { promptCacheKeyForOrigin, sharedSessionIdForOrigin, withPromptCacheKey } from './prompt-cache-key'
 import type { SessionOrigin } from './session-origin'
 
 describe('promptCacheKeyForOrigin', () => {
@@ -71,25 +66,6 @@ describe('withPromptCacheKey', () => {
     expect(withPromptCacheKey(withoutKey, 'k')).toBe(withoutKey)
     const optedOut = { model: 'm', prompt_cache_key: undefined }
     expect(withPromptCacheKey(optedOut, 'k')).toBe(optedOut)
-  })
-})
-
-describe('withInstructionsAsDeveloperInput', () => {
-  test('moves the instructions into a leading developer input item', () => {
-    const user = { role: 'user', content: [{ type: 'input_text', text: 'hi' }] }
-
-    expect(withInstructionsAsDeveloperInput({ model: 'm', instructions: 'system prompt', input: [user] })).toEqual({
-      model: 'm',
-      instructions: 'You are a helpful assistant.',
-      input: [{ role: 'developer', content: 'system prompt' }, user],
-    })
-  })
-
-  test('leaves payloads without string instructions and an input list alone', () => {
-    const withoutInstructions = { model: 'm', input: [] }
-    expect(withInstructionsAsDeveloperInput(withoutInstructions)).toBe(withoutInstructions)
-    const withoutInput = { model: 'm', instructions: 'system prompt' }
-    expect(withInstructionsAsDeveloperInput(withoutInput)).toBe(withoutInput)
   })
 })
 
@@ -211,7 +187,7 @@ describe('session requests', () => {
   test('codex requests carry the system prompt as a leading developer input item', async () => {
     const probe = await capturePromptCacheKey({ kind: 'subagent', subagent: 'reviewer', parentSessionId: 'a' }, codex)
 
-    expect(probe.body?.instructions).toBe('You are a helpful assistant.')
+    expect(probe.body).not.toHaveProperty('instructions')
     expect((probe.body?.input as unknown[])[0]).toEqual({ role: 'developer', content: 'probe' })
   })
 

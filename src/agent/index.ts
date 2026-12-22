@@ -82,12 +82,7 @@ import {
   wrapSystemTool,
   zodToToolParameters,
 } from './plugin-tools'
-import {
-  promptCacheKeyForOrigin,
-  sharedSessionIdForOrigin,
-  withInstructionsAsDeveloperInput,
-  withPromptCacheKey,
-} from './prompt-cache-key'
+import { promptCacheKeyForOrigin, sharedSessionIdForOrigin, withPromptCacheKey } from './prompt-cache-key'
 import { wrapTransformContextWithLocalFailureMarker } from './provider-error'
 import { attachReflection } from './reflection'
 import { createReloadTool } from './reload-tool'
@@ -739,8 +734,7 @@ export async function createSessionWithDispose(options: CreateSessionOptions = {
     }
     const onPayload = async (payload: unknown, payloadModel: typeof requestModel) => {
       const next = (await streamOptions?.onPayload?.(payload, payloadModel)) ?? payload
-      const keyed = promptCacheKey === undefined ? next : withPromptCacheKey(next, promptCacheKey)
-      const final = payloadModel.api === 'openai-codex-responses' ? withInstructionsAsDeveloperInput(keyed) : keyed
+      const final = promptCacheKey === undefined ? next : withPromptCacheKey(next, promptCacheKey)
       if (streamOptions?.sessionId === session.sessionId) {
         cacheKeepalive?.capture(payloadModel, context, requestOptions, final)
       }
