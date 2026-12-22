@@ -14559,6 +14559,7 @@ describe('ChannelRouter peer-bot loop guard', () => {
     replyToBotMessageId: null,
     isDm: false,
     receivedAt: ts,
+    arrival: ts,
     ts,
     ...over,
   })
@@ -28029,7 +28030,11 @@ describe('engagement classifier upgrade', () => {
     }
   }
 
-  const score = (probability: number): ClassifierVerdict => ({ kind: 'score', probability, ref: 'openai/gpt-6-luna' })
+  const score = (...probabilities: number[]): ClassifierVerdict => ({
+    kind: 'score',
+    probabilities,
+    ref: 'openai/gpt-6-luna',
+  })
 
   // A multi-human room where carol asked the agent to track work and it replied.
   async function participatingRoom(
@@ -28248,7 +28253,7 @@ describe('engagement classifier upgrade', () => {
   })
 
   test('classifies a burst with one call', async () => {
-    const room = await participatingRoom([score(0.9)])
+    const room = await participatingRoom([score(0.9, 0.9, 0.9)])
 
     await room.router.route(unaddressed({ text: 'first update' }))
     await room.router.route(unaddressed({ authorId: 'dave', authorName: 'dave', text: 'second update' }))
@@ -28258,6 +28263,52 @@ describe('engagement classifier upgrade', () => {
     expect(room.calls).toHaveLength(1)
     expect((room.calls[0]!.state as { newMessages: unknown[] }).newMessages).toHaveLength(3)
     expect(room.sessions[0]!.prompts).toHaveLength(1)
+  })
+
+  test('upgrades only the burst messages judged actionable and keeps the rest as observed context', async () => {
+    // given
+    const room = await participatingRoom([score(0.1, 0.2, 0.9)])
+
+    // when
+    await room.router.route(
+      unaddressed({ authorId: 'peer-bot', authorName: 'peer-bot', authorIsBot: true, text: 'deploy finished' }),
+    )
+    await room.router.route(unaddressed({ authorId: 'alice', authorName: 'alice', text: 'nice, thanks' }))
+    await room.router.route(unaddressed())
+    await room.router.__testing!.flushDebounce(KEY)
+
+    // then
+    expect(room.calls).toHaveLength(1)
+    expect(room.sessions[0]!.prompts).toHaveLength(1)
+    const prompt = room.sessions[0]!.prompts[0]!
+    const lines = prompt.split('\n')
+    const upgraded = (text: string): boolean =>
+      lines[lines.findIndex((l) => l.endsWith(`: ${text}`)) - 1] === ENGAGEMENT_CLASSIFIER_NOTE
+    expect(prompt).toContain('peer-bot <@peer-bot> [bot]: deploy finished')
+    expect(prompt).toContain('alice <@alice>: nice, thanks')
+    expect(prompt.split(ENGAGEMENT_CLASSIFIER_NOTE)).toHaveLength(2)
+    expect(upgraded(STATUS)).toBe(true)
+    expect(room.logs.some((l) => l.includes('classifier outcome=upgrade reason=match n=3 p=0.10,0.20,0.90'))).toBe(true)
+  })
+
+  test('an upgraded message keeps its arrival order among observed messages with the same timestamp', async () => {
+    // given a burst sharing one platform timestamp and one receipt millisecond, the actionable message first
+    const room = await participatingRoom([score(0.9, 0.1, 0.2)], () => ({ nowRef: { value: 1000 } }))
+
+    // when
+    await room.router.route(unaddressed())
+    await room.router.route(
+      unaddressed({ authorId: 'peer-bot', authorName: 'peer-bot', authorIsBot: true, text: 'deploy finished' }),
+    )
+    await room.router.route(unaddressed({ authorId: 'alice', authorName: 'alice', text: '확인했어요' }))
+    await room.router.__testing!.flushDebounce(KEY)
+
+    // then
+    const prompt = room.sessions[0]!.prompts[0]!
+    const at = (line: string): number => prompt.indexOf(line)
+    expect(at(`bob <@bob>: ${STATUS}`)).toBeGreaterThan(-1)
+    expect(at(`bob <@bob>: ${STATUS}`)).toBeLessThan(at('peer-bot <@peer-bot> [bot]: deploy finished'))
+    expect(at('peer-bot <@peer-bot> [bot]: deploy finished')).toBeLessThan(at('alice <@alice>: 확인했어요'))
   })
 
   test('an unaddressed peer-bot message can be upgraded', async () => {
@@ -28373,7 +28424,7 @@ describe('engagement classifier upgrade', () => {
   })
 
   test('upgrades only the messages the classifier was shown', async () => {
-    const room = await participatingRoom([score(0.9)])
+    const room = await participatingRoom([score(...Array<number>(10).fill(0.9))])
 
     for (let i = 0; i < 11; i++) await room.router.route(unaddressed({ text: `burst-${i}-end` }))
     await room.router.__testing!.flushDebounce(KEY)

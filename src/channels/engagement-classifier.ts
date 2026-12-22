@@ -29,7 +29,8 @@ export type EngagementClassifierDeps = {
 }
 
 export type ClassifierVerdict =
-  | { kind: 'score'; probability: number; ref: string }
+  // One probability per new message, in `newMessages` order.
+  | { kind: 'score'; probabilities: number[]; ref: string }
   | { kind: 'failure'; reason: 'disabled' | 'error' | 'aborted' | 'timeout' | 'malformed'; ref?: string }
 
 export type EngagementClassifier = {
@@ -49,29 +50,35 @@ export function buildEngagementClassifierContext(input: {
   conversation: readonly ConversationLine[]
   newMessages: readonly { name: string; text: string }[]
 }): ClassifierContext {
+  const newMessages = input.newMessages
+    .slice(-CLASSIFIER_MAX_NEW_MESSAGES)
+    .map((message) => ({ name: message.name, text: capLine(message.text) }))
+  // One question per message, so a verdict on one message never wakes the
+  // agent for the others in the burst.
   return {
     state: {
       agent: { name: input.agentName, alsoCalled: [...input.aliases] },
       conversation: input.conversation
         .slice(-CLASSIFIER_MAX_CONVERSATION_LINES)
         .map((line) => ({ author: line.author, name: line.name, text: capLine(line.text) })),
-      newMessages: input.newMessages
-        .slice(-CLASSIFIER_MAX_NEW_MESSAGES)
-        .map((message) => ({ name: message.name, text: capLine(message.text) })),
+      newMessages,
     },
-    questions: {
-      shouldAct: {
-        type: 'bool',
-        instructions:
-          'Given what the agent was asked or agreed to do in `conversation`, should it act on any of ' +
-          '`newMessages` now (record, update, answer, follow up)? Chatter among others, or messages meant ' +
-          'for someone else, need no action.',
-        criteria: {
-          true: 'At least one new message falls under something the agent was asked or agreed to do here',
-          false: 'The new messages are chatter or meant for someone else; the agent has nothing to do',
+    questions: Object.fromEntries(
+      newMessages.map((_, i) => [
+        `shouldAct${i}`,
+        {
+          type: 'bool' as const,
+          instructions:
+            'Given what the agent was asked or agreed to do in `conversation`, should it act on ' +
+            `\`newMessages[${i}]\` now (record, update, answer, follow up)? Judge only that message; the other ` +
+            'new messages are context. Chatter among others, or a message meant for someone else, needs no action.',
+          criteria: {
+            true: 'This message falls under something the agent was asked or agreed to do here',
+            false: 'This message is chatter or meant for someone else; the agent has nothing to do for it',
+          },
         },
-      },
-    },
+      ]),
+    ),
   }
 }
 
@@ -154,7 +161,7 @@ export function createEngagementClassifier(deps: EngagementClassifierDeps): Enga
             abandoned,
           ])
           if (outcome === 'abandoned' || controller.signal.aborted) return stopped(ref)
-          const verdict = toVerdict(outcome, ref)
+          const verdict = toVerdict(outcome, ref, Object.keys(context.questions))
           if (verdict.kind === 'score' || verdict.reason !== 'error') return verdict
           last = verdict
         }
@@ -167,14 +174,18 @@ export function createEngagementClassifier(deps: EngagementClassifierDeps): Enga
   }
 }
 
-function toVerdict(result: ClassifierResult | undefined, ref: string): ClassifierVerdict {
+function toVerdict(result: ClassifierResult | undefined, ref: string, questionIds: string[]): ClassifierVerdict {
   if (result === undefined || result.stopReason === 'error') return { kind: 'failure', reason: 'error', ref }
   if (result.stopReason === 'aborted') return { kind: 'failure', reason: 'aborted', ref }
-  const answer = result.answers.shouldAct
-  if (answer?.type !== 'bool' || !Number.isFinite(answer.probability)) {
-    return { kind: 'failure', reason: 'malformed', ref }
+  const probabilities: number[] = []
+  for (const id of questionIds) {
+    const answer = result.answers[id]
+    if (answer?.type !== 'bool' || !Number.isFinite(answer.probability)) {
+      return { kind: 'failure', reason: 'malformed', ref }
+    }
+    probabilities.push(answer.probability)
   }
-  return { kind: 'score', probability: answer.probability, ref }
+  return { kind: 'score', probabilities, ref }
 }
 
 function capLine(text: string): string {
