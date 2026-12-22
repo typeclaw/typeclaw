@@ -312,11 +312,13 @@ export const ENGAGEMENT_PATTERN_NOTE =
 // The classifier only knows the message was not one of the configured triggers,
 // not that it was meant for someone else, so the note never claims nobody
 // addressed the agent: that claim read as "stay silent" to agents that had
-// disengaged earlier.
+// disengaged earlier. A classifier wake skips the group-chat nudge, so the note
+// itself asks whose exchange the message continues.
 export const ENGAGEMENT_CLASSIFIER_NOTE =
   '[runtime note: this message may call for work you were asked or agreed to do in this conversation. ' +
-  'Act on a genuine follow-up even without a mention, and respect an active request to stay quiet. ' +
-  'If nothing new needs saying, reply `NO_REPLY` rather than restating or acknowledging it.]'
+  'Check whose exchange it continues. Act on a genuine follow-up to your work even without a mention, ' +
+  "and respect an active request to stay quiet. If it continues someone else's exchange and needs nothing " +
+  'from you, or nothing new needs saying, reply `NO_REPLY` rather than restating or acknowledging it.]'
 // Per-adapter fallback for platforms that cannot render the default. GitHub's
 // Reactions API is a fixed 8-emoji set with no zipper-mouth; 'confused' is the
 // closest "stepping back" signal it can post, so a GitHub disengage still acks
@@ -882,8 +884,11 @@ type QueuedInbound = {
 
 // Inbound lines keep their author id so the follow-up retrieval context can
 // tell the current speaker apart from other people and peer bots; the
-// classifier sees only the ConversationLine fields.
-type RememberedLine = ConversationLine & { authorId?: string }
+// classifier sees only the ConversationLine fields. `ts` places the line among
+// observed messages in posting order.
+type RememberedLine = ConversationLine & { authorId?: string; ts: number }
+
+const PREFETCH_NOTE_AUTHOR_ID = '__typeclaw_system__'
 
 type ObservedInbound = {
   externalMessageId?: string
@@ -4077,7 +4082,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     }
     const prefetchNote = (text: string): ObservedInbound => ({
       text,
-      authorId: '__typeclaw_system__',
+      authorId: PREFETCH_NOTE_AUTHOR_ID,
       authorName: 'TypeClaw',
       authorIsBot: true,
       receivedAt: now(),
@@ -6445,7 +6450,13 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
             trigger.isDm || trigger.isBotMention || trigger.replyToBotMessageId !== null
           live.currentTurnClassifierOnly = batch.every((m) => m.classifierWake === true)
           for (const m of batch) {
-            rememberConversation(live, { author: 'other', name: m.authorName, text: m.text, authorId: m.authorId })
+            rememberConversation(live, {
+              author: 'other',
+              name: m.authorName,
+              text: m.text,
+              authorId: m.authorId,
+              ts: m.ts > 0 ? m.ts : m.receivedAt,
+            })
           }
           live.currentTurnHandoff = batch.some((m) => m.handoff === true)
           live.currentTurnTypingThread = batch[batch.length - 1]!.typingThread ?? null
@@ -7420,14 +7431,39 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     if (live.agentConversation.length > CLASSIFIER_MAX_CONVERSATION_LINES) live.agentConversation.shift()
   }
 
-  // The agent's own messages from fetched history (what survives a restart),
-  // then what it was asked and said since, oldest first.
+  // The room in posting order: observed lines from everyone (people, peer bots,
+  // the agent's own fetched history) interleaved with what the agent was asked
+  // and said. Showing only the agent's own exchanges made a reply to someone
+  // else read as a follow-up to the agent.
   const classifierConversation = (live: LiveSession, exclude: ReadonlySet<string | undefined>): ConversationLine[] => {
     const selfId = resolveSelfIdentity(live.key)?.id
-    const history: ConversationLine[] = live.contextBuffer
-      .filter((item) => selfId !== undefined && item.authorId === selfId && !exclude.has(item.externalMessageId))
-      .map((item) => ({ author: 'agent', name: item.authorName, text: stripChannelMediaPlaceholders(item.text) }))
-    return [...history, ...live.agentConversation]
+    const observed = live.contextBuffer
+      .filter(
+        (item) =>
+          item.authorId !== PREFETCH_NOTE_AUTHOR_ID &&
+          item.fromParentChannel !== true &&
+          !exclude.has(item.externalMessageId),
+      )
+      .map(
+        (item): RememberedLine => ({
+          author: selfId !== undefined && item.authorId === selfId ? 'agent' : 'other',
+          name: item.authorName,
+          text: stripChannelMediaPlaceholders(item.text),
+          ts: item.ts > 0 ? item.ts : item.receivedAt,
+        }),
+      )
+    // Busy room traffic must not evict the agent's latest exchange (what it was
+    // asked and what it said): that is the commitment the classifier judges.
+    const ring = live.agentConversation
+    const lastSend = ring.findLastIndex((line) => line.author === 'agent')
+    let start = lastSend === -1 ? ring.length : lastSend
+    while (start > 0 && ring[start - 1]!.author === 'agent') start--
+    while (start > 0 && ring[start - 1]!.author === 'other') start--
+    const reserved = ring.slice(start).slice(-CLASSIFIER_MAX_CONVERSATION_LINES)
+    const byTime = (a: RememberedLine, b: RememberedLine): number => a.ts - b.ts
+    const room = [...observed, ...ring.slice(0, start)].sort(byTime)
+    const recent = room.slice(Math.max(0, room.length - (CLASSIFIER_MAX_CONVERSATION_LINES - reserved.length)))
+    return [...recent, ...reserved].sort(byTime).map(({ author, name, text }) => ({ author, name, text }))
   }
 
   const publishInbound = (
@@ -9105,6 +9141,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     let messageId: string | undefined
     let messageIds: readonly string[] | undefined
     let reactionRef: ReactionRef | undefined
+    let sentAt = now()
     try {
       if (hasOutboundReviewer()) {
         const reviewed = await reviewOutbound({
@@ -9122,6 +9159,9 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
         // on the authored text. A nondeterministic reviewer cannot evade them.
         if (msg.text !== undefined) msg = { ...msg, text: reviewed }
       }
+      // Taken before the callback awaits, so a reply that lands while the
+      // adapter acknowledges still sorts after this message for the classifier.
+      sentAt = now()
       for (const cb of snapshot) {
         if (dependentLiveSend && !inboundJournal.health().available) {
           lastError = 'continuity persistence unavailable'
@@ -9196,7 +9236,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     if (live) {
       live.successfulChannelSends++
       if (outputKind !== 'meta' && text !== undefined) {
-        rememberConversation(live, { author: 'agent', name: agentName, text })
+        rememberConversation(live, { author: 'agent', name: agentName, text, ts: sentAt })
       }
       if (watchRequester) {
         if (outputKind !== 'meta') watchRequester.deliveredReply = true
