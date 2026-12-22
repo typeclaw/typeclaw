@@ -1349,6 +1349,10 @@ function subagentPollStatus(toolName: string, result: ToolResult): 'running' | '
   return details.status === 'running' ? 'running' : 'terminal'
 }
 
+// pi's `read` result for an image it could not inline: the header plus the reason,
+// and nothing else. Text files can start with the header line, so both are required.
+const OMITTED_IMAGE_READ = /^Read image file .+ \[[^\]]+\]\n\[Image omitted: [^\]]+\]$/
+
 function observedReadResult(
   toolName: string,
   result: ToolResult,
@@ -1363,8 +1367,7 @@ function observedReadResult(
   const imageFallback =
     !hasImage &&
     result.content.some(
-      (part) =>
-        part.type === 'text' && typeof part.text === 'string' && /^Read image file .+ \[[^\]]+\]/.test(part.text),
+      (part) => part.type === 'text' && typeof part.text === 'string' && OMITTED_IMAGE_READ.test(part.text),
     )
   const observedOutputLines =
     typeof outputLines === 'number' && Number.isFinite(outputLines)

@@ -7776,6 +7776,44 @@ describe('loop guard integration', () => {
     expect(aborts).toBe(1)
   })
 
+  test('credits paginated progress through text that quotes an image read header', async () => {
+    let turnId = 0
+    let aborts = 0
+    const tool = definePiTool({
+      name: 'read',
+      label: 'read',
+      description: '',
+      parameters: Type.Object({ path: Type.String(), offset: Type.Number(), limit: Type.Number() }),
+      async execute() {
+        return {
+          content: [{ type: 'text' as const, text: 'Read image file shots/a.png [image/png]' }],
+          details: undefined,
+        }
+      },
+    })
+    const wrapped = wrapBuiltinToolDefinition(tool, {
+      agentDir: '/agent',
+      sessionId: 'read-image-header-text',
+      hooks: createHookBus(),
+      getLoopGuardTurn: () => turnId,
+      getAbort: () => () => {
+        aborts += 1
+      },
+    })
+
+    for (let offset = 1; offset <= 8; offset++) {
+      turnId += 1
+      await wrapped.execute(
+        `c${turnId}`,
+        { path: path.join(process.cwd(), 'src/agent/plugin-tools.ts'), offset, limit: 1 },
+        undefined,
+        undefined,
+        {} as never,
+      )
+    }
+    expect(aborts).toBe(0)
+  })
+
   // A subagent_output poll that returns status:'running' is a still-pending
   // wait, not a loop. The wrapper retracts it from the guard so round-robin
   // fan-out polling never false-blocks (the production incident).
