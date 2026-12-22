@@ -10,6 +10,7 @@ import { __resetConfigForTesting, reloadConfig } from '@/config/config'
 
 import { invalidateProviderAuthCache } from './auth'
 import { createSessionWithDispose } from './index'
+import { DEFAULT_MAX_OUTPUT_TOKENS } from './output-allowance'
 import { promptCacheKeyForOrigin, sharedSessionIdForOrigin, withPromptCacheKey } from './prompt-cache-key'
 import type { SessionOrigin } from './session-origin'
 
@@ -191,17 +192,10 @@ describe('session requests', () => {
     expect((probe.body?.input as unknown[])[0]).toEqual({ role: 'developer', content: 'probe' })
   })
 
-  test('non-codex requests keep top-level instructions and their input untouched', async () => {
-    // given a plain OpenAI Responses request whose payload carries top-level instructions
-    const origin: SessionOrigin = { kind: 'subagent', subagent: 'reviewer', parentSessionId: 'a' }
-    const baseline = await capturePromptCacheKey(origin)
-    const probe = await capturePromptCacheKey(origin, {
-      streamOptions: { onPayload: (payload: object) => ({ ...payload, instructions: 'sentinel' }) },
-    })
+  test('codex requests carry the session output cap', async () => {
+    const probe = await capturePromptCacheKey({ kind: 'subagent', subagent: 'reviewer', parentSessionId: 'a' }, codex)
 
-    // then the instructions stay top-level and no developer item is prepended
-    expect(probe.body?.instructions).toBe('sentinel')
-    expect(probe.body?.input).toEqual(baseline.body?.input)
+    expect(probe.body?.max_output_tokens).toBe(DEFAULT_MAX_OUTPUT_TOKENS)
   })
 
   test('codex subagent sessions share the session-id header and body key', async () => {
