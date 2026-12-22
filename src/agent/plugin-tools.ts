@@ -1363,7 +1363,8 @@ function observedReadResult(
   const imageFallback =
     !hasImage &&
     result.content.some(
-      (part) => part.type === 'text' && typeof part.text === 'string' && /^Read image file \[[^\]]+\]/.test(part.text),
+      (part) =>
+        part.type === 'text' && typeof part.text === 'string' && /^Read image file .+ \[[^\]]+\]/.test(part.text),
     )
   const observedOutputLines =
     typeof outputLines === 'number' && Number.isFinite(outputLines)

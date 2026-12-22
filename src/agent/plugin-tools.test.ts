@@ -7683,7 +7683,7 @@ describe('loop guard integration', () => {
       async execute() {
         return {
           content: [
-            { type: 'text' as const, text: 'Read image file [image/png]' },
+            { type: 'text' as const, text: 'Read image file shots/a.png [image/png]' },
             { type: 'image' as const, data: 'AA==', mimeType: 'image/png' },
           ],
           details: undefined,
@@ -7736,7 +7736,7 @@ describe('loop guard integration', () => {
           content: [
             {
               type: 'text' as const,
-              text: 'Read image file [image/png]\n[Image omitted: could not be resized below the inline image size limit.]',
+              text: 'Read image file shots/a.png [image/png]\n[Image omitted: could not be resized below the inline image size limit.]',
             },
           ],
           details: undefined,
