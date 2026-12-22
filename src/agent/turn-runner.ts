@@ -85,6 +85,7 @@ export async function promptPersistentTurnWithFallback(opts: {
   let noHeaderAttempts = 0
   let cumulativeNoProgressMs = 0
   let noProgressEnvelopeExhausted = false
+  let pendingResume: { outcome: AttemptOutcome; ref: ModelRef } | undefined
   // The model the session currently has loaded; only call setModel when the
   // chosen ref differs from it. Tracked locally so successive setModel calls
   // within a single turn stay coherent.
@@ -123,8 +124,8 @@ export async function promptPersistentTurnWithFallback(opts: {
         })
     try {
       // Same-ref retry loop: replay this ref on a transient failure before
-      // advancing the chain. `retry === 0` is the first, prompt()-driven attempt;
-      // later iterations resume via agent.continue() (no user-message re-append).
+      // advancing the chain. A post-tool fallback also uses continue(), so the
+      // original prompt and completed tools are never replayed.
       let outcome: AttemptOutcome | undefined
       let retryAfterCompletedToolResult = false
       let overloadRetries = 0
@@ -135,7 +136,21 @@ export async function promptPersistentTurnWithFallback(opts: {
         const attemptStartedAt = now()
         let outcomeThisAttempt: AttemptOutcome | undefined
         try {
-          if (retry === 0) {
+          if (retry === 0 && pendingResume) {
+            // Tool activity belongs to the whole turn, including subsequent
+            // refs that fail before emitting any new tool events.
+            activity.startedToolExecution = true
+            const resumed = await retryTurnAfterCompletedToolResult(opts.session, {
+              attempt: 0,
+              delayMs: 0,
+              beforeResume: opts.beforeResume,
+              authorize: () => opts.authorizeRetryAfterCompletedToolResult?.() === true,
+            })
+            if (!resumed) {
+              if (pendingResume.outcome.kind === 'hard') throw pendingResume.outcome.error
+              return { success: false, refUsed: pendingResume.ref, attempts, lastError: pendingResume.outcome.error }
+            }
+          } else if (retry === 0) {
             await opts.session.prompt(opts.text)
           } else {
             const retried = retryAfterCompletedToolResult
@@ -245,6 +260,14 @@ export async function promptPersistentTurnWithFallback(opts: {
       // so we finish on the CURRENT outcome (throw hard / return soft) instead of
       // falling through the loop and returning success:false for a ref that was
       // skipped and never attempted.
+      pendingResume =
+        activity.startedToolExecution &&
+        !activity.producedAssistantOutput &&
+        isThrottleOrOverload(outcome.error.message) &&
+        opts.shouldFailover(outcome.error) &&
+        opts.authorizeRetryAfterCompletedToolResult?.() === true
+          ? { outcome, ref }
+          : undefined
       const noUsableCandidateRemains = !opts.refs
         .slice(i + 1)
         .some((next) => isRefUsable(next, opts.profile, circuit, hasNonCodexFallback))
@@ -253,7 +276,7 @@ export async function promptPersistentTurnWithFallback(opts: {
         isLast ||
         codexOnlyProviderOpen ||
         noUsableCandidateRemains ||
-        !canAdvance(outcome.error, activity, opts.shouldFailover)
+        (!pendingResume && !canAdvance(outcome.error, activity, opts.shouldFailover))
       ) {
         if (outcome.kind === 'hard') throw outcome.error
         return { success: false, refUsed: ref, attempts, lastError }

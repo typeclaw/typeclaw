@@ -905,6 +905,131 @@ describe('promptPersistentTurnWithFallback no-progress envelope', () => {
   })
 })
 
+describe('promptPersistentTurnWithFallback post-tool fallback', () => {
+  test.each([
+    'non-throttle error',
+    'soft 429',
+    'hard 429',
+    'overload',
+    'denied',
+    'missing authorization',
+    'revoked authorization',
+    'missing result',
+    'non-error tail',
+    'visible output',
+    'failover veto',
+    'stopped before resume',
+    'stopped before attempt',
+    'missing continue',
+    'repeated 429',
+    'resumed visible output',
+  ])('%s preserves the post-tool resume boundary', async (scenario) => {
+    const listeners = new Set<(event: FakeEvent) => void>()
+    const emit = (event: FakeEvent) => {
+      for (const listener of listeners) listener(event)
+    }
+    const state: { messages: Array<{ role: string; stopReason?: string }> } = { messages: [] }
+    const calls: string[] = []
+    let authorized = scenario !== 'denied'
+    const errorMessage =
+      scenario === 'overload'
+        ? 'server_is_overloaded'
+        : scenario === 'non-throttle error'
+          ? '400 invalid request'
+          : '429 rate_limit_error'
+    const failure = new Error(errorMessage)
+    const stopped = new Error('turn stopped')
+    const errorLeaf = { role: 'assistant', stopReason: scenario === 'non-error tail' ? 'stop' : 'error' }
+    const session = Object.assign(fakeSession([]).session, {
+      prompt: async () => {
+        calls.push('prompt', 'tool')
+        state.messages.push({ role: 'user' }, { role: 'assistant', stopReason: 'toolUse' })
+        emit({ type: 'tool_execution_start' })
+        if (scenario !== 'missing result') {
+          state.messages.push({ role: 'toolResult' })
+          emit({ type: 'tool_execution_end' })
+        }
+        state.messages.push(errorLeaf)
+        if (scenario === 'visible output') {
+          emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: '확인했습니다' } })
+        }
+        if (scenario === 'hard 429') throw failure
+        emit({ type: 'message_end', message: { ...errorLeaf, stopReason: 'error', errorMessage } })
+      },
+      subscribe: (listener: (event: FakeEvent) => void) => {
+        listeners.add(listener)
+        return () => listeners.delete(listener)
+      },
+      agent: {
+        state,
+        ...(scenario === 'missing continue'
+          ? {}
+          : {
+              continue: async () => {
+                calls.push('continue')
+                expect(state.messages.at(-1)?.role).toBe('toolResult')
+                if (
+                  (scenario === 'repeated 429' || scenario === 'resumed visible output') &&
+                  calls.filter((call) => call === 'continue').length === 1
+                ) {
+                  state.messages.push(errorLeaf)
+                  if (scenario === 'resumed visible output') {
+                    emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: '진행 중' } })
+                  }
+                  emit({ type: 'message_end', message: { ...errorLeaf, errorMessage } })
+                } else {
+                  state.messages.push({ role: 'assistant', stopReason: 'stop' })
+                }
+              },
+            }),
+      },
+    })
+    const run = promptPersistentTurnWithFallback({
+      refs: [REF_A, REF_B, ANTHROPIC_REF],
+      currentModelRef: REF_A,
+      session,
+      text: 'hello',
+      circuit: new ThrottleCircuit(),
+      shouldFailover: (err) => scenario !== 'failover veto' && isFailoverWorthy(err.message),
+      setModelForRef: async (ref) => {
+        calls.push(ref)
+        if (scenario === 'revoked authorization') authorized = false
+      },
+      ...(scenario === 'missing authorization' ? {} : { authorizeRetryAfterCompletedToolResult: () => authorized }),
+      beforeAttempt: (ref) => {
+        if (ref !== REF_A && scenario === 'stopped before attempt') throw stopped
+      },
+      beforeResume: () => {
+        if (scenario === 'stopped before resume') throw stopped
+      },
+      overloadBackoffMs: () => 0,
+    })
+    const succeeds = ['soft 429', 'hard 429', 'overload', 'repeated 429'].includes(scenario)
+    if (scenario.startsWith('stopped')) {
+      await expect(run).rejects.toBe(stopped)
+    } else {
+      const result = await run
+      expect(result.success).toBe(succeeds)
+      if (succeeds) expect(result.refUsed).toBe(scenario === 'repeated 429' ? ANTHROPIC_REF : REF_B)
+      else expect(result.lastError?.message).toBe(errorMessage)
+    }
+    expect(calls.filter((call) => call === 'prompt')).toHaveLength(1)
+    expect(calls.filter((call) => call === 'tool')).toHaveLength(1)
+    expect(calls.filter((call) => call === 'continue')).toHaveLength(
+      scenario === 'repeated 429' ? 2 : succeeds || scenario === 'resumed visible output' ? 1 : 0,
+    )
+    expect(state.messages.filter((message) => message.role === 'user')).toHaveLength(1)
+    if (!succeeds) expect(state.messages.at(-1)).toBe(errorLeaf)
+    if (succeeds)
+      expect(calls).toEqual(
+        scenario === 'repeated 429'
+          ? ['prompt', 'tool', REF_B, 'continue', ANTHROPIC_REF, 'continue']
+          : ['prompt', 'tool', REF_B, 'continue'],
+      )
+    expect(listeners.size).toBe(0)
+  })
+})
+
 describe('promptPersistentTurnWithFallback same-ref retry', () => {
   test('an incomplete Gemini stream advances to the fallback ref without replaying the same ref', async () => {
     // given: ref A ends with a truncated stream; ref B succeeds
