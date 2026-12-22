@@ -492,3 +492,38 @@ describe('channel_send re-review stranding guard', () => {
     expect((result.content[0] as { text: string }).text).toContain('formal GitHub review')
   })
 })
+
+describe('channel_send pinned target recovery', () => {
+  test.each(['C0', 'C1', undefined])('handles chat and user with origin chat %s', async (originChat) => {
+    const sent: OutboundMessage[] = []
+    const tool = createChannelSendTool({
+      router: fakeRouter({
+        onSend: (msg) => {
+          sent.push(msg)
+          return { ok: true }
+        },
+      }),
+      ...(originChat !== undefined
+        ? { origin: { adapter: 'slack-bot' as const, workspace: 'T0', chat: originChat, thread: 't1' } }
+        : {}),
+    })
+    const result = await run(tool, {
+      adapter: 'slack-bot',
+      workspace: 'T0',
+      chat: 'C0',
+      thread: 't1',
+      user: 'U0',
+      text: '확인했습니다',
+    })
+    if (originChat === 'C0') {
+      expect(result.details).toMatchObject({ ok: true })
+      expect(sent).toEqual([{ adapter: 'slack-bot', workspace: 'T0', chat: 'C0', thread: 't1', text: '확인했습니다' }])
+    } else {
+      expect(result.details).toMatchObject({
+        ok: false,
+        error: 'pass either `chat` (a conversation id) or `user` (a person to DM), not both.',
+      })
+      expect(sent).toEqual([])
+    }
+  })
+})
