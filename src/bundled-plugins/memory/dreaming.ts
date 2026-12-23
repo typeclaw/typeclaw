@@ -180,6 +180,11 @@ function takeInlineBatch(snapshots: StreamSnapshot[]): { batch: StreamSnapshot[]
   return { batch, deferred }
 }
 
+export async function loadUndreamedFragments(agentDir: string): Promise<FragmentEvent[]> {
+  const { undreamed } = await collectStreamSnapshots(agentDir, await loadDreamingState(agentDir))
+  return undreamed.flatMap((snap) => snap.fragments)
+}
+
 async function listStreamFiles(
   agentDir: string,
 ): Promise<{ dir: string; displayPrefix: 'memory' | 'memory/streams'; names: string[] } | null> {

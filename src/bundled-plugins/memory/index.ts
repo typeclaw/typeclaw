@@ -19,6 +19,7 @@ import { formatLocalDate } from '@/shared'
 import { createAmbientQueue } from './ambient-queue'
 import { createDreamingSubagent, type DreamingPayload } from './dreaming'
 import { createDreamingBackoff } from './dreaming-backoff'
+import { runDreamingDoctor } from './dreaming-doctor'
 import { createMemoryIngestSubagent, type MemoryIngestPayload } from './ingest'
 import { DEFAULT_INJECTION_BUDGET_BYTES, MIN_INJECTION_BUDGET_BYTES } from './injection-plan'
 import {
@@ -796,6 +797,11 @@ export function createMemoryPlugin(deps: MemoryPluginDeps = defaultDeps) {
                 message: `pre-shard backup is ${Math.round(ageDays)} days old (under 30-day threshold)`,
               }
             },
+          },
+          'dreaming-current': {
+            description: 'dreaming keeps up with new memory fragments',
+            run: async (dctx) =>
+              runDreamingDoctor(dctx.agentDir, { schedule: dreamingSchedule, backoff: dreamingBackoff }),
           },
           'vector-index': {
             description: 'vector index is available and consistent with memory',
