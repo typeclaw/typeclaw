@@ -16,6 +16,7 @@ import { firstBeliefSentence } from './belief-sentence'
 import { checkCitationSupersetAcrossShards, summarizeMissingCitations } from './citation-superset'
 import { type AccountEvidence, parseAccountEvidence, parseCitations, stripRejectedAccountLabels } from './citations'
 import { deleteTopicShardTool } from './delete-tool'
+import { createDreamingBackoff, type DreamingBackoff } from './dreaming-backoff'
 import { computeDreamingMetrics } from './dreaming-metrics'
 import {
   addDreamedIds,
@@ -1666,14 +1667,16 @@ export type CreateDreamingSubagentOptions = {
   commitMemory?: (cwd: string) => Promise<void>
   logger?: DreamingLogger
   vectorEmbedFn?: EmbedFn
+  backoff?: DreamingBackoff
 }
 
 export function createDreamingSubagent(options: CreateDreamingSubagentOptions = {}): Subagent<DreamingPayload> {
   const commit = options.commitMemory ?? commitMemorySnapshot
   const logger = options.logger ?? consoleLogger
   const vectorEmbedFn = options.vectorEmbedFn ?? embed
+  const backoff = options.backoff ?? createDreamingBackoff({ models: () => '' })
 
-  return {
+  const subagent = {
     systemPrompt: DREAMING_SYSTEM_PROMPT,
     profile: 'deep',
     tools: [readTool, writeTool, lsTool],
@@ -1688,6 +1691,7 @@ export function createDreamingSubagent(options: CreateDreamingSubagentOptions = 
 
       if (snapshots.undreamed.length === 0) {
         logger.info('[dreaming] no undreamed fragments since last run; skipping')
+        backoff.runFinished()
         return
       }
 
@@ -1809,6 +1813,7 @@ export function createDreamingSubagent(options: CreateDreamingSubagentOptions = 
 
       const advanced = advanceDreamedIds(state, batch)
       await saveDreamingState(ctx.payload.agentDir, advanced)
+      backoff.runFinished()
       logger.info(`[dreaming] dreamed-ids advanced days=${batch.length}`)
 
       if (revertedCitationViolation) return
@@ -1838,6 +1843,20 @@ export function createDreamingSubagent(options: CreateDreamingSubagentOptions = 
         const message = err instanceof Error ? err.message : String(err)
         logger.warn(`[dreaming] commit failed: ${message} elapsed_ms=${Date.now() - start}`)
       }
+    },
+  } satisfies Subagent<DreamingPayload>
+
+  return {
+    ...subagent,
+    handler: async (ctx, runSession) => {
+      const failing = backoff.status()
+      if (failing !== undefined && failing.waitMs > 0) {
+        logger.info(
+          `[dreaming] skipping this fire after ${failing.failures} failed runs; a fire can retry in ${Math.ceil(failing.waitMs / 60_000)}m`,
+        )
+        return
+      }
+      await backoff.attempt(() => subagent.handler(ctx, runSession))
     },
   }
 }

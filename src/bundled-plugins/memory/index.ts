@@ -6,7 +6,7 @@ import { CronExpressionParser } from 'cron-parser'
 import { z } from 'zod'
 
 import type { SessionOrigin } from '@/agent/session-origin'
-import { getConfig } from '@/config'
+import { getConfig, resolveProfile } from '@/config'
 import {
   buildPluginCronGlobalId,
   type ChannelMessageUnreadEvent,
@@ -18,6 +18,7 @@ import { formatLocalDate } from '@/shared'
 
 import { createAmbientQueue } from './ambient-queue'
 import { createDreamingSubagent, type DreamingPayload } from './dreaming'
+import { createDreamingBackoff } from './dreaming-backoff'
 import { createMemoryIngestSubagent, type MemoryIngestPayload } from './ingest'
 import { DEFAULT_INJECTION_BUDGET_BYTES, MIN_INJECTION_BUDGET_BYTES } from './injection-plan'
 import {
@@ -487,6 +488,14 @@ export function createMemoryPlugin(deps: MemoryPluginDeps = defaultDeps) {
           })
         : undefined
 
+      const dreamingBackoff = createDreamingBackoff({
+        models: () => resolveProfile(getConfig().models, 'deep').refs.join(','),
+        onStreak: ({ failures, error }) =>
+          ctx.logger.error(
+            `[dreaming] ${failures} runs in a row failed, so new memories are not being consolidated; retrying less often. last error: ${error}`,
+          ),
+      })
+
       return {
         subagents: {
           ...(ambientQueue
@@ -505,6 +514,7 @@ export function createMemoryPlugin(deps: MemoryPluginDeps = defaultDeps) {
           }),
           dreaming: createDreamingSubagent({
             logger: subagentLogger,
+            backoff: dreamingBackoff,
           }),
         },
         tools: {
