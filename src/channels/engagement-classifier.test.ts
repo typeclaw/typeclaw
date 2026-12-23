@@ -32,8 +32,12 @@ function result(over: Partial<ClassifierResult>): ClassifierResult {
   } as ClassifierResult
 }
 
-function shouldAct(probability: number): ClassifierResult {
-  return result({ answers: { shouldAct: { type: 'bool', probability } } })
+function shouldAct(...probabilities: number[]): ClassifierResult {
+  return result({
+    answers: Object.fromEntries(
+      probabilities.map((probability, i) => [`shouldAct${i}`, { type: 'bool', probability }]),
+    ),
+  })
 }
 
 type Call = { provider: string; id: string; context: ClassifierContext; signal: AbortSignal | undefined }
@@ -126,7 +130,8 @@ describe('buildEngagementClassifierContext', () => {
     expect(state.newMessages[0]!.text).toBe('m2')
     expect([...state.newMessages.at(-1)!.text].length).toBeLessThanOrEqual(801)
     expect(Object.keys(state.newMessages[0]!)).toEqual(['name', 'text'])
-    expect(built.questions.shouldAct?.type).toBe('bool')
+    expect(Object.keys(built.questions)).toHaveLength(10)
+    expect(Object.values(built.questions).every((q) => q.type === 'bool')).toBe(true)
   })
 })
 
@@ -163,9 +168,32 @@ describe('createEngagementClassifier', () => {
     const verdict = await classifierWith(ENABLED, runtime, timer).classify(undefined, context)
 
     // then
-    expect(verdict).toEqual({ kind: 'score', probability: 0.83, ref: 'openai/gpt-6-luna' })
+    expect(verdict).toEqual({ kind: 'score', probabilities: [0.83], ref: 'openai/gpt-6-luna' })
     expect(calls).toHaveLength(1)
     expect(timer.delays).toEqual([CLASSIFIER_DEADLINE_MS])
+  })
+
+  test('returns one probability per new message and rejects a partial answer as malformed', async () => {
+    // given
+    const burst = buildEngagementClassifierContext({
+      agentName: 'tracker',
+      aliases: [],
+      conversation: [],
+      newMessages: [
+        { name: 'peer-bot', text: 'deploy finished' },
+        { name: 'Bob', text: '저는 로그인 오류 수정 진행 중이에요' },
+      ],
+    })
+    const full = fakeRuntime({ [LUNA]: shouldAct(0.1, 0.9) })
+    const partial = fakeRuntime({ [LUNA]: shouldAct(0.9) })
+
+    // when
+    const verdict = await classifierWith(ENABLED, full.runtime).classify(undefined, burst)
+    const partialVerdict = await classifierWith(ENABLED, partial.runtime).classify(undefined, burst)
+
+    // then
+    expect(verdict).toEqual({ kind: 'score', probabilities: [0.1, 0.9], ref: LUNA })
+    expect(partialVerdict).toMatchObject({ kind: 'failure', reason: 'malformed' })
   })
 
   test('falls through the chain on an error result or a missing model', async () => {
@@ -177,7 +205,7 @@ describe('createEngagementClassifier', () => {
     })
     expect(await classifierWith(chain, errored.runtime).classify(undefined, context)).toEqual({
       kind: 'score',
-      probability: 0.2,
+      probabilities: [0.2],
       ref: JEV,
     })
     expect(errored.calls.map((c) => `${c.provider}/${c.id}`)).toEqual([LUNA, JEV])
@@ -185,7 +213,7 @@ describe('createEngagementClassifier', () => {
     const missing = fakeRuntime({ [LUNA]: 'missing', [JEV]: shouldAct(0.9) })
     expect(await classifierWith(chain, missing.runtime).classify(undefined, context)).toEqual({
       kind: 'score',
-      probability: 0.9,
+      probabilities: [0.9],
       ref: JEV,
     })
     expect(missing.calls.map((c) => `${c.provider}/${c.id}`)).toEqual([JEV])

@@ -294,6 +294,7 @@ export function dumpTurnPromptWithBreakdown(kind: OriginKind): DumpResult {
       replyToBotMessageId: '<PLACEHOLDER-prior-bot-message-id>',
       isDm: false,
       receivedAt: PLACEHOLDER_NOW.getTime(),
+      arrival: 1,
       ts: PLACEHOLDER_NOW.getTime(),
     },
   ]

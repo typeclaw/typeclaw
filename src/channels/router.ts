@@ -862,6 +862,8 @@ type QueuedInbound = {
   dmWorkspace?: InboundMessage['dmWorkspace']
   typingThread?: string
   receivedAt: number
+  // Router-local arrival sequence; breaks platform-timestamp ties in the prompt.
+  arrival: number
   // Original platform timestamp (Slack/Discord), in ms since epoch. Used
   // by composeTurnPrompt to render an ISO 8601 prefix on each line so the
   // model sees when each message was actually posted, not when the router
@@ -899,6 +901,8 @@ type ObservedInbound = {
   authorName: string
   authorIsBot: boolean
   receivedAt: number
+  // Set for live observations only; prefetched history has none and sorts first.
+  arrival?: number
   ts: number
   // Distinguishes scrollback that was bulk-loaded at session cold-start
   // (`prefetch`) from messages that actually arrived in the channel after
@@ -2400,6 +2404,9 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
   const onRestart = options.onRestart
   const newestRunningChildSubagentStartedAt = options.newestRunningChildSubagentStartedAt ?? (() => null)
   const liveSessions = new Map<string, LiveSession>()
+  // Monotonic, unlike receivedAt: same-millisecond arrivals still get distinct
+  // values, so the prompt keeps their order across an observed/engaged split.
+  let arrivals = 0
   // Keyed by conversation (thread ignored): a reply may land in a thread under
   // the agent's root post.
   const outreachOrigins = new Map<string, OutreachOrigin[]>()
@@ -7379,9 +7386,13 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
       abort.signal,
     )
     const detail =
-      ` p=${verdict.kind === 'score' ? verdict.probability.toFixed(2) : '-'}` + ` ref=${verdict.ref ?? '-'}`
+      ` p=${verdict.kind === 'score' ? verdict.probabilities.map((p) => p.toFixed(2)).join(',') : '-'}` +
+      ` ref=${verdict.ref ?? '-'}`
     if (verdict.kind === 'failure') return log('observed', verdict.reason, detail)
-    if (verdict.probability < CLASSIFIER_ENGAGE_THRESHOLD) return log('observed', 'threshold', detail)
+    // Only the messages judged actionable become the request; the rest of the
+    // burst stays observed context for that turn.
+    const actionable = batch.filter((_, i) => verdict.probabilities[i]! >= CLASSIFIER_ENGAGE_THRESHOLD)
+    if (actionable.length === 0) return log('observed', 'threshold', detail)
 
     // A late verdict must not act once anything else claimed the room.
     const stale =
@@ -7393,13 +7404,18 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
       !classifier.enabledFor(origin)
     const upgraded = stale
       ? []
-      : batch.filter((p) => live.contextBuffer.some((i) => i.externalMessageId === p.event.externalMessageId))
+      : actionable.filter((p) => live.contextBuffer.some((i) => i.externalMessageId === p.event.externalMessageId))
     if (upgraded.length === 0) return log('observed', 'stale', detail)
     // Leave contextBuffer before any await, so a drain starting meanwhile
     // cannot show these messages both as observed context and as the request.
-    const upgradedIds = new Set<string | undefined>(upgraded.map((p) => p.event.externalMessageId))
+    // Each keeps its observed arrival, so the prompt still orders it among the
+    // rest of the burst when platform timestamps tie.
+    const arrivalOf = new Map<string | undefined, number | undefined>()
     for (let i = live.contextBuffer.length - 1; i >= 0; i--) {
-      if (upgradedIds.has(live.contextBuffer[i]!.externalMessageId)) live.contextBuffer.splice(i, 1)
+      const item = live.contextBuffer[i]!
+      if (!upgraded.some((p) => p.event.externalMessageId === item.externalMessageId)) continue
+      arrivalOf.set(item.externalMessageId, item.arrival)
+      live.contextBuffer.splice(i, 1)
     }
     log('upgrade', 'match', detail)
     for (const p of upgraded) {
@@ -7412,6 +7428,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
           accountIdentity: p.accountIdentity,
           synthetic: false,
           wake: 'classifier',
+          arrival: arrivalOf.get(p.event.externalMessageId),
           effectiveHumans: p.effectiveHumans,
           authorRecentlyHere: p.authorRecentlyHere,
           cancelled: abort.signal,
@@ -7839,6 +7856,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     accountIdentity: string | undefined
     synthetic: boolean
     wake: 'engage' | 'pattern' | 'classifier'
+    arrival?: number
     effectiveHumans: number
     authorRecentlyHere: boolean
     onAdmitted?: () => Promise<void>
@@ -7905,6 +7923,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
         admission.inputId,
         outreach,
         wake,
+        args.arrival,
       )
 
       // Start showing "typing..." the moment we know we're going to engage,
@@ -8043,6 +8062,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
       authorName: event.authorName,
       authorIsBot: event.authorIsBot,
       receivedAt: now(),
+      arrival: ++arrivals,
       ts: event.ts,
       source: 'observed',
     })
@@ -8087,6 +8107,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     inputId: string,
     outreach?: OutreachOrigin | null,
     wake: 'engage' | 'pattern' | 'classifier' = 'engage',
+    arrival = ++arrivals,
   ): void => {
     clearQueuedEngageReactions(live)
     live.promptQueue.push({
@@ -8118,6 +8139,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
       ...(event.handoff === true ? { handoff: true as const } : {}),
       ...(event.room ? { room: event.room } : {}),
       receivedAt: now(),
+      arrival,
       ts: event.ts,
     })
     if (event.githubReviewRound !== undefined) {
@@ -12276,7 +12298,10 @@ export function composeTurnPrompt(
 // Unknown-time rows (the parent-channel boundary, elision markers) stay where
 // they arrived and split the sort into segments, so nothing crosses them: a
 // thread message never lands above the boundary that says the thread starts
-// below. The sort is stable, so ties keep arrival order.
+// below. Ties fall back to arrival order across observed and waking rows,
+// with prefetched history first: platforms with one-second timestamps
+// (Telegram) tie often, and a classifier upgrade can wake an earlier message
+// of a burst while later ones stay observed.
 function renderConversation(
   observed: readonly ObservedInbound[],
   batch: readonly QueuedInbound[],
@@ -12287,12 +12312,14 @@ function renderConversation(
   const rows = [
     ...observed.map((o) => ({
       ts: o.ts,
+      arrival: o.arrival ?? 0,
       line: formatInboundPromptLines(o, adapter, {
         maxTextChars: o === referent ? undefined : OBSERVED_MESSAGE_MAX_CHARS,
       }),
     })),
     ...batch.map((b) => ({
       ts: b.ts,
+      arrival: b.arrival,
       line: formatInboundPromptLines(b, adapter, {
         addressed: b.isDm || b.isBotMention || b.replyToBotMessageId !== null || matchesAnyAlias(b.text, selfAliases),
       }),
@@ -12301,7 +12328,7 @@ function renderConversation(
   const lines: string[] = []
   let segment: typeof rows = []
   const flush = (): void => {
-    lines.push(...segment.sort((a, b) => a.ts - b.ts).map((r) => r.line))
+    lines.push(...segment.sort((a, b) => a.ts - b.ts || a.arrival - b.arrival).map((r) => r.line))
     segment = []
   }
   for (const row of rows) {
