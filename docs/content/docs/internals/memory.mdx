@@ -135,6 +135,12 @@ If the revert itself fails (disk full, `EACCES`), `memory/topics` is in an unkno
 
 A run that ends before this check (a provider failure, or a reference whose content changed) also restores the pre-run shards, so the next run never starts from unchecked edits. Its fragments stay undreamed and are retried. References are compared without `lastAccessed` and `accessCount`, because a memory lookup in any session updates those while a run is in flight.
 
+## Failing runs back off
+
+A run that does not advance dreamed-ids leaves its fragments for the next fire, so a lasting cause (a model the account cannot use, an empty balance) would repeat the failure on every fire. `dreaming-backoff.ts` counts failed runs in a row, where any run that ends without advancing dreamed-ids has failed: the first retry is the next cron fire, then the wait grows to 1, 2, 4 and at most 6 hours. A fire inside the wait logs one line and starts no session; the first scheduled fire after it retries. No fragment is lost. A finished run, a change to the models behind the `deep` profile (`typeclaw reload`), or a restart clears the count. A billing or credential fix is not detected, so restart the agent to let the next fire retry.
+
+Operators see it in two places, never in a channel. The third failed run in a row logs one `[dreaming]` error with its cause. `typeclaw doctor` has a `dreaming-current` check that warns when the oldest eligible fragment (one small enough to inline) is over 24 hours old and at least one scheduled fire has passed since it was written. It reads the streams, not the count, so it survives restarts and reports a stall whatever the cause.
+
 ## Fragment GC is gated on a fresh citation judgment
 
 `compactDailyStreams` rewrites the touched stream files (atomic tmp+rename) under two GC rules:
