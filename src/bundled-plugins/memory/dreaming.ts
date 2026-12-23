@@ -36,7 +36,7 @@ import {
 import { listShardSlugs, loadAllShards, loadShard, type TopicShard } from './load-shards'
 import { formatMemorySnapshot } from './memory-snapshot'
 import { referencesDir, streamFilePath, streamsDir, topicShardPath, topicsDir } from './paths'
-import { renderReference } from './references/frontmatter'
+import { renderReference, withoutAccessFields } from './references/frontmatter'
 import { loadAllReferences, type Reference } from './references/load-references'
 import { captureShardSnapshot, restoreShardSnapshot } from './shard-snapshot'
 import type { FragmentEvent, StreamEvent } from './stream-events'
@@ -616,9 +616,18 @@ async function captureReferenceSnapshot(agentDir: string): Promise<Map<string, R
     if (!name.endsWith('.md')) continue
     const slug = basename(name, '.md')
     const bytes = await readFile(join(referencesDir(agentDir), name))
-    snapshot.set(slug, { bytes, hash: createHash('sha256').update(bytes).digest('hex') })
+    snapshot.set(slug, { bytes, hash: referenceContentHash(bytes) })
   }
   return snapshot
+}
+
+// Any session's memory lookup bumps a reference's access fields
+// (bumpReferenceAccess), also while a dreaming run is in flight. Hash every
+// other byte, so only a content change counts as a modification.
+function referenceContentHash(bytes: Buffer): string {
+  return createHash('sha256')
+    .update(withoutAccessFields(bytes.toString('latin1')), 'latin1')
+    .digest('hex')
 }
 
 async function restoreChangedReferences(
@@ -640,6 +649,25 @@ async function restoreChangedReferences(
     )
   }
   return restored
+}
+
+// A run that ends before the citation-superset check leaves shard edits nobody
+// verified, and the next run would take them as its baseline.
+async function discardUncheckedShardEdits(
+  agentDir: string,
+  before: Map<string, Buffer>,
+  logger: DreamingLogger,
+): Promise<void> {
+  const dir = topicsDir(agentDir)
+  try {
+    if (shardSnapshotsEqual(before, await captureShardSnapshot(dir))) return
+    await restoreShardSnapshot(before, dir)
+    logger.warn('[dreaming] run ended before its edits were checked; reverted memory/topics')
+  } catch (err) {
+    logger.error(
+      `[dreaming] could not revert unchecked memory/topics edits: ${err instanceof Error ? err.message : String(err)}. Recover with: git checkout -- memory/topics && typeclaw restart`,
+    )
+  }
 }
 
 function mergeCitationIndex(target: Map<string, Set<string>>, source: ReadonlyMap<string, ReadonlySet<string>>): void {
@@ -1691,6 +1719,7 @@ export function createDreamingSubagent(options: CreateDreamingSubagentOptions = 
       )
 
       let providerFailure: Error | undefined
+      let restoredReferences: boolean
       try {
         await runSession({
           userPrompt: buildInitialPrompt(ctx.payload, batch, strengths, relatedSlugs, overBudget, overBudgetSkills),
@@ -1699,15 +1728,27 @@ export function createDreamingSubagent(options: CreateDreamingSubagentOptions = 
           },
         })
         if (providerFailure !== undefined) throw providerFailure
+        restoredReferences = await restoreChangedReferences(ctx.payload.agentDir, referenceSnapshotBefore, logger)
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err)
         logger.warn(`[dreaming] run threw: ${message} elapsed_ms=${Date.now() - start}`)
+        await discardUncheckedShardEdits(ctx.payload.agentDir, snapshotBefore, logger)
+        await restoreChangedReferences(ctx.payload.agentDir, referenceSnapshotBefore, logger).catch(
+          (restoreErr: unknown) => {
+            logger.error(
+              `[dreaming] could not restore references: ${restoreErr instanceof Error ? restoreErr.message : String(restoreErr)}`,
+            )
+          },
+        )
         throw err
       }
 
+      if (restoredReferences) {
+        await discardUncheckedShardEdits(ctx.payload.agentDir, snapshotBefore, logger)
+        return
+      }
+
       const snapshotAfter = await captureShardSnapshot(topicsDir(ctx.payload.agentDir))
-      const restoredReferences = await restoreChangedReferences(ctx.payload.agentDir, referenceSnapshotBefore, logger)
-      if (restoredReferences) return
       let shardsRewrittenThisRun = !shardSnapshotsEqual(snapshotBefore, snapshotAfter)
       let revertedCitationViolation = false
 

@@ -20,6 +20,7 @@ import {
 import { addDreamedIds, DREAMING_STATE_FILE, emptyState, getDreamedIds, loadDreamingState } from './dreaming-state'
 import { parseShard, renderShard, type ShardKind } from './frontmatter'
 import { parseReference, renderReference, type ReferenceFrontmatter } from './references/frontmatter'
+import { bumpReferenceAccess } from './references/load-references'
 import { EMBEDDING_MODEL_ID } from './vector/embedder'
 import type { EmbedFn } from './vector/hybrid'
 import { referencePassages } from './vector/passages'
@@ -616,6 +617,96 @@ describe('dreaming subagent (compaction wiring)', () => {
     expect(warnings).toContain(
       '[dreaming] reference content modified: ref-a — restored original bytes and aborted the dreaming commit to preserve the verbatim invariant',
     )
+  })
+
+  test('commits a run during which another session looked up a reference, and keeps the new access count', async () => {
+    await writeFile(streamFile('2026-04-27'), fragmentLine('tick'))
+    await writeReference('ref-a', referenceText())
+    const commits: string[] = []
+
+    await invokeDreaming(agentDir, {
+      runSession: async () => bumpReferenceAccess(agentDir, ['ref-a']),
+      commitMemory: async (cwd) => {
+        commits.push(cwd)
+      },
+    })
+
+    expect(commits).toEqual([agentDir])
+    expect((await loadDreamingState(agentDir)).dreamedThrough['2026-04-27']?.dreamedIds).toEqual(['f-tick'])
+    expect(parseReference(await readFile(referenceFile('ref-a'), 'utf8')).frontmatter.accessCount).toBe(1)
+  })
+
+  test('still rejects a rewritten reference body when the access count changed too', async () => {
+    await writeFile(streamFile('2026-04-27'), fragmentLine('tick'))
+    const original = referenceText()
+    await writeReference('ref-a', original)
+    const commits: string[] = []
+
+    await invokeDreaming(agentDir, {
+      runSession: async () => writeReference('ref-a', referenceText({ accessCount: 1 }, 'rewritten body')),
+      commitMemory: async (cwd) => {
+        commits.push(cwd)
+      },
+    })
+
+    expect(commits).toEqual([])
+    expect(await readFile(referenceFile('ref-a'), 'utf8')).toBe(original)
+  })
+
+  test('tells a lookup on a CRLF reference from a newline rewrite of its body', async () => {
+    const original = referenceText({}, 'line one\nline two\n').replaceAll('\n', '\r\n')
+    const commits: string[] = []
+    const commitMemory = async (cwd: string) => void commits.push(cwd)
+    await writeFile(streamFile('2026-04-27'), fragmentLine('tick'))
+    await writeReference('ref-a', original)
+
+    await invokeDreaming(agentDir, {
+      runSession: async () => writeReference('ref-a', original.replace('line one\r\n', 'line one\n')),
+      commitMemory,
+    })
+    expect(commits).toEqual([])
+    expect(await readFile(referenceFile('ref-a'), 'utf8')).toBe(original)
+
+    await invokeDreaming(agentDir, { runSession: async () => bumpReferenceAccess(agentDir, ['ref-a']), commitMemory })
+    expect(commits).toEqual([agentDir])
+    expect(await readFile(referenceFile('ref-a'), 'utf8')).toEndWith('line one\r\nline two\r\n')
+  })
+
+  test('drops topic edits even when the changed reference cannot be restored', async () => {
+    await writeFile(streamFile('2026-04-27'), fragmentLine('tick'))
+    await writeReference('ref-a', referenceText())
+    const original = shardText('Kept', 'Conclusion.')
+    await writeTopicShard('kept', original)
+
+    await expect(
+      invokeDreaming(agentDir, {
+        runSession: async () => {
+          await writeTopicShard('kept', 'unchecked edit')
+          await rm(referenceFile('ref-a'))
+          await mkdir(referenceFile('ref-a'))
+        },
+      }),
+    ).rejects.toThrow('EISDIR')
+
+    expect(await readFile(topicShard('kept'), 'utf8')).toBe(original)
+  })
+
+  test('drops topic edits when a rewritten reference rejects the run', async () => {
+    await writeFile(streamFile('2026-04-27'), fragmentLine('tick'))
+    await writeReference('ref-a', referenceText())
+    const original = shardText('Kept', 'Conclusion.')
+    await writeTopicShard('kept', original)
+
+    await invokeDreaming(agentDir, {
+      runSession: async () => {
+        await writeTopicShard('kept', 'unchecked edit')
+        await writeTopicShard('added', 'unchecked shard')
+        await writeReference('ref-a', referenceText({}, 'rewritten body'))
+      },
+    })
+
+    expect(await readFile(topicShard('kept'), 'utf8')).toBe(original)
+    expect(existsSync(topicShard('added'))).toBe(false)
   })
 
   test('demotes stale episode references before deleting them and removes chunks from reference passages', async () => {
@@ -1622,6 +1713,29 @@ describe('dreaming subagent (orchestration)', () => {
     ).rejects.toThrow('context length exceeded')
 
     expect((await loadDreamingState(agentDir)).dreamedThrough['2026-04-27']).toBeUndefined()
+  })
+
+  test('undoes topic and reference edits when the run fails partway', async () => {
+    await writeFile(streamFile('2026-04-27'), fragmentLine('pending'))
+    const shard = shardText('Kept', 'Conclusion.')
+    const reference = referenceText()
+    await writeTopicShard('kept', shard)
+    await writeReference('ref-a', reference)
+
+    await expect(
+      invokeDreaming(agentDir, {
+        runSession: async (override) => {
+          await writeTopicShard('kept', 'unchecked edit')
+          await writeTopicShard('added', 'unchecked shard')
+          await writeReference('ref-a', referenceText({}, 'rewritten body'))
+          override?.onProviderFailure?.(new Error('connection lost'))
+        },
+      }),
+    ).rejects.toThrow('connection lost')
+
+    expect(await readFile(topicShard('kept'), 'utf8')).toBe(shard)
+    expect(existsSync(topicShard('added'))).toBe(false)
+    expect(await readFile(referenceFile('ref-a'), 'utf8')).toBe(reference)
   })
 
   test('marks inlined fragments as data rather than instructions', async () => {
