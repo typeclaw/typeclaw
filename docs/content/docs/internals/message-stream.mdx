@@ -159,7 +159,7 @@ so diagnostics do not confuse unfinished cleanup with a completed close.
 
 ## Cron split (celery-style)
 
-`src/cron/scheduler.ts` is a pure clock — computes next-fire and invokes `onFire(job)`. Knows nothing about execution. `src/cron/consumer.ts` subscribes, dispatches, and coalesces by jobId. Long-running jobs no longer block scheduler ticks; overlapping fires are dropped by the consumer with a warning.
+`src/cron/scheduler.ts` is a pure clock — computes next-fire and invokes `onFire(job)`. Knows nothing about execution. `src/cron/consumer.ts` subscribes, dispatches, and coalesces by jobId. Long-running jobs no longer block scheduler ticks; overlapping fires are dropped by the consumer with a warning. Its `run ended` log line reports `outcome=success` or `outcome=failed`, except for a `subagent` job, which reports `outcome=dispatched`: it confirms that the `new-session` message was published, not that the run finished. The subagent consumer logs failures and timeouts on its own `[subagent]` lines; a run that succeeds may log nothing.
 
 ## `stream_snapshot` agent tool
 

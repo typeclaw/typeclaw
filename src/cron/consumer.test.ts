@@ -684,11 +684,12 @@ describe('createCronConsumer', () => {
       const target = msg.target as { kind: 'new-session'; subagent: string }
       newSessionMessages.push({ subagent: target.subagent, payload: msg.payload })
     })
+    const info: string[] = []
     const consumer = createCronConsumer({
       stream,
       cwd: root,
       createSessionForCron: factory.createSessionForCron,
-      logger: silentLogger,
+      logger: { ...silentLogger, info: (message) => info.push(message) },
     })
     consumer.start()
 
@@ -708,6 +709,7 @@ describe('createCronConsumer', () => {
     // then
     expect(newSessionMessages).toEqual([{ subagent: 'dreaming', payload: { agentDir: '/some/path' } }])
     expect(factory.callsByJob.size).toBe(0)
+    expect(info.at(-1)).toContain('outcome=dispatched')
 
     consumer.stop()
   })

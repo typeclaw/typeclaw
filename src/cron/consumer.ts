@@ -218,7 +218,8 @@ export function createCronConsumer({
         const fireId = msg.id
         inFlight.set(job.id, { fireId, activeSince: intervalNow() })
         let runStartedAt: number | undefined
-        let outcome: 'success' | 'failed' = 'success'
+        // A subagent job is only handed over here; its failures are logged on `[subagent]` lines.
+        let outcome: 'success' | 'failed' | 'dispatched' = 'success'
         try {
           if (job.count !== undefined && countStore !== undefined) {
             if (countStore.get(job.id, job) >= job.count) {
@@ -251,6 +252,7 @@ export function createCronConsumer({
               now,
             })
             if (!ok) outcome = 'failed'
+            else if (job.subagent !== undefined) outcome = 'dispatched'
           } else if (job.kind === 'exec') {
             await runExec(job, cwd, fireId, execEnv, logger)
           } else {
