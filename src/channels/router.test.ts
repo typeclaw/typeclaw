@@ -20472,6 +20472,69 @@ describe('ChannelRouter continuation willingness reaction', () => {
     expect(removed).toEqual([TARGET_REF])
   })
 
+  // Runs a turn that replies with a promise, skips, then ends on closing prose.
+  // `events` lists delivered texts and hourglass removals in order.
+  async function skipAfterPromise(child: { startedAt: number | null }) {
+    const dir = await tempDir()
+    const { router, sessions } = makeRouter(dir, { newestRunningChildSubagentStartedAt: () => child.startedAt })
+    const events: string[] = []
+    router.setTypingCapability('discord-bot', true)
+    router.registerOutbound('discord-bot', async (msg) => {
+      events.push(msg.text ?? '')
+      return { ok: true, reactionRef: TARGET_REF }
+    })
+    router.registerPrepareOwnReaction('discord-bot', async (req) => ({
+      accountIdentity: 'test-account',
+      target: req.reactionRef,
+      emoji: req.emoji,
+    }))
+    let added = false
+    router.registerReaction('discord-bot', async () => {
+      added = true
+      return { ok: true, reactionRef: INSTANCE_REF }
+    })
+    router.registerRemoveOwnReaction('discord-bot', async () => {
+      events.push('hourglass removed')
+      return { ok: true }
+    })
+
+    await router.route(inbound({ text: 'please check' }))
+    sessions[0]!.onPrompt = async () => {
+      if (child.startedAt !== null) child.startedAt = Date.now()
+      await router.send({ adapter: 'discord-bot', workspace: 'g1', chat: 'c1', text: WILLINGNESS_REPLY })
+      await waitFor(() => added)
+      await router.markTurnSkipped({ parentSessionId: 'ses_fake_1', reason: 'nothing more to add' })
+      sessions[0]!.setAssistantText('That is all for now.')
+    }
+    await router.__testing!.flushDebounce(KEY)
+    return { router, sessions, events }
+  }
+
+  test('retires the hourglass when the model skips after its promise', async () => {
+    const { events } = await skipAfterPromise({ startedAt: null })
+
+    await waitFor(() => events.length === 2)
+    expect(events).toEqual([WILLINGNESS_REPLY, 'hourglass removed'])
+  })
+
+  test('keeps the hourglass after a skip until the running background child delivers', async () => {
+    const child: { startedAt: number | null } = { startedAt: 0 }
+    const { router, sessions, events } = await skipAfterPromise(child)
+
+    // when the child finishes and a later turn delivers its result
+    child.startedAt = null
+    const result = 'The block came from a missing permission.'
+    await router.route(inbound({ text: 'any news?' }))
+    sessions[0]!.onPrompt = async () => {
+      await router.send({ adapter: 'discord-bot', workspace: 'g1', chat: 'c1', text: result })
+    }
+    await router.__testing!.flushDebounce(KEY)
+
+    // then the hourglass goes only after the result landed
+    await waitFor(() => events.length === 3)
+    expect(events).toEqual([WILLINGNESS_REPLY, result, 'hourglass removed'])
+  })
+
   test('does not react when the send result omits a reaction target ref', async () => {
     const dir = await tempDir()
     const { router, sessions } = makeRouter(dir)

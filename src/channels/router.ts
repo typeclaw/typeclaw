@@ -9597,6 +9597,11 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
       // anything after it is closing narration, not a dropped conclusion.
       if (live.skipAfterSendTurn === live.turnSeq) {
         logger.info(`[channels] ${live.keyId} post_send_recovery_suppressed cause=skip_after_send`)
+        // Nothing more is coming, so a waiting mark on the reply would stay forever.
+        // A running child or queued continuation still owes output and clears it later.
+        if (!hasOrdinaryContinuation(live) && !isAwaitingBackgroundChild(live, 'skip_after_send', -Infinity)) {
+          void dropContinuationReactions(live)
+        }
         return
       }
       const terminalReplyCompletedThisTurn = live.lastTerminalReplyCompletion?.turnSeq === live.turnSeq
