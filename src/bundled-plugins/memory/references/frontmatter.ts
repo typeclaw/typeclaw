@@ -52,6 +52,29 @@ export function renderReference(frontmatter: ReferenceFrontmatter, body: string)
   return lines.join('\n')
 }
 
+const FRONTMATTER_BLOCK = /^(---\r?\n)((?:[^\n]*\n)*?)(?=---)/
+const ACCESS_FIELD_LINE = /^\s*(?:lastAccessed|accessCount)\s*:/
+
+// A lookup may change a reference's access fields and nothing else, so both
+// functions work on the raw text: parsing and rendering normalizes newlines.
+export function withoutAccessFields(raw: string): string {
+  return raw.replace(FRONTMATTER_BLOCK, (_match, open: string, block: string) => open + dropAccessLines(block))
+}
+
+export function withAccessFields(raw: string, lastAccessed: string, accessCount: number): string {
+  return raw.replace(FRONTMATTER_BLOCK, (_match, open: string, block: string) => {
+    const newline = open.slice('---'.length)
+    return `${open}${dropAccessLines(block)}lastAccessed: ${lastAccessed}${newline}accessCount: ${accessCount}${newline}`
+  })
+}
+
+function dropAccessLines(block: string): string {
+  return block
+    .split(/(?<=\n)/)
+    .filter((line) => !ACCESS_FIELD_LINE.test(line))
+    .join('')
+}
+
 function parseFrontmatterBlock(text: string): ReferenceFrontmatter {
   const lines = text.split('\n')
   const values: Record<string, unknown> = {}

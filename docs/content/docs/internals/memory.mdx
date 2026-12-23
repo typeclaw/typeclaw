@@ -133,6 +133,8 @@ This is the safety net that makes the loop trustworthy. After the LLM rewrites s
 
 If the revert itself fails (disk full, `EACCES`), `memory/topics` is in an unknown state: the run does not advance dreamed-ids, does not compact, and does not commit. Recovery is `git checkout -- memory/topics && typeclaw restart`.
 
+A run that ends before this check (a provider failure, or a reference whose content changed) also restores the pre-run shards, so the next run never starts from unchecked edits. Its fragments stay undreamed and are retried. References are compared without `lastAccessed` and `accessCount`, because a memory lookup in any session updates those while a run is in flight.
+
 ## Fragment GC is gated on a fresh citation judgment
 
 `compactDailyStreams` rewrites the touched stream files (atomic tmp+rename) under two GC rules:

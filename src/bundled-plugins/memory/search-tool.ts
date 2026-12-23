@@ -1,5 +1,4 @@
 import { existsSync } from 'node:fs'
-import { writeFile } from 'node:fs/promises'
 
 import { z } from 'zod'
 
@@ -13,7 +12,6 @@ import {
   type ProvenanceChild,
 } from './provenance-index'
 import { sanitizeProvenanceName } from './provenance-sanitize'
-import { renderReference } from './references/frontmatter'
 import { bumpReferenceAccess, loadAllReferences, loadReference, type Reference } from './references/load-references'
 import { vectorDbPath } from './search-command'
 import { hydrateHybridMatches } from './search-tool-hybrid'
@@ -133,11 +131,7 @@ export function createMemorySearchTool(embedFn?: EmbedFn) {
             const matches = (await hydrateHybridMatches(ctx.agentDir, hits, full)).filter(
               (match) => match.source !== 'reference' || referenceDateAllowed(match.created, dateFilter),
             )
-            await bumpReferenceAccess(
-              ctx.agentDir,
-              matches.flatMap((match) => (match.source === 'reference' ? [match.slug] : [])),
-              { logger: ctx.logger },
-            )
+            await bumpReturnedReferences(ctx.agentDir, matches, ctx.logger)
             return resultToToolResult({ matches })
           } catch (err) {
             fallbackReason = err instanceof Error ? err.message : String(err)
@@ -201,7 +195,7 @@ export function createMemorySearchTool(embedFn?: EmbedFn) {
         const fallback = tokenFallback(query!, asRegex, scopedShards, roomFilteredDays, references, searchOptions)
         if (fallback !== null) result = fallback
       }
-      if ('matches' in result) await bumpReturnedReferences(allReferences, result.matches)
+      if ('matches' in result) await bumpReturnedReferences(ctx.agentDir, result.matches, ctx.logger)
       return resultToToolResult(result, fallbackReason)
     },
   })
@@ -254,7 +248,7 @@ async function lookupTopic(
     // A reference reached via topic-slug lookup is a real access — record it so
     // it advances accessCount/lastAccessed the same as a query hit, otherwise the
     // injected-slug use case this fallback unlocks would still decay as unused.
-    await bumpReturnedReferences([reference], [match])
+    await bumpReturnedReferences(agentDir, [match], logger)
     return { matches: [match] }
   }
 
@@ -709,26 +703,15 @@ function referenceDateAllowed(createdAt: string, filter: ReferenceDateFilter): b
   return true
 }
 
-async function bumpReturnedReferences(references: Reference[], matches: MemorySearchMatch[]): Promise<void> {
-  const returnedSlugs = new Set(matches.filter((match) => match.source === 'reference').map((match) => match.slug))
-  if (returnedSlugs.size === 0) return
-  await Promise.all(
-    references
-      .filter((reference) => returnedSlugs.has(reference.slug))
-      .map((reference) =>
-        writeFile(
-          reference.path,
-          renderReference(
-            {
-              ...reference.frontmatter,
-              lastAccessed: new Date().toISOString(),
-              accessCount: reference.frontmatter.accessCount + 1,
-            },
-            reference.body,
-          ),
-          'utf8',
-        ),
-      ),
+async function bumpReturnedReferences(
+  agentDir: string,
+  matches: MemorySearchMatch[],
+  logger?: { warn(message: string): void },
+): Promise<void> {
+  await bumpReferenceAccess(
+    agentDir,
+    matches.flatMap((match) => (match.source === 'reference' ? [match.slug] : [])),
+    logger === undefined ? {} : { logger },
   )
 }
 

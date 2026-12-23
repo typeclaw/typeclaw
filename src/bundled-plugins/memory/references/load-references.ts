@@ -1,7 +1,7 @@
 import { readdir, readFile, stat, writeFile } from 'node:fs/promises'
 
 import { referenceFilePath, referencesDir } from '../paths'
-import { parseReference, renderReference, type ReferenceFrontmatter } from './frontmatter'
+import { parseReference, type ReferenceFrontmatter, withAccessFields } from './frontmatter'
 
 export type Reference = {
   path: string
@@ -90,18 +90,10 @@ export async function bumpReferenceAccess(
     unique.map(async (slug) => {
       const reference = await readAndParseReference(referenceFilePath(agentDir, slug), slug, options)
       if (reference === null) return
-      await writeFile(
-        reference.path,
-        renderReference(
-          {
-            ...reference.frontmatter,
-            lastAccessed: new Date().toISOString(),
-            accessCount: reference.frontmatter.accessCount + 1,
-          },
-          reference.body,
-        ),
-        'utf8',
-      )
+      // latin1 maps every byte to itself, so the rest of the file stays as it is.
+      const raw = await readFile(reference.path, 'latin1')
+      const accessCount = reference.frontmatter.accessCount + 1
+      await writeFile(reference.path, withAccessFields(raw, new Date().toISOString(), accessCount), 'latin1')
     }),
   )
 }
