@@ -1290,6 +1290,10 @@ type LiveSession = {
   dmAuthorWorkspace: { authorId: string; workspace: string } | undefined
   // Hint each recently visited conversation only once in this session.
   originHintedKeys: Set<string>
+  // When each author last had a message admitted as an engaged turn here.
+  // Participants also record observed chatter aimed at other people, so only
+  // this map shows the author was talking with the agent in this conversation.
+  engagedAuthorsAt: Map<string, number>
   // Typing-status anchor of the inbound that triggered THIS turn (last item in
   // the drained batch, mirroring `currentTurnReactionRef`). Adapter-opaque ts
   // carried only to the typing path; null when the triggering inbound supplied
@@ -3771,6 +3775,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
             ? { authorId: triggeringAuthorId, workspace: dmWorkspace }
             : undefined,
         originHintedKeys: new Set(),
+        engagedAuthorsAt: new Map(),
         currentTurnTypingThread: null,
         dirtyTypingThreads: new Set(),
         currentTurnEngageReactions: [],
@@ -7909,6 +7914,8 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
 
       updateLoopGuard(live, event)
 
+      // A delegated note is not evidence that its author talked with the agent here.
+      if (!synthetic) live.engagedAuthorsAt.set(event.authorId, now())
       const participantNote = !synthetic && !authorRecentlyHere ? takeConversationOriginNote(live, event) : undefined
       // Selected even when the participant hint wins, so the reply never
       // inherits an earlier turn's hand-back target.
@@ -11151,12 +11158,10 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     for (const s of liveSessions.values()) {
       if (s === live || s.destroyed || adapterNamespace(s.key.adapter) !== adapterNamespace(event.adapter)) continue
       if (!options.configForAdapter(s.key.adapter)?.enabled) continue
-      if (
-        !s.participants.some(
-          (p) => p.authorId === event.authorId && now() - p.lastMessageAt <= CONVERSATION_ORIGIN_WINDOW_MS,
-        )
-      )
-        continue
+      // Only an engaged turn means the author was talking with the agent there;
+      // an observed message addressed to someone else is not.
+      const engagedAt = s.engagedAuthorsAt.get(event.authorId)
+      if (engagedAt === undefined || now() - engagedAt > CONVERSATION_ORIGIN_WINDOW_MS) continue
       const access = checkHandoffAccess({
         source: {
           ...live,
