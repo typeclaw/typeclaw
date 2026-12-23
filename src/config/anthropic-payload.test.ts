@@ -97,6 +97,20 @@ describe('anthropic messages payload', () => {
     }
   })
 
+  // These refs have no curated record, so their request shape comes from pi's
+  // catalog. Losing that match falls back to budget thinking, which they reject.
+  test('sends adaptive thinking for Claude 5.6 refs resolved from the pi catalog', async () => {
+    for (const ref of ['anthropic/claude-sonnet-5-6', 'anthropic/claude-opus-5-6'] as const) {
+      const payload = await buildAnthropicPayload(resolveModel(ref) as Model<'anthropic-messages'>, 0.5)
+      expect(payload.thinking, ref).toMatchObject({
+        type: 'adaptive',
+        block_binding: { prefix_mismatch_behavior: 'drop_block' },
+      })
+      expect(payload, ref).not.toHaveProperty('temperature')
+      expect((payload.tools as Array<Record<string, unknown>>)[0], ref).not.toHaveProperty('strict')
+    }
+  })
+
   test('omits temperature for curated Claude Sonnet 5 with thinking off', async () => {
     const model = resolveModel('anthropic/claude-sonnet-5') as Model<'anthropic-messages'>
     const payload = await buildAnthropicPayload(model, 0.5)

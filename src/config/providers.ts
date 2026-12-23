@@ -134,7 +134,8 @@ export const KNOWN_PROVIDERS = {
       // With `supportsMidConvoEffort` (pi-ai 1.3.0), API-key requests keep a
       // fixed reasoning.effort and carry the thinking level in
       // configuration_update input items, so a mid-session level change keeps
-      // the prompt cache. Sign in with ChatGPT still sends reasoning.effort.
+      // the prompt cache. The Codex records below set it too: that transport pins
+      // reasoning.effort to the session's first level.
       'gpt-6-sol': {
         id: 'gpt-6-sol',
         name: 'GPT-6 Sol',
@@ -235,7 +236,7 @@ export const KNOWN_PROVIDERS = {
       },
     },
     // OpenAI Decisions API, Platform API keys only (not on the ChatGPT
-    // subscription). Record mirrors pi-ai 1.5.2's catalog.
+    // subscription). Record mirrors pi-ai 1.11.0's catalog.
     classifierModels: {
       'gpt-6-luna': {
         type: 'classifier',
@@ -248,9 +249,9 @@ export const KNOWN_PROVIDERS = {
         cost: {
           input: 0.1,
           output: 0,
-          cacheRead: 0,
-          cacheWrite: 0,
-          tiers: [{ inputTokensAbove: 272000, input: 0.2, output: 0, cacheRead: 0, cacheWrite: 0 }],
+          cacheRead: 0.1,
+          cacheWrite: 0.1,
+          tiers: [{ inputTokensAbove: 272000, input: 0.2, output: 0, cacheRead: 0.2, cacheWrite: 0.2 }],
         },
         contextWindow: 922000,
       },
@@ -344,6 +345,7 @@ export const KNOWN_PROVIDERS = {
           supportsAdditionalTools: true,
           supportsToolSearch: true,
           supportsMidConvoSystemMessages: true,
+          supportsMidConvoEffort: true,
         },
       },
       'gpt-6-luna': {
@@ -371,6 +373,7 @@ export const KNOWN_PROVIDERS = {
           supportsAdditionalTools: true,
           supportsToolSearch: true,
           supportsMidConvoSystemMessages: true,
+          supportsMidConvoEffort: true,
         },
       },
       // Terra's Codex context window is pi-ai 1.5.0's catalog value.
@@ -405,6 +408,7 @@ export const KNOWN_PROVIDERS = {
           supportsAdditionalTools: true,
           supportsToolSearch: true,
           supportsMidConvoSystemMessages: true,
+          supportsMidConvoEffort: true,
         },
       },
     },
@@ -1659,7 +1663,7 @@ export const KNOWN_PROVIDERS = {
   },
   // TypeSafe System One. Classifier-only: no chat models, so it never appears
   // in chat pickers and chat profiles reject its refs. Record mirrors pi-ai
-  // 1.5.2's catalog.
+  // 1.11.0's catalog.
   typesafe: {
     id: 'typesafe',
     name: 'TypeSafe',
