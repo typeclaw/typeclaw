@@ -50,6 +50,23 @@ describe('loadAllReferences', () => {
 })
 
 describe('bumpReferenceAccess', () => {
+  test('changes nothing but the access fields, whatever the newlines or missing fields', async () => {
+    const agentDir = await makeAgentDir()
+    await mkdir(referencesDir(agentDir), { recursive: true })
+    const head =
+      '---\r\ntitle: Legacy\r\norigin: external\r\ncreated: 2026-06-01T00:00:00.000Z\r\npinned: true\r\ntags: [a,b]\r\n'
+    const tail = '---\r\nline one\r\nline two\n---\naccessCount: 7\n'
+    await writeFile(referenceFilePath(agentDir, 'legacy'), head + tail)
+
+    await bumpReferenceAccess(agentDir, ['legacy'])
+    await bumpReferenceAccess(agentDir, ['legacy'])
+
+    const text = await readFile(referenceFilePath(agentDir, 'legacy'), 'utf8')
+    expect(text).toStartWith(head)
+    expect(text).toEndWith(tail)
+    expect(parseReference(text).frontmatter.accessCount).toBe(2)
+  })
+
   test('increments accessCount and advances lastAccessed while preserving the body', async () => {
     const agentDir = await makeAgentDir()
     await writeReference(agentDir, 'sql-query', 'SQL query', 'SELECT 1;\n')
