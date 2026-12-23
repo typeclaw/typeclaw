@@ -1625,6 +1625,36 @@ describe('doctor checks', () => {
     expect(existsSync(backupPath)).toBe(false)
   })
 
+  test('dreaming-current: reports the pause of the dreaming subagent the plugin registered', async () => {
+    const { logger } = makeCapturingLogger()
+    const { exports } = await bootMemoryPlugin(agentDir, {}, { logger })
+    const ts = new Date(Date.now() - 2 * 86_400_000).toISOString()
+    await mkdir(join(agentDir, 'memory', 'streams'), { recursive: true })
+    await writeFile(
+      join(agentDir, 'memory', 'streams', `${ts.slice(0, 10)}.jsonl`),
+      `${JSON.stringify({ type: 'fragment', id: 'f-1', ts, source: 'ses_a', entry: 'e', topic: 'topic', body: 'body' })}\n`,
+    )
+    const ctx = { userPrompt: '', agentDir, payload: { agentDir } }
+    for (let run = 0; run < 2; run++) {
+      await expect(
+        exports.subagents!['dreaming']!.handler!(ctx, async () => {
+          throw new Error('model is not supported')
+        }),
+      ).rejects.toThrow('model is not supported')
+    }
+
+    const result = await exports.doctorChecks!['dreaming-current']!.run({
+      pluginName: 'memory',
+      agentDir,
+      config: {},
+      logger,
+    })
+
+    expect(result.status).toBe('warning')
+    expect(result.details?.join('\n')).toContain('model is not supported')
+    expect(result.details?.join('\n')).toContain('paused after 2 failed runs')
+  })
+
   test('vector-index: warns when no index DB exists yet (boot no longer eagerly creates it)', async () => {
     // The append store is opened lazily per write now, so a boot-only agent that
     // never appended has no index DB; the doctor reports the rebuild-on-startup
