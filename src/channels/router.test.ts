@@ -20474,7 +20474,10 @@ describe('ChannelRouter continuation willingness reaction', () => {
 
   // Runs a turn that replies with a promise, skips, then ends on closing prose.
   // `events` lists delivered texts and hourglass removals in order.
-  async function skipAfterPromise(child: { startedAt: number | null }) {
+  async function skipAfterPromise(
+    child: { startedAt: number | null },
+    beforeSkip?: (router: ChannelRouter, session: FakeSession) => Promise<void>,
+  ) {
     const dir = await tempDir()
     const { router, sessions } = makeRouter(dir, { newestRunningChildSubagentStartedAt: () => child.startedAt })
     const events: string[] = []
@@ -20503,6 +20506,7 @@ describe('ChannelRouter continuation willingness reaction', () => {
       if (child.startedAt !== null) child.startedAt = Date.now()
       await router.send({ adapter: 'discord-bot', workspace: 'g1', chat: 'c1', text: WILLINGNESS_REPLY })
       await waitFor(() => added)
+      await beforeSkip?.(router, sessions[0]!)
       await router.markTurnSkipped({ parentSessionId: 'ses_fake_1', reason: 'nothing more to add' })
       sessions[0]!.setAssistantText('That is all for now.')
     }
@@ -20531,6 +20535,21 @@ describe('ChannelRouter continuation willingness reaction', () => {
     await router.__testing!.flushDebounce(KEY)
 
     // then the hourglass goes only after the result landed
+    await waitFor(() => events.length === 3)
+    expect(events).toEqual([WILLINGNESS_REPLY, result, 'hourglass removed'])
+  })
+
+  test('keeps the hourglass after a skip until a queued continuation delivers', async () => {
+    // given a message that arrives during the skipped turn, with no child running
+    const result = 'The block came from a missing permission.'
+    const { events } = await skipAfterPromise({ startedAt: null }, async (router, session) => {
+      await router.route(inbound({ text: 'any news?' }))
+      session.onPrompt = async () => {
+        await router.send({ adapter: 'discord-bot', workspace: 'g1', chat: 'c1', text: result })
+      }
+    })
+
+    // then the hourglass goes only after the queued turn delivers
     await waitFor(() => events.length === 3)
     expect(events).toEqual([WILLINGNESS_REPLY, result, 'hourglass removed'])
   })
