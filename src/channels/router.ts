@@ -1578,6 +1578,15 @@ type LiveSession = {
   // send was attempted. Compared by `turnSeq` so a stale value can't leak across
   // turns.
   skipLockedSendTurn: number | null
+  // Stamped by `markTurnSkipped` with the current `turnSeq` on the reply-first
+  // path (`recorded-after-send`): a channel reply already landed this turn and
+  // the model then called `skip_response`, which tells it "no further message
+  // will be sent". The post-send recovery in `validateChannelTurn` (fresh
+  // post-reply prose delivery, willingness nudges, stranded-toolUse retry) must
+  // honor that, or the model's closing narration is posted as a second copy of
+  // the reply it already sent. Unlike `skippedTurn` it never suppresses the
+  // delivered reply. Compared by `turnSeq` so a stale value can't leak.
+  skipAfterSendTurn: number | null
   // Stamped with the current `turnSeq` by `clearSticky` (called from the
   // `channel_disengage` tool). Read in `send()`'s post-delivery grant block: a
   // successful outbound normally re-grants sticky credit to the turn's authors,
@@ -3828,6 +3837,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
         nextPromptMaxTokens: undefined,
         skippedTurn: null,
         skipLockedSendTurn: null,
+        skipAfterSendTurn: null,
         disengagedTurn: null,
         emptyTurnFallbackTurn: null,
         stagedFallbackCause: null,
@@ -6683,6 +6693,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
             ? live.turnSeq
             : null
         live.skipLockedSendTurn = null
+        live.skipAfterSendTurn = null
         live.emptyTurnFallbackTurn = null
         live.continueReplyTurn = null
         live.policyDeniedToolSendsThisTurn.clear()
@@ -9581,6 +9592,18 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
     // the send is narration the model emitted with/before the reply that already
     // landed — suppress it, as before.
     if (live.successfulChannelSends > successfulSendsBeforePrompt) {
+      // The model sent its reply, then explicitly ended the turn with `skip_response`
+      // (whose result promised "no further message will be sent"). The reply stands;
+      // anything after it is closing narration, not a dropped conclusion.
+      if (live.skipAfterSendTurn === live.turnSeq) {
+        logger.info(`[channels] ${live.keyId} post_send_recovery_suppressed cause=skip_after_send`)
+        // Nothing more is coming, so a waiting mark on the reply would stay forever.
+        // A running child or queued continuation still owes output and clears it later.
+        if (!hasOrdinaryContinuation(live) && !isAwaitingBackgroundChild(live, 'skip_after_send', -Infinity)) {
+          void dropContinuationReactions(live)
+        }
+        return
+      }
       const terminalReplyCompletedThisTurn = live.lastTerminalReplyCompletion?.turnSeq === live.turnSeq
       maybeNudgeContinuationWillingness(live)
 
@@ -11588,6 +11611,18 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
         // re-denied, and repeats until the per-turn send cap trips. Logged here
         // since `validateChannelTurn` won't see a `skippedTurn` for it.
         logger.info(`[channels] ${live.keyId} skip_after_send reason=${JSON.stringify(args.reason)}`)
+        live.skipAfterSendTurn = live.turnSeq
+        // The model declared the delivered reply final. A `continue_after_reply: true`
+        // reply left a renewed promise behind; post-send recovery no longer delivers
+        // the closing prose that used to settle it, so settle it here: the reply hands
+        // the turn back, and todo-idle continuation must not reopen the work. A child
+        // this turn started still owes its result, so keep the promise for it.
+        if (!isAwaitingBackgroundChild(live, 'skip_after_send')) {
+          live.promisedWorkOutstandingThisLogicalTurn = false
+          live.statusOutputOutstandingThisLogicalTurn = false
+          live.deliveredOutputsAtRenewal = null
+          live.continueReplyTurn = null
+        }
         return { kind: 'recorded-after-send', keyId: live.keyId }
       }
       live.skippedTurn = { turnSeq: live.turnSeq, reason: args.reason }

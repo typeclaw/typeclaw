@@ -9686,6 +9686,33 @@ describe('ChannelRouter channel-turn protocol', () => {
     ).toBe(true)
   })
 
+  test('leaf recovery: does NOT post closing prose after the model skipped following its reply', async () => {
+    // Production shape (2026-12): the final report went out as a `continue_after_reply: true`
+    // reply, the model called `skip_response` (told "no further message will be sent"),
+    // then still ended on a reworded summary of the same report. Leaf recovery posted
+    // that summary as a second copy of the answer.
+    const dir = await tempDir()
+    const logs: string[] = []
+    const sent: Array<{ text: string }> = []
+    const { router, sessions } = makeRouter(dir, { logs })
+    router.registerOutbound('discord-bot', async (msg) => {
+      sent.push({ text: msg.text ?? '' })
+      return { ok: true }
+    })
+
+    await router.route(inbound({ text: 'register the order' }))
+    sessions[0]!.onPrompt = async () => {
+      await router.send({ adapter: 'discord-bot', workspace: 'g1', chat: 'c1', text: 'Registered both orders.' })
+      await router.markTurnSkipped({ parentSessionId: 'ses_fake_1', reason: 'final report already posted' })
+      sessions[0]!.setAssistantText('Both orders are registered; the report is in the thread.')
+    }
+    await router.__testing!.flushDebounce(KEY)
+
+    expect(sent.map((s) => s.text)).toEqual(['Registered both orders.'])
+    expect(logs.some((m) => m.includes('post_send_recovery_suppressed cause=skip_after_send'))).toBe(true)
+    expect(logs.some((m) => m.includes('recovering assistant_text_without_channel_tool'))).toBe(false)
+  })
+
   test('leaf recovery: does NOT re-post when the trailing leaf duplicates the reply already sent', async () => {
     // The model called channel_reply (recorded in lastSentText) and the same
     // text is the `stop` leaf. Recovery must not echo a byte-identical re-post,
@@ -19369,6 +19396,63 @@ describe('ChannelRouter post-tool follow-up suppression', () => {
     expect(await nudgedAfterQuietTurn(true)).toBe(true)
   })
 
+  test('flags a promising reply as handed back once the model skips after it', async () => {
+    // The final report went out as `continue_after_reply: true`, then the model called
+    // skip_response and restated the report. Post-send recovery no longer posts the
+    // restatement, so the skip itself must settle the renewal: otherwise todo-idle
+    // continuation sees an outstanding promise and reopens the work.
+    const flag = await lastDeliveredFlag(
+      async (router, session) => {
+        await session.agent.afterToolCall!(afterToolContext('todo_write', { ok: true }, false))
+        await sendUpdate(router)
+        await session.agent.afterToolCall!(
+          afterToolContext('channel_reply', { ok: true, continue_after_reply: true }, false, 'Registered both orders.'),
+        )
+        await router.markTurnSkipped({ parentSessionId: 'ses_fake_1', reason: 'final report already posted' })
+      },
+      { finalText: 'Both orders are registered; the report is in the thread.' },
+    )
+    expect(flag).toBe(true)
+  })
+
+  test('does not reopen a runnable todo after a skip that followed a promising reply', async () => {
+    const dir = await tempDir()
+    const scope = resolveTodoScope({ kind: 'channel', ...KEY, participants: [] })!
+    const sent: string[] = []
+    let continued = 0
+    const { router, sessions } = makeRouter(dir, {
+      // Mirrors the real idle decision: a runnable todo is continued unless the turn handed back.
+      runIdleContinuation: async ({ deliver }) => {
+        if ((await readContinuationState(dir, scope)).handedBackList !== undefined) return false
+        if (continued > 0) return false
+        continued++
+        deliver('Continue the next todo item.')
+        return true
+      },
+    })
+    router.registerOutbound('discord-bot', async (msg) => {
+      sent.push(msg.text ?? '')
+      return { ok: true }
+    })
+    await writeTodos(dir, scope, [{ content: 'register the orders', status: 'in_progress' }])
+    await router.route(inbound({ text: 'register the order' }))
+    sessions[0]!.onPrompt = async () => {
+      await sessions[0]!.agent.afterToolCall!(afterToolContext('todo_write', { ok: true }, false))
+      await router.send({ adapter: 'discord-bot', workspace: 'g1', chat: 'c1', text: 'Registered both orders.' })
+      await sessions[0]!.agent.afterToolCall!(
+        afterToolContext('channel_reply', { ok: true, continue_after_reply: true }, false, 'Registered both orders.'),
+      )
+      await router.markTurnSkipped({ parentSessionId: 'ses_fake_1', reason: 'final report already posted' })
+      sessions[0]!.setAssistantText('Both orders are registered; the report is in the thread.')
+      sessions[0]!.emit({ type: 'message_end', message: assistantMessage('Both orders are registered.') })
+    }
+    await router.__testing!.flushDebounce(KEY)
+
+    expect(continued).toBe(0)
+    expect(sessions[0]!.prompts).toHaveLength(1)
+    expect(sent).toEqual(['Registered both orders.'])
+  })
+
   test('records a terminal reply turn output once, on the provider tool-use outcome', async () => {
     const writes: Array<{ termination?: string; tokens?: number }> = []
     const { router, sessions } = makeRouter(await tempDir(), {
@@ -20386,6 +20470,88 @@ describe('ChannelRouter continuation willingness reaction', () => {
 
     await waitFor(() => removed.length === 1)
     expect(removed).toEqual([TARGET_REF])
+  })
+
+  // Runs a turn that replies with a promise, skips, then ends on closing prose.
+  // `events` lists delivered texts and hourglass removals in order.
+  async function skipAfterPromise(
+    child: { startedAt: number | null },
+    beforeSkip?: (router: ChannelRouter, session: FakeSession) => Promise<void>,
+  ) {
+    const dir = await tempDir()
+    const { router, sessions } = makeRouter(dir, { newestRunningChildSubagentStartedAt: () => child.startedAt })
+    const events: string[] = []
+    router.setTypingCapability('discord-bot', true)
+    router.registerOutbound('discord-bot', async (msg) => {
+      events.push(msg.text ?? '')
+      return { ok: true, reactionRef: TARGET_REF }
+    })
+    router.registerPrepareOwnReaction('discord-bot', async (req) => ({
+      accountIdentity: 'test-account',
+      target: req.reactionRef,
+      emoji: req.emoji,
+    }))
+    let added = false
+    router.registerReaction('discord-bot', async () => {
+      added = true
+      return { ok: true, reactionRef: INSTANCE_REF }
+    })
+    router.registerRemoveOwnReaction('discord-bot', async () => {
+      events.push('hourglass removed')
+      return { ok: true }
+    })
+
+    await router.route(inbound({ text: 'please check' }))
+    sessions[0]!.onPrompt = async () => {
+      if (child.startedAt !== null) child.startedAt = Date.now()
+      await router.send({ adapter: 'discord-bot', workspace: 'g1', chat: 'c1', text: WILLINGNESS_REPLY })
+      await waitFor(() => added)
+      await beforeSkip?.(router, sessions[0]!)
+      await router.markTurnSkipped({ parentSessionId: 'ses_fake_1', reason: 'nothing more to add' })
+      sessions[0]!.setAssistantText('That is all for now.')
+    }
+    await router.__testing!.flushDebounce(KEY)
+    return { router, sessions, events }
+  }
+
+  test('retires the hourglass when the model skips after its promise', async () => {
+    const { events } = await skipAfterPromise({ startedAt: null })
+
+    await waitFor(() => events.length === 2)
+    expect(events).toEqual([WILLINGNESS_REPLY, 'hourglass removed'])
+  })
+
+  test('keeps the hourglass after a skip until the running background child delivers', async () => {
+    const child: { startedAt: number | null } = { startedAt: 0 }
+    const { router, sessions, events } = await skipAfterPromise(child)
+
+    // when the child finishes and a later turn delivers its result
+    child.startedAt = null
+    const result = 'The block came from a missing permission.'
+    await router.route(inbound({ text: 'any news?' }))
+    sessions[0]!.onPrompt = async () => {
+      await router.send({ adapter: 'discord-bot', workspace: 'g1', chat: 'c1', text: result })
+    }
+    await router.__testing!.flushDebounce(KEY)
+
+    // then the hourglass goes only after the result landed
+    await waitFor(() => events.length === 3)
+    expect(events).toEqual([WILLINGNESS_REPLY, result, 'hourglass removed'])
+  })
+
+  test('keeps the hourglass after a skip until a queued continuation delivers', async () => {
+    // given a message that arrives during the skipped turn, with no child running
+    const result = 'The block came from a missing permission.'
+    const { events } = await skipAfterPromise({ startedAt: null }, async (router, session) => {
+      await router.route(inbound({ text: 'any news?' }))
+      session.onPrompt = async () => {
+        await router.send({ adapter: 'discord-bot', workspace: 'g1', chat: 'c1', text: result })
+      }
+    })
+
+    // then the hourglass goes only after the queued turn delivers
+    await waitFor(() => events.length === 3)
+    expect(events).toEqual([WILLINGNESS_REPLY, result, 'hourglass removed'])
   })
 
   test('does not react when the send result omits a reaction target ref', async () => {
