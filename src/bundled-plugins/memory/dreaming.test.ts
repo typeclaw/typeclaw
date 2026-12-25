@@ -38,6 +38,11 @@ function fragmentLine(entry: string, topic = `topic-${entry}`, body = `body ${en
   return `${JSON.stringify({ type: 'fragment', id: `f-${entry}`, ts: '2026-05-16T12:00:00.000Z', source: 'ses_test', entry, topic, body })}\n`
 }
 
+function ambientFragmentLine(entry: string, hoursAgo: number, body = `body ${entry}`): string {
+  const ts = new Date(Date.now() - hoursAgo * 3_600_000).toISOString()
+  return `${JSON.stringify({ type: 'fragment', id: `f-${entry}`, ts, source: 'channel:slack:T0:C0', entry, topic: `topic-${entry}`, body, kind: 'ambient' })}\n`
+}
+
 function spokenFragmentLine(entry: string, whoAccount: string): string {
   return `${JSON.stringify({ type: 'fragment', id: `f-${entry}`, ts: '2026-05-16T12:00:00.000Z', source: 'ses_test', entry, topic: `topic-${entry}`, body: `body ${entry}`, whoAccount })}\n`
 }
@@ -1661,6 +1666,47 @@ describe('dreaming subagent (orchestration)', () => {
 
     expect(second.prompts[0]).toContain(`"id":"f-${ids[dreamed.length]}"`)
     expect(second.prompts[0]).not.toContain('"id":"f-n00"')
+  })
+
+  test('keeps fresh ambient fragments waiting, still undreamed, without starting a run', async () => {
+    await writeFile(streamFile('2026-04-27'), ambientFragmentLine('heard', 23))
+
+    const { prompts } = await invokeDreaming(agentDir)
+
+    expect(prompts).toEqual([])
+    expect(getDreamedIds(await loadDreamingState(agentDir), '2026-04-27').has('f-heard')).toBe(false)
+  })
+
+  test('consolidates ambient fragments together once the oldest has waited a day', async () => {
+    await writeFile(streamFile('2026-04-27'), ambientFragmentLine('old', 25) + ambientFragmentLine('new', 1))
+
+    const { prompts } = await invokeDreaming(agentDir)
+
+    expect(prompts[0]).toContain('"id":"f-old"')
+    expect(prompts[0]).toContain('"id":"f-new"')
+  })
+
+  test('consolidates fresh ambient fragments as soon as they fill a batch', async () => {
+    const ids = Array.from({ length: 12 }, (_, i) => `n${i}`)
+    await writeFile(
+      streamFile('2026-04-27'),
+      ids.map((id) => ambientFragmentLine(id, 1, 'x'.repeat(3 * 1024))).join(''),
+    )
+
+    expect((await invokeDreaming(agentDir)).prompts).toHaveLength(1)
+    expect((await invokeDreaming(agentDir)).prompts).toEqual([])
+  })
+
+  test("dreams the agent's own fragment at once and ahead of an older ambient backlog", async () => {
+    const backlog = Array.from({ length: 12 }, (_, i) => ambientFragmentLine(`n${i}`, 30, 'x'.repeat(3 * 1024)))
+    await writeFile(streamFile('2026-04-27'), backlog.join(''))
+    await writeFile(streamFile('2026-04-28'), fragmentLine('own'))
+
+    const { prompts } = await invokeDreaming(agentDir)
+
+    expect(prompts[0]).toContain('"id":"f-own"')
+    expect(prompts[0]).toContain('"id":"f-n0"')
+    expect(prompts[0]).not.toContain('"id":"f-n11"')
   })
 
   test('leaves an oversized fragment out of dreaming so a shard rewrite cannot garbage-collect it', async () => {
