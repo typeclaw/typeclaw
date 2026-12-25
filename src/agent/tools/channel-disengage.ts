@@ -26,9 +26,10 @@ export type ChannelDisengageDetails = {
 // follow-up even without an @mention, and every reply re-grants a fresh credit —
 // so in a busy group the bot keeps answering turn after turn, even after a human
 // or peer bot asks it to stop. Calling this returns the bot to strict
-// mention/reply/dm engagement for this conversation (plus the engagement
-// classifier's upgrades, when that is on) until someone addresses it again. Use it as a clean exit when you've been told to back off or when you
-// notice you're stuck in a redundant back-and-forth.
+// mention/reply/dm engagement for this conversation, with the engagement
+// classifier's upgrades off, until someone addresses it again. Use it as a clean
+// exit when you've been told to back off or when you notice you're stuck in a
+// redundant back-and-forth.
 export function createChannelDisengageTool({ router, origin }: CreateChannelDisengageToolOptions) {
   return defineTool({
     name: 'channel_disengage',

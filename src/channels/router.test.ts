@@ -28477,6 +28477,117 @@ describe('engagement classifier upgrade', () => {
     expect(room.sessions[0]!.prompts.at(-1)!).not.toContain(ENGAGEMENT_CLASSIFIER_NOTE)
   })
 
+  test('a disengaged room is not upgraded, and the message stays context until the agent is addressed', async () => {
+    // given
+    const room = await participatingRoom([score(0.95), score(0.95)])
+    room.router.clearSticky(KEY)
+
+    // when others keep talking
+    await room.router.route(unaddressed())
+    await room.router.__testing!.flushDebounce(KEY)
+
+    // then
+    expect(room.calls).toHaveLength(0)
+    expect(room.sessions[0]!.prompts).toHaveLength(0)
+
+    // when someone addresses the agent again
+    await room.router.route(inbound({ authorId: 'carol', authorName: 'carol', text: 'status please' }))
+    await room.router.__testing!.flushDebounce(KEY)
+
+    // then that turn sees what was said meanwhile, and upgrades work again
+    expect(room.sessions[0]!.prompts).toHaveLength(1)
+    expect(room.sessions[0]!.prompts[0]!).toContain(`bob <@bob>: ${STATUS}`)
+    expect(room.sessions[0]!.prompts[0]!).not.toContain(ENGAGEMENT_CLASSIFIER_NOTE)
+    await room.router.route(unaddressed({ text: '배포도 끝났어요' }))
+    await room.router.__testing!.flushDebounce(KEY)
+    expect(room.sessions[0]!.prompts).toHaveLength(2)
+    expect(room.sessions[0]!.prompts[1]!).toContain(ENGAGEMENT_CLASSIFIER_NOTE)
+  })
+
+  test('an operator pattern wake does not end a disengagement', async () => {
+    const room = await participatingRoom([score(0.95)], () => ({
+      config: { ...baseConfig, engagement: { ...baseConfig.engagement, patterns: [{ body: 'level: error' }] } },
+    }))
+    room.router.clearSticky(KEY)
+
+    await room.router.route(unaddressed({ authorId: 'alerts', authorName: 'alerts', text: 'level: error' }))
+    await room.router.__testing!.flushDebounce(KEY)
+    await room.router.route(unaddressed())
+    await room.router.__testing!.flushDebounce(KEY)
+
+    expect(room.sessions[0]!.prompts).toHaveLength(1)
+    expect(room.calls).toHaveLength(0)
+  })
+
+  test('disengaging in one room leaves upgrades in another room working', async () => {
+    const room = await participatingRoom([score(0.95)])
+    room.router.clearSticky({ ...KEY, chat: 'other-room' })
+
+    await room.router.route(unaddressed())
+    await room.router.__testing!.flushDebounce(KEY)
+
+    expect(room.sessions[0]!.prompts).toHaveLength(1)
+  })
+
+  test('a message observed earlier in the turn that disengages is not classified afterwards', async () => {
+    // given a turn that sees the status arrive, then disengages
+    const room = await participatingRoom([score(0.95)])
+    room.sessions[0]!.onPrompt = async () => {
+      await room.router.route(unaddressed())
+      room.router.clearSticky(KEY)
+      room.sessions[0]!.setAssistantText('NO_REPLY')
+    }
+    await room.router.route(inbound({ authorId: 'carol', authorName: 'carol', text: '이제 조용히 해줘' }))
+    await room.router.__testing!.flushDebounce(KEY)
+    expect(room.logs.some((l) => l.includes('classifier pending'))).toBe(true)
+
+    // when the room goes idle
+    await room.router.__testing!.flushDebounce(KEY)
+
+    // then
+    expect(room.calls).toHaveLength(0)
+    expect(room.sessions[0]!.prompts).toHaveLength(1)
+  })
+
+  test('a classifier call in flight when the agent disengages does not wake it', async () => {
+    // given
+    let resolveVerdict!: (v: ClassifierVerdict) => void
+    const room = await participatingRoom([new Promise<ClassifierVerdict>((r) => (resolveVerdict = r))])
+    await room.router.route(unaddressed())
+    const flushing = room.router.__testing!.flushDebounce(KEY)
+    await room.firstCall
+
+    // when
+    room.router.clearSticky(KEY)
+    resolveVerdict(score(0.95))
+    await flushing
+
+    // then
+    expect(room.sessions[0]!.prompts).toHaveLength(0)
+    expect(room.logs.some((l) => l.includes('classifier outcome=observed reason=stale'))).toBe(true)
+  })
+
+  test.each([
+    { disengaged: true, calls: 0 },
+    { disengaged: false, calls: 1 },
+  ])('after idle eviction, disengaged=$disengaged makes $calls classifier calls', async ({ disengaged, calls }) => {
+    // given
+    const nowRef = { value: FIXED_INBOUND_TS + 1000 }
+    const room = await participatingRoom([score(0.95)], () => ({ nowRef }))
+    if (disengaged) room.router.clearSticky(KEY)
+    nowRef.value += SESSION_IDLE_MS + 1
+    await room.router.__testing!.runIdleGc()
+    expect(room.router.liveCount()).toBe(0)
+
+    // when
+    await room.router.route(unaddressed())
+    await room.router.__testing!.flushDebounce(KEY)
+
+    // then
+    expect(room.calls).toHaveLength(calls)
+    expect(room.sessions.at(-1)!.prompts).toHaveLength(calls)
+  })
+
   test('a failed classifier-only turn settles its journal row silently', async () => {
     // given
     let journal!: InboundJournal
