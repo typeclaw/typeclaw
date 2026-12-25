@@ -442,37 +442,28 @@ describe('attachReflection: dropped items (reflectionInAction)', () => {
   })
   const wrote = (closed: string[] = []) => ok({ ok: true, closed })
 
-  test('an open item left out of a rewrite is reported as dropped, not closed', () => {
+  test('an open item left out of a rewrite fires nothing: agents rewrite the list for each new request', () => {
     const { tool, delivered, store, handle } = attached(onlyReflection)
 
     handle.reset('저녁 메뉴 물어봐줘')
     store.list = rewrite('DM 보내기')
     tool('todo_write', wrote())
 
-    expect(delivered).toHaveLength(1)
-    expect(delivered[0]).toContain('"PR #12 리뷰 제출" is no longer on your todo list')
-    expect(delivered[0]).not.toContain('You closed')
+    expect(delivered).toHaveLength(0)
   })
 
-  test('quotes the request the item was opened in, and never the current one for an item of unknown origin', () => {
-    const known = attached({ ...onlyReflection, todos: [] })
-    known.handle.reset('참석자 명단 오면 채워줘')
-    known.store.list = rewrite('참석자 채우기')
-    known.tool('todo_write', wrote())
-    known.handle.reset('명단 여기 있어', { feedback: false })
-    known.store.list = { ...rewrite('명단 답장'), updatedAt: 3000 }
-    known.tool('todo_write', wrote())
+  test('a drop does not use up the check on an item closed later in the request', () => {
+    const { tool, delivered, store, handle } = attached(onlyReflection)
 
-    expect(known.delivered).toHaveLength(1)
-    expect(known.delivered[0]).toContain('Asked: "참석자 명단 오면 채워줘"')
-    expect(known.delivered[0]).not.toContain('명단 여기 있어')
+    handle.reset('저녁 메뉴 물어봐줘')
+    store.list = rewrite('DM 보내기')
+    tool('todo_write', wrote())
+    store.list = { todos: [], updatedAt: 3000 }
+    tool('todo_write', wrote(['DM 보내기']))
 
-    const unknown = attached(onlyReflection)
-    unknown.handle.reset('저녁 메뉴 물어봐줘')
-    unknown.store.list = rewrite('DM 보내기')
-    unknown.tool('todo_write', wrote())
-
-    expect(unknown.delivered[0]).not.toContain('Asked:')
+    expect(delivered).toHaveLength(1)
+    expect(delivered[0]).toContain('You closed "DM 보내기"')
+    expect(delivered[0]).not.toContain('PR #12 리뷰 제출')
   })
 
   test('an item of unknown origin restored after a drop is never attributed to the request that restored it', () => {
@@ -483,13 +474,12 @@ describe('attachReflection: dropped items (reflectionInAction)', () => {
     tool('todo_write', wrote())
     store.list = { ...rewrite('DM 보내기', 'PR #12 리뷰 제출'), updatedAt: 3000 }
     tool('todo_write', wrote())
-    handle.reset('다른 일', { feedback: false })
-    store.list = { ...rewrite('다른 일'), updatedAt: 4000 }
-    tool('todo_write', wrote())
+    store.list = { ...rewrite('DM 보내기'), updatedAt: 4000 }
+    tool('todo_write', wrote(['PR #12 리뷰 제출']))
 
-    expect(delivered).toHaveLength(2)
-    expect(delivered[1]).toContain('"PR #12 리뷰 제출"')
-    expect(delivered[1]).not.toContain('Asked:')
+    expect(delivered).toHaveLength(1)
+    expect(delivered[0]).toContain('You closed "PR #12 리뷰 제출"')
+    expect(delivered[0]).not.toContain('Asked:')
   })
 
   test('writing an empty list drops the open items, while todo_clear abandons them as closed', () => {
@@ -498,7 +488,7 @@ describe('attachReflection: dropped items (reflectionInAction)', () => {
     written.store.list = { todos: [], updatedAt: 2000 }
     written.tool('todo_write', wrote())
 
-    expect(written.delivered[0]).toContain('is no longer on your todo list')
+    expect(written.delivered).toHaveLength(0)
 
     const cleared = attached(onlyReflection)
     cleared.handle.reset('next')
@@ -506,25 +496,6 @@ describe('attachReflection: dropped items (reflectionInAction)', () => {
     cleared.tool('todo_clear', ok())
 
     expect(cleared.delivered[0]).toContain('You closed "PR #12 리뷰 제출"')
-  })
-
-  test('fires once per request', () => {
-    const { tool, delivered, store, handle } = attached({
-      ...onlyReflection,
-      todos: [
-        { content: 'A', status: 'pending' },
-        { content: 'B', status: 'pending' },
-      ],
-    })
-
-    handle.reset('next')
-    store.list = rewrite('B', 'C')
-    tool('todo_write', wrote())
-    store.list = { ...rewrite('C'), updatedAt: 3000 }
-    tool('todo_write', wrote())
-
-    expect(delivered).toHaveLength(1)
-    expect(delivered[0]).toContain('"A"')
   })
 
   test('a dropped item is not reported as closed to the next request', () => {
@@ -584,7 +555,7 @@ describe('attachReflection: completion check with the real todo writer', () => {
       expect(delivered[0]).toContain('"PR #12 리뷰 제출"')
     }))
 
-  test('a write that finishes one item and leaves another out reports the one left out as dropped', () =>
+  test('a write that finishes one item and leaves another out reports only the finished one', () =>
     withAgentDir(async (agentDir) => {
       const [write] = createTodoTools({ agentDir, getOrigin: () => origin })
       const { tool, delivered, handle } = attached({
@@ -605,8 +576,8 @@ describe('attachReflection: completion check with the real todo writer', () => {
 
       expect(readTodoListSync(agentDir, scope).todos).toEqual([])
       expect(delivered).toHaveLength(1)
-      expect(delivered[0]).toContain('"Deploy" is no longer on your todo list')
-      expect(delivered[0]).not.toContain('You closed')
+      expect(delivered[0]).toContain('You closed "PR #12 리뷰 제출"')
+      expect(delivered[0]).not.toContain('Deploy')
     }))
 
   test('closing the last item through codemode on the third work call reminds about the closure, not a missing todo', () =>

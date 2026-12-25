@@ -21,11 +21,9 @@ import { defuseRuntimeMarkers } from './tools/runtime-notice'
 //     count. The reminder quotes the request the item was first seen open in,
 //     not the current one: in a multi-party thread the current message is often
 //     someone's acknowledgement, which says nothing about whether the item holds.
-//   - dropped (`experimental.reflectionInAction`): an item seen open left the list
-//     without being completed or cancelled, because a full-replace todo_write
-//     left it out. Agents rewrite the list for each new request, and an item
-//     still owed from an earlier one vanishes silently; this asks whether it
-//     is.
+//
+// An item a full-replace todo_write left out fires nothing: agents rewrite the
+// list for each new request, and asking about it almost never restored one.
 //
 // Feedback (`experimental.reflectionInAction`): the requester's next message is
 // the feedback on what was closed since their last one ("you only thanked
@@ -119,7 +117,6 @@ type Ledger = {
   firedDelivery: boolean
   firedFailure: boolean
   firedCompletion: boolean
-  firedDropped: boolean
   firedNoOutcome: boolean
 }
 
@@ -127,7 +124,6 @@ type Trigger =
   | { kind: 'delivery' }
   | { kind: 'repeated-failure'; signature: string }
   | { kind: 'completion'; items: ClosedItem[] }
-  | { kind: 'dropped'; items: ClosedItem[] }
   | { kind: 'no-outcome' }
 
 type ToolEnd = { toolName: string; result: unknown; isError: boolean }
@@ -162,22 +158,19 @@ export function attachReflection(events: ReflectionEvents, options: ReflectionOp
     let list: TodoList | null | undefined
     const readList = (): TodoList | null => (list === undefined ? (list = readTodosOrNull()) : list)
     if (reflectionInAction && ledger.openSeen !== null) {
-      const { closed, dropped } = trackClosed(ledger, readList(), submittedClosed(end))
+      const closed = trackClosed(ledger, readList(), submittedClosed(end))
       if (closed.length > 0) {
         // A closed item is an outcome this request recorded, even when the
         // writer cleared the list it was on, and it outranks the other checks.
         ledger.firedNoOutcome = true
         if (!ledger.firedCompletion) candidates.unshift({ kind: 'completion', items: closed })
       }
-      // An item that left the list without being closed is work that may still
-      // be owed, so it outranks even a closure.
-      if (dropped.length > 0 && !ledger.firedDropped) candidates.unshift({ kind: 'dropped', items: dropped })
     }
     if (candidates.length === 0 || ledger.fired >= MAX_REFLECTIONS_PER_REQUEST) return
     const obsessiveTodo = options.obsessiveTodo()
     const enabled = candidates.filter((candidate) => {
       if (candidate.kind === 'repeated-failure') return reflectionInAction && !ledger.firedFailure
-      if (candidate.kind === 'completion' || candidate.kind === 'dropped') return reflectionInAction
+      if (candidate.kind === 'completion') return reflectionInAction
       if (candidate.kind === 'delivery') return obsessiveTodo && !ledger.firedDelivery
       return obsessiveTodo && !ledger.firedNoOutcome
     })
@@ -185,8 +178,7 @@ export function attachReflection(events: ReflectionEvents, options: ReflectionOp
     const open = openTodos(readList()?.todos ?? [])
     const trigger = enabled.find((candidate) => {
       if (candidate.kind === 'delivery') return open.length > 0
-      if (candidate.kind === 'repeated-failure') return true
-      if (candidate.kind === 'completion' || candidate.kind === 'dropped') return true
+      if (candidate.kind === 'repeated-failure' || candidate.kind === 'completion') return true
       // A clear also stamps the store, so only a list with items counts as an
       // outcome written this request; once seen, later calls skip the read.
       const current = readList()
@@ -200,7 +192,6 @@ export function attachReflection(events: ReflectionEvents, options: ReflectionOp
     if (trigger.kind === 'delivery') ledger.firedDelivery = true
     else if (trigger.kind === 'repeated-failure') ledger.firedFailure = true
     else if (trigger.kind === 'completion') ledger.firedCompletion = true
-    else if (trigger.kind === 'dropped') ledger.firedDropped = true
     else ledger.firedNoOutcome = true
     ledger.fired += 1
     queued.push(renderReflection(trigger, ledger, { openTodos: open, running: options.runningWork() }))
@@ -269,16 +260,12 @@ export function renderReflection(
   present: { openTodos: readonly Todo[]; running: readonly string[] },
 ): string {
   const { moment, check, move } = framing(trigger, present.openTodos.length > 0)
-  // A dropped item may be older than this request, so it is quoted only with
-  // the request it is known to come from, never attributed to the current one.
   const asked =
     trigger.kind === 'completion'
       ? askedFor(trigger.items, ledger.request)
-      : trigger.kind === 'dropped'
-        ? askedFor(trigger.items, '')
-        : ledger.request.length > 0
-          ? [`Asked: "${ledger.request}"`]
-          : []
+      : ledger.request.length > 0
+        ? [`Asked: "${ledger.request}"`]
+        : []
   const done = [
     `${ledger.toolCalls} tool call(s).`,
     ledger.delivered.length > 0 ? `Delivered: ${ledger.delivered.join('; ')}.` : 'Nothing delivered yet.',
@@ -344,18 +331,6 @@ function framing(trigger: Trigger, hasOpen: boolean): { moment: string; check: s
         ],
       }
     }
-    case 'dropped': {
-      const items = quoteItems(trigger.items)
-      return {
-        moment: `${items} ${trigger.items.length === 1 ? 'is' : 'are'} no longer on your todo list, and you did not complete or cancel ${trigger.items.length === 1 ? 'it' : 'them'}.`,
-        check: 'is its outcome still owed?',
-        move: [
-          'Move:',
-          '- Done, called off, superseded, or already covered by another item: do not recreate it.',
-          '- Still owed: restore it with todo_write, keeping the rest of the current list, then take the next available step now, or keep it pending with what it waits on.',
-        ],
-      }
-    }
     case 'delivery':
       return {
         moment: 'You delivered output while todo items are still open.',
@@ -415,7 +390,6 @@ function emptyLedger(startedAt: number, request: string, openSeen: Map<string, s
     firedDelivery: false,
     firedFailure: false,
     firedCompletion: false,
-    firedDropped: false,
     firedNoOutcome: false,
   }
 }
@@ -425,40 +399,33 @@ function openItems(list: TodoList | null): Map<string, string> | null {
   return new Map(openTodos(list.todos).map((todo) => [todoKey(todo), todo.content]))
 }
 
-// Sorts items that were open and no longer are into closed and dropped, adds
-// newly open ones to `openSeen` with this request as their origin, and returns
-// both with the request each came from. Only closed items enter `closed`, which
-// feeds the next request's feedback check.
+// Returns the items that were open and are now closed, with the request each
+// came from, and adds newly open ones to `openSeen` with this request as their
+// origin. Closed items also enter `closed`, which feeds the next request's
+// feedback check.
 //
 // An item is closed when the list still holds it as completed or cancelled, or
 // when the write that removed it marked it so (`submitted`: that write's
 // completed and cancelled keys; a write that finishes its last item clears the
 // list). With no such write in view (codemode, a store read between tool
 // results, `todo_clear`), an emptied list counts as closed. Otherwise the item
-// was left out of a rewrite: dropped.
-function trackClosed(
-  ledger: Ledger,
-  list: TodoList | null,
-  submitted?: ReadonlySet<string>,
-): { closed: ClosedItem[]; dropped: ClosedItem[] } {
+// was left out of a rewrite, which is not a closure.
+function trackClosed(ledger: Ledger, list: TodoList | null, submitted?: ReadonlySet<string>): ClosedItem[] {
   const openNow = openItems(list)
   const closed: ClosedItem[] = []
-  const dropped: ClosedItem[] = []
-  if (ledger.openSeen === null || list === null || openNow === null) return { closed, dropped }
+  if (ledger.openSeen === null || list === null || openNow === null) return closed
   const present = new Set(list.todos.map(todoKey))
   for (const [key, content] of ledger.openSeen) {
     if (openNow.has(key)) continue
     ledger.openSeen.delete(key)
-    const item = { content, asked: ledger.origins.get(key) }
     const wasClosed = present.has(key) || (submitted ? submitted.has(key) : list.todos.length === 0)
     if (wasClosed) {
       ledger.closed.set(key, content)
-      closed.push(item)
-    } else {
-      // An item of unknown origin stays unknown: restoring it after this
-      // reminder must not make it look newly opened for the current request.
-      if (!ledger.origins.has(key)) ledger.origins.set(key, '')
-      dropped.push(item)
+      closed.push({ content, asked: ledger.origins.get(key) })
+    } else if (!ledger.origins.has(key)) {
+      // An item of unknown origin stays unknown: writing it back must not make
+      // it look newly opened for the current request.
+      ledger.origins.set(key, '')
     }
   }
   for (const [key, content] of openNow) {
@@ -470,7 +437,7 @@ function trackClosed(
     if (newlyOpen && ledger.request.length > 0) ledger.origins.set(key, ledger.request)
     ledger.openSeen.set(key, content)
   }
-  return { closed, dropped }
+  return closed
 }
 
 // The keys a successful todo_write marked completed or cancelled, or undefined
