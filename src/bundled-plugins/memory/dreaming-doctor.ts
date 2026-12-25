@@ -2,7 +2,7 @@ import { CronExpressionParser } from 'cron-parser'
 
 import type { PluginCheckResult } from '@/plugin'
 
-import { loadUndreamedFragments } from './dreaming'
+import { dreamingDueAt, loadUndreamedFragments } from './dreaming'
 import type { DreamingBackoff } from './dreaming-backoff'
 
 const HOUR_MS = 60 * 60 * 1000
@@ -16,7 +16,7 @@ export async function runDreamingDoctor(
 ): Promise<PluginCheckResult> {
   const waiting = await loadUndreamedFragments(agentDir)
   if (waiting.length === 0) return { status: 'ok', message: 'no eligible fragments waiting for dreaming' }
-  const oldest = Math.min(...waiting.map((fragment) => Date.parse(fragment.ts)))
+  const oldest = Math.min(...waiting.map(dreamingDueAt))
   // A schedule sparser than daily is only late once a fire has passed too.
   const firstFire = CronExpressionParser.parse(schedule, { currentDate: new Date(oldest) })
     .next()
@@ -27,7 +27,7 @@ export async function runDreamingDoctor(
   const status = backoff.status()
   return {
     status: 'warning',
-    message: `dreaming is stalled: ${waiting.length} fragment(s) waiting, the oldest for ${Math.floor((now - oldest) / HOUR_MS)} hours`,
+    message: `dreaming is stalled: ${waiting.length} fragment(s) waiting, the oldest due for ${Math.floor((now - oldest) / HOUR_MS)} hours`,
     details:
       status === undefined
         ? []

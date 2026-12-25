@@ -120,6 +120,11 @@ const consoleLogger: DreamingLogger = {
 const INLINE_FRAGMENT_BUDGET_BYTES = 32 * 1024
 const INLINE_FRAGMENT_MAX_BYTES = 16 * 1024
 
+// A busy channel yields a few ambient fragments at a time all day, and a run
+// costs nearly as much for one fragment as for several. Ambient fragments are
+// searchable as soon as they are written, so waiting loses nothing in recall.
+const AMBIENT_MAX_WAIT_MS = MS_PER_DAY
+
 const RELATED_SHARD_LIMIT = 30
 
 type StreamSnapshot = {
@@ -156,28 +161,43 @@ async function collectStreamSnapshots(agentDir: string, state: DreamingState): P
   return { undreamed: snapshots.filter((s) => s.fragments.length > 0) }
 }
 
-// Oldest-first prefix of the undreamed fragments that fits the inline budget.
-// Every collected fragment is at most INLINE_FRAGMENT_MAX_BYTES, so the first
-// always fits. Once one fragment is deferred, every later one is too, so the
-// deferred set stays a contiguous tail.
+// The earliest time this fragment starts a dreaming run by itself.
+export function dreamingDueAt(fragment: FragmentEvent): number {
+  const written = Date.parse(fragment.ts)
+  return fragment.kind === 'ambient' ? written + AMBIENT_MAX_WAIT_MS : written
+}
+
+// Judged by fragment kind, not by experimental.aggressiveMemory, so turning the
+// flag off still consolidates what was captured before.
+function onlyWaitingAmbient(fragments: readonly FragmentEvent[]): boolean {
+  const now = Date.now()
+  const size = fragments.reduce((sum, fragment) => sum + Buffer.byteLength(serializeInlineFragment(fragment)), 0)
+  return (
+    size < INLINE_FRAGMENT_BUDGET_BYTES &&
+    fragments.every((fragment) => fragment.kind === 'ambient' && dreamingDueAt(fragment) > now)
+  )
+}
+
+// The undreamed fragments that fit the inline budget, oldest first. The agent's
+// own fragments are picked before ambient ones, so a backlog of overheard
+// content never delays them. Every collected fragment is at most
+// INLINE_FRAGMENT_MAX_BYTES, so the first always fits, and picking stops at the
+// first one that does not, so no fragment is passed over for a later one.
 function takeInlineBatch(snapshots: StreamSnapshot[]): { batch: StreamSnapshot[]; deferred: number } {
-  const batch: StreamSnapshot[] = []
+  const fragments = snapshots.flatMap((snap) => snap.fragments)
+  const own = fragments.filter((fragment) => fragment.kind !== 'ambient')
+  const ambient = fragments.filter((fragment) => fragment.kind === 'ambient')
+  const picked = new Set<FragmentEvent>()
   let used = 0
-  let deferred = 0
-  for (const snap of snapshots) {
-    const kept: FragmentEvent[] = []
-    for (const fragment of snap.fragments) {
-      const size = Buffer.byteLength(serializeInlineFragment(fragment))
-      if (deferred > 0 || used + size > INLINE_FRAGMENT_BUDGET_BYTES) {
-        deferred++
-        continue
-      }
-      used += size
-      kept.push(fragment)
-    }
-    if (kept.length > 0) batch.push({ ...snap, fragments: kept })
+  for (const fragment of [...own, ...ambient]) {
+    used += Buffer.byteLength(serializeInlineFragment(fragment))
+    if (used > INLINE_FRAGMENT_BUDGET_BYTES) break
+    picked.add(fragment)
   }
-  return { batch, deferred }
+  const batch = snapshots
+    .map((snap) => ({ ...snap, fragments: snap.fragments.filter((fragment) => picked.has(fragment)) }))
+    .filter((snap) => snap.fragments.length > 0)
+  return { batch, deferred: fragments.length - picked.size }
 }
 
 export async function loadUndreamedFragments(agentDir: string): Promise<FragmentEvent[]> {
@@ -1696,6 +1716,13 @@ export function createDreamingSubagent(options: CreateDreamingSubagentOptions = 
 
       if (snapshots.undreamed.length === 0) {
         logger.info('[dreaming] no undreamed fragments since last run; skipping')
+        backoff.runFinished()
+        return
+      }
+
+      const waiting = snapshots.undreamed.flatMap((snap) => snap.fragments)
+      if (onlyWaitingAmbient(waiting)) {
+        logger.info(`[dreaming] only ambient fragments waiting (${waiting.length}); batching them for a later run`)
         backoff.runFinished()
         return
       }

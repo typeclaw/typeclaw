@@ -57,6 +57,18 @@ describe('runDreamingDoctor', () => {
     expect(result.status).toBe('warning')
   })
 
+  test('gives an ambient fragment its day of waiting before counting it as stalled', async () => {
+    const ts = new Date(T0).toISOString()
+    await writeFile(
+      join(agentDir, 'memory', 'streams', '2026-05-16.jsonl'),
+      `${JSON.stringify({ type: 'fragment', id: 'f-1', ts, source: 'channel:slack:T0:C0', entry: 'e', topic: 'topic', body: 'body', kind: 'ambient' })}\n`,
+    )
+    const backoff = createDreamingBackoff({ models: () => '' })
+
+    expect((await runDreamingDoctor(agentDir, { schedule, backoff, now: T0 + 47 * HOUR })).status).toBe('ok')
+    expect((await runDreamingDoctor(agentDir, { schedule, backoff, now: T0 + 49 * HOUR })).status).toBe('warning')
+  })
+
   test('includes the last error and the next try while dreaming is paused', async () => {
     const now = T0 + 25 * HOUR
     const backoff = createDreamingBackoff({ models: () => '', now: () => now })
