@@ -2122,7 +2122,9 @@ export type ChannelRouter = {
   // turn even after being told to stop. This is the escape hatch the
   // `channel_disengage` tool calls to drop back to strict mention/reply/dm
   // engagement without waiting out the window. In-memory only,
-  // so a later reply re-grants. `cleared` counts the author credits dropped.
+  // so a later reply re-grants. Also keeps the engagement classifier from waking
+  // the agent here until someone addresses it again. `cleared` counts the author
+  // credits dropped.
   clearSticky: (key: ChannelKey) => { keyId: string; cleared: number }
   // Two-phase boot restart-resume. Call `reserveRestartHandoff(handoff)` BEFORE
   // `channelManager.start()` to install a per-key gate so an inbound that races
@@ -2485,6 +2487,10 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
   const reviewStateResolvers = new Map<ChannelKey['adapter'], ReviewStateResolver>()
   const reviewSubmitters = new Map<ChannelKey['adapter'], ReviewSubmitter>()
   const stickyLedger = new StickyLedger()
+  // Rooms the agent disengaged from and nobody has addressed it in since; the
+  // classifier is off there. Router-level like the ledger, so it survives
+  // session GC and is lost on restart.
+  const disengagedRooms = new Set<string>()
   // Router-level so the per-room call budget survives session GC and recreation.
   const classifierBudget = new ClassifierBudget(() => now())
   // The /help handler reads the live registry to enumerate commands, so it
@@ -7322,6 +7328,7 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
 
   const queueForClassifier = (live: LiveSession, pending: ClassifierPending, botInThread: boolean): void => {
     if (options.engagementClassifier?.enabledFor(live.originRef.current) !== true) return
+    if (disengagedRooms.has(live.keyId)) return
     if (hasQueuedWork(live)) return
     const candidate = isClassifierCandidate({
       message: pending.event,
@@ -7830,6 +7837,9 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
       queueForClassifier(live, { event, identity, accountIdentity, effectiveHumans, authorRecentlyHere }, botInThread)
       return { kind: 'observed' }
     }
+    // An operator pattern or a handoff wakes the agent without anyone here
+    // addressing it, so neither ends a disengagement.
+    if (decision === 'engage' && !synthetic) disengagedRooms.delete(live.keyId)
 
     return admitEngaged({
       key,
@@ -11607,11 +11617,13 @@ export function createChannelRouter(options: CreateChannelRouterOptions): Channe
   const clearSticky = (key: ChannelKey): { keyId: string; cleared: number } => {
     const keyId = channelKeyId(key)
     const cleared = stickyLedger.clear(keyId)
+    disengagedRooms.add(keyId)
     // Arm the same-turn re-grant guard so a subsequent ack reply this turn does
     // not re-grant the credit just cleared (see `disengagedTurn`). No-op when
     // the key has no live session — the ledger clear above still stands.
     const live = liveSessions.get(keyId)
     if (live && !live.destroyed) {
+      cancelClassifier(live)
       live.disengagedTurn = live.turnSeq
       live.stagedFallbackCause = null
       live.pendingUserTurnSignal = null
