@@ -65,7 +65,8 @@ export type SystemPromptComposition = {
   // true. Mirrors `config.branding`.
   branding?: boolean
   // Mirrors `config.experimental.obsessiveTodo`: the policy asks for a todo
-  // per actionable request. Defaults to false.
+  // on requests that need real work or could be left unfinished. Defaults to
+  // false.
   obsessiveTodo?: boolean
   self: string
   // Pre-rendered interactive-context roster (from `renderPublicSubagentRoster`).

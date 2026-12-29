@@ -41,8 +41,9 @@ import { defuseRuntimeMarkers } from './tools/runtime-notice'
 //     answers NO_REPLY.
 //   - no outcome (`experimental.obsessiveTodo`): the third work call of a request
 //     with no todo written since the request began. The policy asks for the todo
-//     before work starts, but some models follow it only half the time; agents
-//     often look before they write, so the first call is too early to tell.
+//     before real work starts, but some models follow it only half the time, and
+//     a request that looked quick can grow; agents often look before they write,
+//     so the first call is too early to tell.
 //
 // Reminders are queued while a tool batch runs and handed to pi's steering queue
 // at `turn_end`, which pi emits before it polls that queue for the next model
