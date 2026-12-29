@@ -1050,9 +1050,10 @@ export const configSchema = z
       .strict()
       .default({}),
     // Opt-in experiments; each may change or graduate to a regular field.
-    // `obsessiveTodo` asks the agent to record every actionable request as a
-    // todo, single-step ones included, so todo continuation resumes requests
-    // that stop before their result is delivered. Read per session, so a
+    // `obsessiveTodo` asks the agent to record a request that needs real work or
+    // could be left unfinished as a todo, but not a quick answer or lookup, so
+    // todo continuation resumes requests that stop before their result is
+    // delivered. Read per session, so a
     // reload applies to sessions created afterwards. `aggressiveMemory` lets
     // the memory plugin build memory from channel messages the agent observed
     // but never answered; the plugin wires its hooks at boot.
