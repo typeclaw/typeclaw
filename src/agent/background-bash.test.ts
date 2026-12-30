@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
@@ -8,6 +8,7 @@ import { createPermissionService } from '@/permissions/permissions'
 import { createHookBus } from '@/plugin'
 import { buildSandboxedCommand, sessionTmpDir } from '@/sandbox'
 import { createStream, type Stream } from '@/stream'
+import { rmTempDir } from '@/test-helpers/rm-temp-dir'
 
 import { BACKGROUND_BASH_LOG_LIMIT_BYTES, stopBackgroundBash } from './background-bash'
 import { LiveSubagentRegistry } from './live-subagents'
@@ -23,7 +24,7 @@ import { beginSubagentDrainWatch, runSubagentDrain } from './subagent-drain'
 const cleanup: string[] = []
 
 afterEach(async () => {
-  for (const dir of cleanup.splice(0)) await rm(dir, { recursive: true, force: true })
+  for (const dir of cleanup.splice(0)) await rmTempDir(dir)
 })
 
 // Runs the command as given on the host so the test exercises the real pi bash
