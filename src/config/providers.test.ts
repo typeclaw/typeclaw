@@ -5,6 +5,7 @@ import type {
   Api,
   KnownApi,
   Model,
+  Message,
   ModelThinkingLevel,
   SimpleStreamOptions,
   StreamFunction,
@@ -41,9 +42,10 @@ async function captureRequest<TApi extends Api>(
   model: Model<TApi>,
   apiKey: string,
   level: ModelThinkingLevel,
+  messages: Message[] = [{ role: 'user', content: 'ping', timestamp: 0 }],
 ): Promise<Record<string, unknown> | undefined> {
   let payload: Record<string, unknown> | undefined
-  const events = stream(model, normalizeContext({ messages: [{ role: 'user', content: 'ping', timestamp: 0 }] }), {
+  const events = stream(model, normalizeContext({ messages }), {
     apiKey,
     reasoning: level === 'off' ? undefined : level,
     onPayload: (params) => {
@@ -397,6 +399,55 @@ describe('listKnownModelRefs', () => {
         const payload = await captureRequest(streamCodexResponses, model, apiKey, level)
         expect(payload?.model).toBe(id)
         expect(payload?.reasoning).toMatchObject({ effort: model.thinkingLevelMap?.[level] })
+      }
+    }
+  })
+
+  // The Codex backend can reason less when a session's first level arrives as an
+  // update (earendil-works/pi#12361), so pi pins it as reasoning.effort and sends
+  // only later changes as configuration_update items, which keeps the prompt cache.
+  test('carries a mid-session Codex effort change as an update after the first level', async () => {
+    const claims = { 'https://api.openai.com/auth': { chatgpt_account_id: 'acct-test' } }
+    const apiKey = `e30.${btoa(JSON.stringify(claims))}.sig`
+    for (const id of ['gpt-6-sol', 'gpt-6-luna', 'gpt-6.1-terra'] as const) {
+      const model = KNOWN_PROVIDERS['openai-codex'].models[id]
+      // given a first turn answered at `low`
+      const history: Message[] = [
+        { role: 'user', content: 'ping', timestamp: 0 },
+        {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'pong' }],
+          api: model.api,
+          provider: model.provider,
+          model: model.id,
+          usage: {
+            input: 0,
+            output: 0,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: 0,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+          },
+          stopReason: 'stop',
+          providerThinkingLevel: 'low',
+          timestamp: 1,
+        },
+        { role: 'user', content: 'again', timestamp: 2 },
+      ]
+      for (const [level, updates] of [
+        ['low', []],
+        ['high', [{ type: 'configuration_update', reasoning: { effort: 'high' } }]],
+      ] as const) {
+        // when the second turn runs at the same or a higher level
+        const payload = await captureRequest(streamCodexResponses, model, apiKey, level, history)
+
+        // then the first level stays pinned and only a change adds an update
+        expect(payload?.reasoning, `${id} ${level}`).toMatchObject({ effort: 'low' })
+        const input = (payload?.input ?? []) as Array<Record<string, unknown>>
+        expect(
+          input.filter((item) => item.type === 'configuration_update'),
+          `${id} ${level}`,
+        ).toEqual([...updates])
       }
     }
   })

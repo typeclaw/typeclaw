@@ -10,7 +10,7 @@ import { LiveSubagentRegistry } from './live-subagents'
 import { MAX_SUBAGENT_CACHE_PINGS, SubagentCacheKeepalive } from './subagent-cache-keepalive'
 
 const INTERVAL = 270_000
-const model = getModel('anthropic', 'claude-sonnet-4-5')
+const model = getModel('anthropic', 'claude-haiku-4-5')
 const context = normalizeContext({
   systemPrompt: 'cache fixture',
   messages: [{ role: 'user', content: 'task fixture', timestamp: 0 }],
