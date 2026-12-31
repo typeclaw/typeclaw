@@ -4,6 +4,7 @@ import { Type } from 'typebox'
 import { CurlImpersonateError, isCurlExitTimeout } from './curl-impersonate'
 import { ddgSearch, DdgCaptchaError, type DdgResult } from './ddg'
 import { exaSearch, ExaSearchError, type ExaResult } from './exa'
+import { keenableSearch, KeenableSearchError, type KeenableResult } from './keenable'
 import {
   nativeSearch,
   NativeSearchError,
@@ -19,7 +20,7 @@ const MAX_LIMIT = 20
 
 const SOURCES_REMINDER = 'Cite the URLs you rely on from these results as sources in your answer.'
 
-type SearchResult = NativeSearchResult | DdgResult | ExaResult | WikipediaResult
+type SearchResult = KeenableResult | NativeSearchResult | DdgResult | ExaResult | WikipediaResult
 
 type WebEngine = {
   id: SearchEngineId
@@ -96,7 +97,10 @@ export const webSearchTool = defineTool({
       if (params.source === 'wikipedia') {
         return successResult(query, 'wikipedia', await wikipediaSearch(query, limit, signal), [])
       }
-      const engines = [...nativeEngines(ctx?.model, ctx?.modelRegistry), ...KEYLESS_ENGINES]
+      const engines: WebEngine[] = [...nativeEngines(ctx?.model, ctx?.modelRegistry), ...KEYLESS_ENGINES]
+      if (process.env.TYPECLAW_WEB_SEARCH_PROVIDER?.trim().toLowerCase() === 'keenable') {
+        engines.unshift({ id: 'keenable', label: 'Keenable', search: keenableSearch })
+      }
       const { engine, results, attempts } = await searchWeb(engines, query, limit, signal)
       if (engine) return successResult(query, 'web', results, attempts, engine)
       return noResultsOrFailure(query, attempts)
@@ -189,7 +193,10 @@ function noResultsOrFailure(query: string, attempts: SearchAttempt[]) {
 function isTransientEngineError(error: unknown): boolean {
   if (error instanceof DdgCaptchaError) return true
   if (error instanceof CurlImpersonateError && isCurlExitTimeout(error)) return true
-  return (error instanceof ExaSearchError || error instanceof NativeSearchError) && error.transient
+  return (
+    (error instanceof ExaSearchError || error instanceof NativeSearchError || error instanceof KeenableSearchError) &&
+    error.transient
+  )
 }
 
 function failureMessage(error: unknown): string {

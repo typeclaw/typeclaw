@@ -16,6 +16,10 @@ TypeClaw uses no search API key or account of its own. `web` tries, in order, an
 
 On a subscription login a query goes to the model provider first; otherwise it goes to Exa first, and to DuckDuckGo only when Exa fails, is cooling down, or returns nothing. Exa and DuckDuckGo receive no key, account, session id, or any other part of the conversation; the provider search receives only the query, on the login the session already uses.
 
+## Optional Keenable search
+
+Set `TYPECLAW_WEB_SEARCH_PROVIDER=keenable` in the agent folder's `.env` and restart TypeClaw to try [Keenable](https://docs.keenable.ai/api-reference/search) first (`src/agent/tools/keenable.ts`). Without a key, Keenable uses its public endpoint. To use an API key, set `TYPECLAW_SECRET_KEENABLE_API_KEY`. If Keenable fails or returns no results, the existing engine chain continues. Wikipedia searches are unchanged. When this variable is unset or has another value, the default chain above is used.
+
 ## Provider search
 
 When the session model is a ChatGPT subscription model (`openai-codex-responses`, not a `-spark` realtime model) or a Claude model on a Claude OAuth login to `api.anthropic.com`, the first engine is that provider's own hosted web search: `ChatGPT search` or `Claude search` in the routing line. Both are covered by the subscription with no per-search charge; each search counts against the subscription's usage limits. Pay-per-use API keys (OpenAI or Anthropic API, other providers, gateways) bill per search, so those sessions skip this engine.
